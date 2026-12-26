@@ -246,7 +246,11 @@ def handle_oumv(command: str, args: List[str], cli: Any) -> None:
         print(f"  Mutation Permission:              {'✔ Enabled (out-of-the-box, guarded)' if mut else '○ Read-only (mutate: false)'}")
         for slot, item in (doc.get('adapter_readiness') or {}).items():
             state = "✔ ready" if item["ready"] else "○ not ready"
-            live = " (live)" if item["live"] else (" (stale runtime)" if item.get("stale") else "")
+            live = (
+                " (live)" if item["live"]
+                else (" (stale runtime)" if item.get("stale")
+                else (" (auto-live)" if item.get("auto_live") else ""))
+            )
             label = slot if item.get("profile", slot) == slot else f"{slot}->{item['profile']}"
             evidence = "zero-footprint dev bridge active" if (item["ready"] and item["live"] and "missing" in str(item.get("evidence") or "")) else item["evidence"]
             print(f"  Adapter {label:<10}             {state}{live}: {item['provider']}/{item['framework']} — {evidence}")

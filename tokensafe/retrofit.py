@@ -1530,6 +1530,41 @@ def _probe_origin_guard(url: str) -> str:
         return "error"
 
 
+def _zero_footprint_vite_auto_live(
+    workspace_dir: str,
+    detected: Dict[str, Any],
+    runtime_state: str,
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """True when a zero-footprint Vite bridge can start on demand via ensure_live_runtime."""
+    if not detected.get("oumv_supported", True) or not detected.get("vite"):
+        return False, None, None
+    if (detected.get("profile") or "frontend") != "frontend":
+        return False, None, None
+    if detected.get("provider") not in ("react", "vue", "solid", "angular"):
+        return False, None, None
+    pkg_dir = _entry_dir(workspace_dir, detected)
+    ws_abs = os.path.abspath(workspace_dir)
+    has_deps = (
+        os.path.isdir(os.path.join(pkg_dir, "node_modules"))
+        or os.path.isdir(os.path.join(ws_abs, "node_modules"))
+    )
+    if not has_deps:
+        return False, None, None
+    cli = resolve_tokensafe_ui_cli(pkg_dir)
+    if cli is None and os.path.abspath(pkg_dir) != ws_abs:
+        cli = resolve_tokensafe_ui_cli(ws_abs)
+    if cli is None:
+        return False, None, None
+    try:
+        from tokensafe.oumv_router import auto_live_mode
+        eff_auto_live = auto_live_mode(workspace_dir)
+    except Exception:
+        eff_auto_live = "auto"
+    if runtime_state == "stale" or eff_auto_live != "auto":
+        return False, cli[1], eff_auto_live
+    return True, cli[1], eff_auto_live
+
+
 def run_doctor(workspace_dir: str, deep_check: bool = False) -> Dict[str, Any]:
     """Diagnostics for OUMV configuration, detected adapters and agent readiness."""
     stack = detect_project_stack(workspace_dir)
@@ -1561,9 +1596,42 @@ def run_doctor(workspace_dir: str, deep_check: bool = False) -> Dict[str, Any]:
             presence = {"installed": False, "evidence": f"{provider}/{framework}: OUMV adapter not supported yet"}
         runtime = runtimes.get(profile) or {"state": "absent", "descriptor": None, "url": None, "reason": "no runtime descriptor"}
         live = runtime["state"] == "live"
-        evidence = presence["evidence"]
+        auto_live = False
+        cli_source: Optional[str] = None
+        eff_auto_live: Optional[str] = None
+        if (
+            supported
+            and profile == "frontend"
+            and provider in ("react", "vue", "solid", "angular")
+            and not presence["installed"]
+        ):
+            auto_live, cli_source, eff_auto_live = _zero_footprint_vite_auto_live(
+                workspace_dir, detected, runtime["state"]
+            )
+        if live and not presence["installed"] and profile == "frontend":
+            evidence = "zero-footprint dev bridge active (live OUMV handshake)"
+        elif auto_live and not presence["installed"]:
+            evidence = f"zero-footprint auto-live via tokensafe-ui ({cli_source}); bridge starts on demand"
+        elif (
+            not presence["installed"]
+            and not live
+            and cli_source
+            and eff_auto_live
+            and eff_auto_live != "auto"
+        ):
+            evidence = (
+                f"tokensafe-ui CLI available ({cli_source}), but auto-live is {eff_auto_live} "
+                "(run `tokensafe dev` or install tokensafe-ui)"
+            )
+        else:
+            evidence = presence["evidence"]
         if runtime["state"] == "stale":
             evidence = f"{evidence}; stale runtime: {runtime['reason']}"
+        mode = (
+            "zero-footprint"
+            if profile == "frontend" and not presence["installed"] and (auto_live or live)
+            else presence.get("mode", "in-process")
+        )
         readiness[slot] = {
             "profile": profile,
             "provider": provider,
@@ -1571,9 +1639,10 @@ def run_doctor(workspace_dir: str, deep_check: bool = False) -> Dict[str, Any]:
             "supported": supported,
             "status": detected.get("status", "ready"),
             "installed": presence["installed"],
-            "mode": presence.get("mode", "in-process"),
+            "mode": mode,
             "evidence": evidence,
             "live": live,
+            "auto_live": bool(auto_live),
             "stale": runtime["state"] == "stale",
             "runtime_state": runtime["state"],
             "runtime_url": runtime.get("url"),
@@ -1581,7 +1650,7 @@ def run_doctor(workspace_dir: str, deep_check: bool = False) -> Dict[str, Any]:
             # A planned stack is never "ready": an installed npm package does not
             # create an adapter that does not exist yet. A stale descriptor is not
             # a runtime.
-            "ready": bool(supported and (presence["installed"] or live)),
+            "ready": bool(supported and (presence["installed"] or live or auto_live)),
         }
 
     permissions = dict(config_data.get("permissions") or {"observe": True, "mutate": True})

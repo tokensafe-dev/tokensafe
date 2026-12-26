@@ -486,5 +486,22 @@ class TestPanelHardening(PanelTestBase):
             srv.server_close()
             t.join(timeout=5)
 
+    def test_project_oumv_exposes_auto_live_zero_footprint_readiness(self):
+        proj = self.project("vite-auto")
+        with open(os.path.join(proj, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump({"name": "vite-auto", "dependencies": {"react": "^19.0.0"}, "devDependencies": {"vite": "^6.0.0"}}, handle)
+        os.makedirs(os.path.join(proj, "node_modules"), exist_ok=True)
+        actions.invalidate(proj)
+        with mock.patch("tokensafe.retrofit.resolve_tokensafe_ui_cli", return_value=(["/usr/local/bin/tokensafe-ui"], "global PATH")), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TOKENSAFE_OUMV_AUTO_LIVE", None)
+            payload = actions.project_oumv(proj)
+        doctor = payload["doctor"]
+        self.assertTrue(doctor["ready_for_agent"], doctor["blocking"])
+        fe = doctor["adapter_readiness"]["frontend"]
+        self.assertTrue(fe["auto_live"])
+        self.assertFalse(fe["installed"])
+        self.assertEqual(fe["mode"], "zero-footprint")
+
 if __name__ == "__main__":
     unittest.main()

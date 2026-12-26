@@ -301,6 +301,118 @@ class LivenessAndReadinessTest(_Base):
         self.assertTrue(any("observe" in reason for reason in doc["blocking"]), doc["blocking"])
 
 
+class ZeroFootprintAutoLiveTest(_Base):
+    def setUp(self):
+        super().setUp()
+        env = patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("TOKENSAFE_OUMV_AUTO_LIVE", None)
+
+    def _react_vite_app(self, with_node_modules=True):
+        self.write(
+            "package.json",
+            {"dependencies": {"react": "^18.3.1"}, "devDependencies": {"vite": "^5.4.0"}},
+        )
+        if with_node_modules:
+            os.makedirs(os.path.join(self.ws, "node_modules"), exist_ok=True)
+
+    def _dead_url(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        return f"http://127.0.0.1:{port}/__oumv/rpc"
+
+    def test_auto_live_makes_vite_frontend_ready_without_local_adapter(self):
+        self._react_vite_app(with_node_modules=True)
+        with patch.object(
+            retrofit, "resolve_tokensafe_ui_cli",
+            return_value=(["/usr/local/bin/tokensafe-ui"], "global PATH"),
+        ):
+            doc = run_doctor(self.ws)
+        item = doc["adapter_readiness"]["frontend"]
+        self.assertFalse(item["installed"])
+        self.assertFalse(item["live"])
+        self.assertTrue(item["auto_live"])
+        self.assertEqual(item["mode"], "zero-footprint")
+        self.assertTrue(item["ready"])
+        self.assertTrue(doc["ready_for_agent"], doc["blocking"])
+        self.assertEqual(doc["blocking"], [])
+        self.assertIn("zero-footprint auto-live via tokensafe-ui (global PATH)", item["evidence"])
+
+    def test_missing_tokensafe_ui_cli_disables_auto_live(self):
+        self._react_vite_app(with_node_modules=True)
+        with patch.object(retrofit, "resolve_tokensafe_ui_cli", return_value=None):
+            doc = run_doctor(self.ws)
+        item = doc["adapter_readiness"]["frontend"]
+        self.assertFalse(item["auto_live"])
+        self.assertFalse(item["ready"])
+        self.assertFalse(doc["ready_for_agent"])
+
+    def test_missing_node_modules_disables_auto_live(self):
+        self._react_vite_app(with_node_modules=False)
+        with patch.object(
+            retrofit, "resolve_tokensafe_ui_cli",
+            return_value=(["/usr/local/bin/tokensafe-ui"], "global PATH"),
+        ):
+            doc = run_doctor(self.ws)
+        item = doc["adapter_readiness"]["frontend"]
+        self.assertFalse(item["auto_live"])
+        self.assertFalse(item["ready"])
+        self.assertFalse(doc["ready_for_agent"])
+
+    def test_non_auto_policy_disables_auto_live_and_explains_why(self):
+        self._react_vite_app(with_node_modules=True)
+        for mode in ("attach", "off"):
+            with self.subTest(mode=mode):
+                self.write(".tokensafe/oumv.json", {"autoLive": mode})
+                with patch.object(
+                    retrofit, "resolve_tokensafe_ui_cli",
+                    return_value=(["/usr/local/bin/tokensafe-ui"], "global PATH"),
+                ):
+                    doc = run_doctor(self.ws)
+                item = doc["adapter_readiness"]["frontend"]
+                self.assertFalse(item["auto_live"])
+                self.assertFalse(item["ready"])
+                self.assertFalse(doc["ready_for_agent"])
+                self.assertIn(f"auto-live is {mode}", item["evidence"])
+
+    def test_stale_runtime_disables_auto_live(self):
+        self._react_vite_app(with_node_modules=True)
+        path = OUMVGateway.global_runtime_file(self.ws)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"workspaceRoot": self.ws, "frontend": {"url": self._dead_url()}}, fh)
+        os.chmod(path, 0o600)
+        with patch.object(
+            retrofit, "resolve_tokensafe_ui_cli",
+            return_value=(["/usr/local/bin/tokensafe-ui"], "global PATH"),
+        ):
+            doc = run_doctor(self.ws)
+        item = doc["adapter_readiness"]["frontend"]
+        self.assertTrue(item["stale"])
+        self.assertFalse(item["auto_live"])
+        self.assertFalse(item["ready"])
+        self.assertFalse(doc["ready_for_agent"])
+
+    def test_observe_policy_denial_blocks_even_when_auto_live(self):
+        self._react_vite_app(with_node_modules=True)
+        policy = oumv_home.policy_file(self.ws)
+        os.makedirs(os.path.dirname(policy), exist_ok=True)
+        with open(policy, "w", encoding="utf-8") as fh:
+            json.dump({"permissions": {"observe": False}}, fh)
+        with patch.object(
+            retrofit, "resolve_tokensafe_ui_cli",
+            return_value=(["/usr/local/bin/tokensafe-ui"], "global PATH"),
+        ):
+            doc = run_doctor(self.ws)
+        item = doc["adapter_readiness"]["frontend"]
+        self.assertTrue(item["auto_live"])
+        self.assertFalse(doc["ready_for_agent"])
+        self.assertIn("observe", doc["policy_denials"])
+
+
 class LoneFileGraphTest(unittest.TestCase):
     def setUp(self):
         from tokensafe.graph_engine import GraphEngine

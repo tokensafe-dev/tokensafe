@@ -270,8 +270,8 @@ function nextSteps() {
       cmd: "tokensafe doctor",
     });
   }
-  // Only projects the panel has measured as blocked: an unknown stack or a
-  // simply unwired repo must not turn into advice.
+  // Only projects the panel has measured as not ready (blocked or needing
+  // setup): an unknown stack or a simply unwired repo must not turn into advice.
   const notReady = state.projects.filter((project) => {
     const payload = state.doctor[project.id];
     const doc = payload && payload.doctor;
@@ -783,6 +783,8 @@ function adapterMeta(project) {
   const ready = items.filter((item) => item.ready).length;
   const unsupported = items.filter((item) => !item.supported).length;
   const parts = [`${ready}/${items.length} adapters ready`];
+  const autoLive = items.some((item) => item.auto_live && !item.live && !item.installed);
+  if (autoLive) parts.push("auto-live");
   if (unsupported) parts.push(`${unsupported} unsupported`);
   const denials = Object.keys(doctor.doctor.policy_denials || {});
   if (denials.length) parts.push("deny " + denials.join(", "));
@@ -799,7 +801,12 @@ function projectStatus(project) {
     const items = Object.values(doc.adapter_readiness || {});
     if (!items.length) return { level: "", label: "no stack" };
     if (!items.some((item) => item.supported)) return { level: "", label: "unsupported" };
-    return { level: "warn", label: "blocked" };
+    const oumvDisabled = Boolean(doc.config && doc.config.oumv && doc.config.oumv.enabled === false);
+    const observeDenied = Boolean(doc.policy_denials && doc.policy_denials.observe)
+      || Boolean(doc.permissions && doc.permissions.observe === false);
+    if (oumvDisabled || observeDenied) return { level: "warn", label: "blocked" };
+    if (items.some((item) => item.stale)) return { level: "warn", label: "stale" };
+    return { level: "warn", label: "needs setup" };
   }
   if (project.inject && project.inject.wired) return { level: "ok", label: "wired" };
   if (project.config_present) return { level: "warn", label: "config only" };
@@ -817,7 +824,7 @@ function renderProjects() {
       p.review,
       p.pending,
       p.stack,
-      doctor && doctor.doctor ? [doctor.doctor.ready_for_agent, doctor.doctor.runtimes] : null,
+      doctor && doctor.doctor ? [doctor.doctor.ready_for_agent, doctor.doctor.runtimes, doctor.doctor.blocking, doctor.doctor.policy_denials] : null,
     ];
   }).concat([Array.from(state.pending).sort()]));
   if (hash === state.projectsHash && $("#project-grid").children.length === state.projects.length) {
@@ -1097,6 +1104,7 @@ function renderDrawer(payload) {
     const chips = [];
     if (item.installed) chips.push(`<span class="tag ok">installed</span>`);
     if (item.live) chips.push(`<span class="tag ok">live</span>`);
+    if (item.auto_live && !item.live) chips.push(`<span class="tag ok">auto-live</span>`);
     if (item.stale) chips.push(`<span class="tag warn">stale</span>`);
     if (!item.supported) chips.push(`<span class="tag">unsupported</span>`);
     return `<div class="adapter-row">
