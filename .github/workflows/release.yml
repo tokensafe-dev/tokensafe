@@ -17,7 +17,7 @@ permissions:
 jobs:
   ci-gate:
     if: github.event_name == 'push' || inputs.publish_ref == ''
-    uses: ./.github/workflows/test.yml
+    uses: $/.github/workflows/test.yml
     permissions:
       contents: read
 
