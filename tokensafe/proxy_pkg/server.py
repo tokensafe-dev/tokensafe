@@ -1255,24 +1255,50 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
-        # 2. Ingress Optimization: REPLACE the last message with its TOCP form
-        #    ONLY when the latest message is an actual user prompt (never mutate an
-        #    older cached user turn mid-tool-loop).
+        # 2. Ingress Optimization: replay cached rewrites on historical user turns
+        #    (even during tool-loop continuations so KV-cache prefixes stay exact),
+        #    and rewrite the trailing user message with its TOCP/ingress form.
+        _unwrap_prompt_fn = fget("unwrap_user_prompt", unwrap_user_prompt)
+        if messages and len(messages) > 1:
+            try:
+                from tokensafe.proxy_pkg.prompt_replay import replay_historical_user_prompts
+                _replayed_prompts = replay_historical_user_prompts(messages, _unwrap_prompt_fn)
+                if _replayed_prompts:
+                    payload["messages"] = messages
+                    prompt_mutated = True
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+
         if messages and not is_quota_exceeded and messages[-1].get("role") == "user":
             msg = messages[-1]
             # Anthropic messages carry a block list; the prompt text lives in the
             # non-synthetic text block and must be staged/compacted in place, leaving
             # tool_result, <system-reminder>, and [TokenSafe hook output] blocks untouched.
-            raw_prompt, _set_prompt = fget("unwrap_user_prompt", unwrap_user_prompt)(msg)
+            raw_prompt, _set_prompt = _unwrap_prompt_fn(msg)
             if _set_prompt is not None and raw_prompt:
                 from tokensafe.injection_frame import (
                     extract_user_text as _extract_user_text,
                     has_synthetic_frames as _has_synthetic_frames,
                     replace_user_text as _replace_user_text,
                 )
+                from tokensafe.proxy_pkg.prompt_replay import (
+                    get_cached_prompt_replacement as _get_cached_prompt,
+                    put_cached_prompt_replacement as _put_cached_prompt,
+                )
 
                 has_frames = _has_synthetic_frames(raw_prompt)
                 user_only = _extract_user_text(raw_prompt) if has_frames else raw_prompt
+                if user_only.strip():
+                    _cached_tail = _get_cached_prompt(user_only)
+                    if _cached_tail is not None and _cached_tail != user_only:
+                        _set_prompt(
+                            _replace_user_text(raw_prompt, _cached_tail)
+                            if has_frames
+                            else _cached_tail
+                        )
+                        prompt_mutated = True
+                        staged = None
+                        user_only = ""
                 if user_only.strip():
                     staged = None
                     try:
@@ -1289,6 +1315,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             if has_frames
                             else staged["context_text"]
                         )
+                        _put_cached_prompt(user_only, staged["context_text"])
                         prompt_mutated = True
                         try:
                             proxy_tracker.record_event(
@@ -1331,6 +1358,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 if has_frames
                                 else compaction["compact_text"]
                             )
+                            _put_cached_prompt(user_only, compaction["compact_text"])
                             prompt_mutated = True
                             try:
                                 proxy_tracker.record_event(

@@ -122,6 +122,7 @@ jobs:
           tests.test_v526_phase2_wire_tools_and_gateway
           tests.test_v526_phase3_output_and_loop_breaker
           tests.test_v526_phase4_cache_hardening
+          tests.test_compactor_multilingual_and_replay
       - name: Run the stdio UTF-8 suite without the UTF-8 environment override
         env:
           PYTHONUTF8: "0"
@@ -171,8 +172,9 @@ jobs:
             tests.test_v526_phase1_ingress_compactor tests.test_v526_phase2_wire_tools_and_gateway \
             tests.test_v526_phase3_output_and_loop_breaker tests.test_v526_phase4_cache_hardening \
             tests.test_cache_normalizer tests.test_governor tests.test_secret_redactor \
-            tests.test_host_session_binding
+            tests.test_host_session_binding tests.test_compactor_multilingual_and_replay
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/tool_compressor.py' --fail-under=78
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/prompt_replay.py' --fail-under=75
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/loop_breaker.py' --fail-under=80
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/ingress_compactor.py' --fail-under=70
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/streaming.py' --fail-under=65
@@ -227,7 +229,7 @@ jobs:
       - name: Verify MCP symbol fidelity
         run: python3 scripts/mcp_symbol_fidelity.py
       - name: Run contract matrix, host envelope & session audit suites
-        run: python3 -m unittest tests.test_provider_contracts tests.test_host_envelope_fixtures tests.test_session_audit
+        run: python3 -m unittest tests.test_provider_contracts tests.test_host_envelope_fixtures tests.test_session_audit tests.test_compactor_multilingual_and_replay
 
   # The hook runs on every tool call; p95 above the budget is a product bug.
   hook-latency:

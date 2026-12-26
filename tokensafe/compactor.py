@@ -112,6 +112,43 @@ class PromptCompactor:
             r"(ファイル内|ファイル|関数|メソッド|クラス|コード|プロジェクト)",
             r"(のために|ように|そして|で|に|を|は|が|の|と|から|へ|これ|それ)",
         ],
+        "uk": [
+            # Ukrainian (Українська) — never strip «не» / «ні» negations
+            r"\b(будь\s+ласка|дякую|щиро\s+дякую|заздалегідь\s+дякую)\b",
+            r"\b(привіт|вітаю|добрий\s+день|добрий\s+вечір|доброго\s+ранку)\b",
+            r"\b(слухай|дивись|коротше|до\s+речі|загалом|мені\s+потрібно|треба\s+щоб|хочу\s+щоб|потрібно|треба|давай|можеш|допоможи)\b",
+            r"\b(у\s+файлі|в\s+файлі|з\s+файлу|файлі|файл|функцію|функція|функції|метод|методі|клас|класі|код|коду|проєкт|проєкту|проект)\b",
+            r"\b(і|та|в|у|на|з|із|до|для|від|під|над|про|що|це|цей|ця|ці|його|її|їх)\b",
+        ],
+        "ar": [
+            # Arabic (العربية) — never strip «لا» / «لن» / «لم» / «بدون» negations
+            r"(من\s+فضلك|لو\s+سمحت|شكراً|شكرا|جزاك\s+الله)",
+            r"(مرحباً|مرحبا|أهلاً|اهلا|السلام\s+عليكم|صباح\s+الخير|مساء\s+الخير)",
+            r"(هل\s+يمكنك|يمكنك|ساعدني|أريد\s+منك|أريد\s+أن|أحتاج\s+إلى|نحتاج\s+إلى|من\s+أجل|بالنسبة\s+لـ)",
+            r"(في\s+الملف|داخل\s+الملف|الملف|ملف|الدالة|دالة|الوظيفة|الكلاس|الفئة|الكود|المشروع)",
+            r"(?<![^\s])(?:و|في|على|من|إلى|عن|مع|هذا|هذه|ذلك|تلك|التي|الذي|هو|هي)(?=\s|$)",
+        ],
+        "ko": [
+            # Korean (한국어) — never strip «안» / «말고» / «마세요» / «하지 마» negations
+            r"(부탁드립니다|부탁합니다|부탁해요|부탁해|감사합니다|고맙습니다|고마워|안녕하세요|안녕)",
+            r"(해\s*줄\s*수\s*있나요|할\s*수\s*있나요|도와주세요|도와줘|필요합니다|원합니다|싶습니다|알려주세요|어떻게|왜)",
+            r"(파일에서|파일의|파일|함수|메서드|클래스|코드|프로젝트)",
+            r"(그리고|위해서|위해|대해서|대해|이것|그것|저것)",
+        ],
+        "tr": [
+            # Turkish (Türkçe) — never strip negated verb suffixes (-me/-ma)
+            r"\b(lütfen|teşekkür\s+ederim|teşekkürler|sağ\s+ol|merhaba|selam|günaydın|iyi\s+akşamlar)\b",
+            r"\b(yardım\s+eder\s+misin|yardım\s+et|yapabilir\s+misin|istiyorum|lazım|gerekiyor|bana|söyle|nasıl|neden)\b",
+            r"\b(dosyasında|dosyasını|dosya|fonksiyonunu|fonksiyon|metodu|metot|sınıfı|sınıf|kodu|kod|proje)\b",
+            r"\b(ve|ile|için|gibi|bu|şu|o|bir|de|da|olan)\b",
+        ],
+        "pl": [
+            # Polish (Polski) — never strip «nie» / «nigdy» / «bez» negations
+            r"\b(proszę|dziękuję|z\s+góry\s+dziękuję|cześć|hej|dzień\s+dobry|dobry\s+wieczór)\b",
+            r"\b(czy\s+możesz|możesz|pomóż\s+mi|potrzebuję|chcę\s+żebyś|chcę|musimy|powiedz\s+mi|jak|dlaczego)\b",
+            r"\b(w\s+pliku|z\s+pliku|pliku|plik|funkcję|funkcja|metodę|metoda|klasę|klasa|kodu|kod|projekt)\b",
+            r"\b(i|oraz|w|na|z|do|dla|od|żeby|aby|to|ten|ta|te|jest|są)\b",
+        ],
     }
     STOP_PHRASES = [p for _lang in STOP_PHRASES_BY_LANG.values() for p in _lang]
 
@@ -124,20 +161,32 @@ class PromptCompactor:
         "fr": re.compile(r"\b(le|les|des|est|pour|avec|une|je|dans|pas|fichier|peux|pourquoi)\b", re.I),
         "pt": re.compile(r"\b(os|n[aã]o|com|uma|para|voc[eê]|est[aá]|do|da|arquivo|pode)\b", re.I),
         "it": re.compile(r"\b(il|lo|gli|che|non|per|una|sono|della|puoi|perch[eé]|codice)\b", re.I),
+        "tr": re.compile(r"\b(lütfen|için|ile|dosya\w*|fonksiyon\w*|silme\w*|günaydın|teşekkür\w*|neden|nasıl|bu|bir)\b", re.I),
+        "pl": re.compile(r"\b(proszę|dziękuję|nie|żeby|plik\w*|funkcj\w*|usuwaj|dlaczego|możesz|oraz|jest|są)\b", re.I),
     }
     _CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
+    _UK_SPECIFIC_RE = re.compile(r"[іїєґІЇЄҐ]")
+    _UK_MARKERS_RE = re.compile(r"\b(будь\s+ласка|дякую|потрібно|треба|зроби|виправ|перевір|поясни|видаляй)\b", re.I)
+    _ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+    _HANGUL_RE = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF]")
     _KANA_RE = re.compile(r"[\u3040-\u30FF]")
     _HAN_RE = re.compile(r"[\u4E00-\u9FFF]")
 
     @classmethod
     def detect_language(cls, text: str) -> str:
-        """Best-guess prompt language: en, es, de, fr, pt, it, ru, zh or ja."""
+        """Best-guess prompt language: en, es, de, fr, pt, it, ru, uk, zh, ja, ko, ar, tr or pl."""
         text = text or ""
         if cls._KANA_RE.search(text):
             return "ja"
+        if cls._HANGUL_RE.search(text):
+            return "ko"
         if cls._HAN_RE.search(text):
             return "zh"
+        if len(cls._ARABIC_RE.findall(text)) >= 2:
+            return "ar"
         if len(cls._CYRILLIC_RE.findall(text)) >= 3:
+            if cls._UK_SPECIFIC_RE.search(text) or cls._UK_MARKERS_RE.search(text):
+                return "uk"
             return "ru"
         scores = {lang: len({m.lower() for m in rx.findall(text)}) for lang, rx in cls._LANG_MARKERS.items()}
         best = max((l for l in scores if l != "en"), key=lambda l: scores[l])
@@ -161,8 +210,9 @@ class PromptCompactor:
             r"tester\w*|"
             r"testar\w*|teste\w*|"
             r"collaudar\w*|"
-            r"тест\w*|протестируй\w*|покрыт\w*\s+тест\w*)\b|"
-            r"(测试|单测|断言|テスト|単体テスト)",
+            r"тест\w*|протестируй\w*|покрыт\w*\s+тест\w*|протестуй\w*|тестуван\w*|"
+            r"testuj\w*|przetestuj\w*|testów|testy)\b|"
+            r"(测试|单测|断言|テスト|単体テスト|테스트|단위\s*테스트|اختبار|اختبر)",
             re.I
         )),
         ("DEPLOY", re.compile(
@@ -202,8 +252,10 @@ class PromptCompactor:
             r"nettoy\w*|supprim\w*|effac\w*|"
             r"remov\w*|exclu(?:ir|a|i|am|ído|ída|indo)|apag\w*|"
             r"pulir\w*|"
-            r"удал\w*|почист\w*|очист\w*|сотри)\b|"
-            r"(清理|清除|删除|クリーンアップ|削除|クリーン)",
+            r"удал\w*|почист\w*|очист\w*|сотри|видал\w*|прибер\w*|"
+            r"sil(?:\s|$)|kaldır\w*|temizle\w*|"
+            r"usuń|usuwaj|wyczyść|skasuj)\b|"
+            r"(清理|清除|删除|クリーンアップ|削除|クリーン|삭제|제거|정리|지우|حذف|مسح|إزالة|ازالة|تنظيف|تحذف|تمسح|تزيل)",
             re.I
         )),
         ("CONFIG", re.compile(
@@ -254,8 +306,9 @@ class PromptCompactor:
             r"corrig\w*|répar\w*|débogu\w*|bogue\w*|"
             r"consert\w*|falha\w*|"
             r"risolv\w*|guast\w*|"
-            r"почин\w*|исправ\w*|баг\w*|ошибк\w*|не\s*работает|пада\w*|падени\w*|не\s*собирается|собирается|не\s*компилируется|сборк\w*|билд\w*)\b|"
-            r"(修复|修好|调试|报错|错误|崩溃|修正|デバッグ|バグ|エラー|不具合)",
+            r"почин\w*|исправ\w*|баг\w*|ошибк\w*|не\s*работает|пада\w*|падени\w*|не\s*собирается|собирается|не\s*компилируется|сборк\w*|билд\w*|виправ\w*|помилк\w*|"
+            r"napraw\w*|błąd|błędy|błęd\w*|düzelt\w*|hata\w*)\b|"
+            r"(修复|修好|调试|报错|错误|崩溃|修正|デバッグ|バグ|エラー|不具合|수정|오류|버그|고쳐|أصلح|إصلاح|خطأ)",
             re.I
         )),
         ("CREATE", re.compile(
@@ -278,8 +331,8 @@ class PromptCompactor:
             r"überprüf\w*|prüf\w*|analysier\w*|auditier\w*|"
             r"auditer|inspect\w*|vérifi\w*|"
             r"ispezion\w*|"
-            r"провер\w*|проанализируй\w*|аудит\w*|ревью|оцени\w*)\b|"
-            r"(审查|审核|检查|分析|验证|監査|レビュー|確認|診断|解析|検証)",
+            r"провер\w*|проанализируй\w*|аудит\w*|ревью|оцени\w*|перевір\w*|аналізуй\w*|kontrol\w*|sprawdź\w*)\b|"
+            r"(审查|审核|检查|分析|验证|監査|レビュー|確認|診断|解析|検証|검사|검토|분석|확인|فحص|مراجعة|تحليل)",
             re.I
         )),
         ("RUN", re.compile(
@@ -299,8 +352,9 @@ class PromptCompactor:
             r"erklären|warum|wie\s+funktioniert|was\s+ist|"
             r"expliquer|pourquoi|comment\s+fonctionne|"
             r"spiegare|perch[eé]|come\s+funziona|"
-            r"объясн\w*|почему|как\s+работает|что\s+делает|поясн\w*)\b|"
-            r"(解释|为什么|如何工作|什么作用|说明|説明|なぜ|どう動く|どういうこと|解説)",
+            r"объясн\w*|почему|как\s+работает|что\s+делает|поясн\w*|чому|як\s+працює|"
+            r"wyjaśnij\w*|dlaczego|jak\s+działa|açıkla\w*|neden|nasıl\s+çalış\w*)\b|"
+            r"(解释|为什么|如何工作|什么作用|说明|説明|なぜ|どう動く|どういうこと|解説|설명|어떻게\s*동작|왜|اشرح|لماذا|كيف\s+يعمل)",
             re.I
         )),
     ]
@@ -340,6 +394,7 @@ class PromptCompactor:
         "see", "check", "review", "edit", "fix", "update", "modify", "show",
         "find", "inspect", "refactor", "and", "to", "of", "on", "for",
         "изучи", "открой", "прочитай", "файл", "в", "на",
+        "у", "файлі", "в", "ملف", "الملف", "في", "pliku", "plik", "dosyasında", "dosya",
     ))
 
     @classmethod
@@ -394,24 +449,24 @@ class PromptCompactor:
     ]
 
     SYMBOL_KEYWORDS = (
-        r"(?:function|función|funcion|funktion|fonction|função|funcao|funzione|функци[яиейюь]*|"
-        r"method|método|metodo|methode|méthode|метод[аеуомы]*|"
-        r"class|clase|klasse|classe|класс[аеуомы]*|"
+        r"(?:function|función|funcion|funktion|fonction|função|funcao|funzione|функци[яиейюь]*|функці[яіїйюь]*|funkcj[aęiy]\w*|fonksiyon\w*|الدالة|دالة|للدالة|"
+        r"method|método|metodo|methode|méthode|метод[аеуомы]*|metod[aęy]\w*|metot\w*|"
+        r"class|clase|klasse|classe|класс[аеуомы]*|клас[ауі]*|klas[aęy]\w*|sınıf\w*|"
         r"handler|gestionnaire|gestore|хэндлер\w*|"
         r"endpoint|эндпоинт\w*|enrutador|"
         r"component|componente|composant|komponente|компонент\w*|"
         r"route|ruta|роут\w*|"
         r"hook|хук\w*|"
-        r"service|servicio|serviço|servizio|dienst|сервис\w*|"
-        r"controller|controlador|contrôleur|controleur|контроллер\w*|"
-        r"variable|variável|variavel|variabile|переменн[уюаяые]+|"
-        r"interface|interfaz|schnittstelle|interfaccia|интерфейс\w*|"
+        r"service|servicio|serviço|servizio|dienst|сервис\w*|сервіс\w*|"
+        r"controller|controlador|contrôleur|controleur|контроллер\w*|контролер\w*|"
+        r"variable|variável|variavel|variabile|переменн[уюаяые]+|змінн\w*|"
+        r"interface|interfaz|schnittstelle|interfaccia|интерфейс\w*|інтерфейс\w*|"
         r"type|tipo|typ|тип\w*|"
         r"struct|estructura|struktur|structure|struttura|структур\w*|"
         r"symbol|símbolo|simbolo|symbole|символ\w*)"
     )
     SYMBOL_REGEX_KEYWORD = re.compile(SYMBOL_KEYWORDS + r"\s+[`'\"\(]?([a-zA-Z_][a-zA-Z0-9_]*)", re.I)
-    SYMBOL_CJK_KW = r"(?:函数|方法|类|接口|类型|结构体|变量|端点|组件|関数|メソッド|クラス|ハンドラー|エンドポイント|コンポーネント|変数|型|構造体)"
+    SYMBOL_CJK_KW = r"(?:函数|方法|类|接口|类型|结构体|变量|端点|组件|関数|メソッド|クラス|ハンドラー|エンドポイント|コンポーネント|変数|型|構造体|함수|메서드|클래스|인터페이스|타입|구조체|변수|엔드포인트|컴포넌트)"
     SYMBOL_REGEX_CJK_PREFIX = re.compile(SYMBOL_CJK_KW + r"[\s`'\"\(]*([a-zA-Z_][a-zA-Z0-9_]*)")
     SYMBOL_REGEX_CJK_SUFFIX = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)[\s`'\"\)]*" + SYMBOL_CJK_KW)
     SYMBOL_REGEX_BACKTICK = re.compile(r"`([a-zA-Z_][a-zA-Z0-9_]*)`")
@@ -423,19 +478,41 @@ class PromptCompactor:
     _QUESTION_LEAD = re.compile(
         r"^\s*(?:\d+[.)]\s*)?(?:"
         r"how|what|why|which|where|when|who|is|are|does|did|was|were|has|"
-        r"как\w*|что|почему|зачем|где|когда|какой|какая|какие|каков\w*)\b",
+        r"как\w*|что|почему|зачем|где|когда|какой|какая|какие|каков\w*|"
+        r"як|що|чому|навіщо|де|коли|який|яка|які|"
+        r"jak|co|dlaczego|gdzie|kiedy|"
+        r"nasıl|ne|neden|nerede|ne\s+zaman|"
+        r"كيف|ما|ماذا|لماذا|أين|متى)\b",
         re.I,
     )
     # Russian interrogative particle: "засинкано ли", "всё ли", "есть ли".
-    _RU_LI_PARTICLE = re.compile(r"\w\s+ли\b", re.I)
+    _RU_LI_PARTICLE = re.compile(r"\w\s+(?:ли|чи)\b", re.I)
     _REVIEW_LEAD = re.compile(
         r"^\s*(?:\d+[.)]\s*)?(?:check|verify|review|assess|evaluate|audit|"
-        r"провер\w*|оцени\w*)\b",
+        r"провер\w*|оцени\w*|перевір\w*|оціни\w*|sprawdź\w*|kontrol\w*)\b",
         re.I,
     )
     _POLITE_REQUEST = re.compile(
         r"\b(?:can|could|would|will)\s+you\b|\bplease\b|"
-        r"\b(?:можешь|можете|сможешь|сможете|пожалуйста)\b",
+        r"\b(?:можешь|можете|сможешь|сможете|пожалуйста|будь\s+ласка|можеш|proszę|lütfen)\b|"
+        r"(?:من\s+فضلك|부탁드립니다|부탁합니다|부탁해요|부탁해)",
+        re.I,
+    )
+    _NEGATED_DESTRUCTIVE_RE = re.compile(
+        r"(?:\b(?:not|never|don't|do\s+not|no\s+need\s+to|without)\s+(?:\w+\s+){0,2}(?:delete|remove|clean(?:up)?|prune|drop)\b"
+        r"|\b(?:не|ніколи\s+не|никогда\s+не|без\s+того\s+чтобы)\s+(?:[^\W\d_]+\s+){0,2}(?:удаля\w*|удал\w*|очищ\w*|чист\w*|снос\w*|сбрас\w*|дроп\w*|видаля\w*|видал\w*|прибир\w*|стирай\w*)\b"
+        r"|\b(?:no|nunca|jam[aá]s|sin)\s+(?:\w+\s+){0,2}(?:borr\w*|elimin\w*|quit\w*|limpi\w*)\b"
+        r"|\b(?:nicht|niemals|nie|ohne)\s+(?:\w+\s+){0,2}(?:l[öo]sch\w*|entfern\w*|bereinig\w*|aufr[äa]um\w*)\b"
+        r"|\b(?:l[öo]sch|entfern|bereinig|aufr[äa]um)\w*\s+(?:[^\s,;!?]+\s+){0,3}nicht\b"
+        r"|\b(?:ne|n'|sans)\s+(?:pas\s+|jamais\s+)?(?:supprim\w*|effac\w*|nettoy\w*)\b"
+        r"|\b(?:n[aã]o|nunca|jamais|sem)\s+(?:\w+\s+){0,2}(?:apag\w*|remov\w*|exclu\w*|limp\w*)\b"
+        r"|\b(?:non|mai|senza)\s+(?:\w+\s+){0,2}(?:cancell\w*|elimin\w*|rimuov\w*|pulir\w*)\b"
+        r"|\b(?:nie|nigdy\s+nie|bez)\s+(?:\w+\s+){0,2}(?:usuwa\w*|usu[nń]\w*|czy[sś][cć]\w*|wyczy[sś][cć]\w*|kasuj\w*|skasuj\w*)\b"
+        r"|\b(?:silme\w*|kald[ıi]rma\w*|temizleme\w*)\b"
+        r"|(?:不要|别|別|勿|无需|不用)[^\n。！？!?]{0,6}(?:删除|删掉|清理|清除|移除)"
+        r"|(?:削除|消去|消さ|消す|クリーン|除去)[^\n。！？!?]{0,6}(?:しないで|するな|ない|せず|不要|禁止)"
+        r"|(?:삭제|제거|지우|정리)[^\n!?]{0,8}(?:하지\s*마|하지\s*말|말고|않|마세요|금지)"
+        r"|(?:لا|لن|لم|عدم|بدون)\s+(?:\S+\s+){0,2}(?:حذف|مسح|إزالة|ازالة|تنظيف|تحذف|تمسح|تزيل))",
         re.I,
     )
     _QUESTION_DEMOTABLE = frozenset(("CREATE", "REFACTOR", "UPDATE", "CLEAN", "CONFIG", "DEPLOY"))
@@ -480,7 +557,7 @@ class PromptCompactor:
         the object of an edit."""
         esc = re.escape(target_file)
         enum_rx = re.compile(
-            r"(?:,|\b(?:and|or|и|или)\b)\s*" + esc + r"|" + esc + r"\s*(?:,|\s(?:and|or|и|или)\b)",
+            r"(?:,|\b(?:and|or|и|или|та|або|i|lub|ve|veya|y|o|und|oder|et|ou|e|و|أو)\b)\s*" + esc + r"|" + esc + r"\s*(?:,|\s(?:and|or|и|или|та|або|i|lub|ve|veya|y|o|und|oder|et|ou|e|و|أو)\b)",
             re.I,
         )
         return any(
@@ -798,17 +875,10 @@ class PromptCompactor:
 
         action = "TASK"
         matched_action_regex = None
-        # A negated destructive verb is not an instruction ("do NOT delete"):
-        # leaving it to ACTION_PATTERNS compiled the prompt to CLEAN and the
-        # compactor dropped the actual request.
-        negated_destructive = re.search(
-            r"(?:\b(?:not|never|don't|do\s+not|no\s+need\s+to|without)\s+"
-            r"(?:\w+\s+){0,2}(?:delete|remove|clean(?:up)?|prune|drop)\b"
-            r"|(?:\b(?:не|никогда\s+не|без\s+того\s+чтобы)\s+(?:[^\W\d_]+\s+){0,2}"
-            r"(?:удаля\w*|удал\w*|очищ\w*|чист\w*|снос\w*|сбрас\w*|дроп\w*)\b))",
-            raw_text,
-            re.I,
-        ) is not None
+        # A negated destructive verb is not an instruction ("do NOT delete", "no borres",
+        # "lösche ... nicht", "ne supprime pas", "silme", "不要删除", "削除しないで", "삭제하지 마", "لا تحذف"):
+        # leaving it to ACTION_PATTERNS compiled the prompt to CLEAN and dropped the real request.
+        negated_destructive = cls._NEGATED_DESTRUCTIVE_RE.search(raw_text) is not None
         candidates: List[Tuple[int, str, re.Pattern]] = []
         for idx, (act_name, regex) in enumerate(cls.ACTION_PATTERNS):
             if act_name == "CLEAN" and negated_destructive:
@@ -872,7 +942,7 @@ class PromptCompactor:
             for regex, _ in cls.TRAIT_MAPPINGS:
                 delta = regex.sub(" ", delta)
 
-            delta = re.sub(r"[\.,:;\"'\(\)\[\]\{\}`\?¿¡！。，：；“”‘’「」『』、]", " ", delta)
+            delta = re.sub(r"[\.,:;\"'\(\)\[\]\{\}`\?¿¡؟،؛！。，：；“”‘’「」『』、]", " ", delta)
             for tok, orig_val in protected_spans.items():
                 delta = delta.replace(tok, orig_val)
             delta = re.sub(r"\s+", " ", delta).strip()
