@@ -1,0 +1,11 @@
+{
+  "hook_event_name": "PreToolUse",
+  "host": "zcode",
+  "session_id": "zc-sess-001",
+  "cwd": "/workspace/demo-repo",
+  "tool_name": "mcp__tokensafe__scoped_search",
+  "tool_input": {
+    "query": "main",
+    "path": "src"
+  }
+}

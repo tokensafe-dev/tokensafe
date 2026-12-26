@@ -1,0 +1,20 @@
+{
+  "hook_event_name": "PreToolUse",
+  "host": "kimi",
+  "session_id": "km-sess-001",
+  "cwd": "/workspace/demo-repo",
+  "tool_name": "mcp__tokensafe__apply_edits",
+  "tool_input": {
+    "edits": [
+      {
+        "path": "src/app.py",
+        "hunks": [
+          {
+            "target": ["return 0"],
+            "replacement": ["return 1"]
+          }
+        ]
+      }
+    ]
+  }
+}

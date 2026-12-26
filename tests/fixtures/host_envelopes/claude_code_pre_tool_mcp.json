@@ -1,0 +1,10 @@
+{
+  "hook_event_name": "PreToolUse",
+  "host": "claude_code",
+  "session_id": "cc-sess-001",
+  "cwd": "/workspace/demo-repo",
+  "tool_name": "mcp__tokensafe__smart_read_file",
+  "tool_input": {
+    "path": "src/app.py"
+  }
+}

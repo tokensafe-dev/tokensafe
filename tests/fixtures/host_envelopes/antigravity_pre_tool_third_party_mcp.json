@@ -1,0 +1,14 @@
+{
+  "hook_event_name": "PreToolUse",
+  "host": "antigravity",
+  "conversation_id": "conv-ag-002",
+  "cwd": "/workspace/demo-repo",
+  "tool_name": "call_mcp_tool",
+  "tool_input": {
+    "ServerName": "supabase",
+    "ToolName": "execute_sql",
+    "Arguments": {
+      "query": "SELECT 1"
+    }
+  }
+}

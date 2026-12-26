@@ -1,0 +1,10 @@
+{
+  "hook_event_name": "PreToolUse",
+  "host": "cursor",
+  "session_id": "cur-sess-001",
+  "cwd": "/workspace/demo-repo",
+  "tool_name": "Shell",
+  "tool_input": {
+    "command": "git status"
+  }
+}

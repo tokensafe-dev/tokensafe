@@ -116,6 +116,12 @@ jobs:
           tests.test_workspace_roots tests.test_paths_windows tests.test_installer_hosts
           tests.test_environment_auditor tests.test_upgrade_repair
           tests.test_oumv_containment tests.test_project_memory
+          tests.test_proxy_edge_cases tests.test_mcp_edge_cases
+          tests.test_provider_contracts tests.test_host_envelope_fixtures
+          tests.test_session_audit tests.test_v526_phase1_ingress_compactor
+          tests.test_v526_phase2_wire_tools_and_gateway
+          tests.test_v526_phase3_output_and_loop_breaker
+          tests.test_v526_phase4_cache_hardening
       - name: Run the stdio UTF-8 suite without the UTF-8 environment override
         env:
           PYTHONUTF8: "0"
@@ -153,6 +159,29 @@ jobs:
           python -m coverage report --include='tokensafe/license_manager.py' --fail-under=80
           python -m coverage report --include='tokensafe/team_cache.py' --fail-under=61
           python -m coverage report --include='tokensafe/telemetry_sync.py' --fail-under=66
+      - name: Measure Branch Coverage (hardened proxy, MCP & session modules)
+        env:
+          TOKENSAFE_DATA_DIR: ${{ runner.temp }}/tokensafe-branch-cov
+          TOKENSAFE_DB_PATH: ${{ runner.temp }}/tokensafe-branch-cov/metrics.db
+        run: |
+          set -euo pipefail
+          python -m coverage run --branch --data-file=.coverage.branch --source=tokensafe -m unittest \
+            tests.test_proxy_edge_cases tests.test_mcp_edge_cases tests.test_provider_contracts \
+            tests.test_host_envelope_fixtures tests.test_session_audit \
+            tests.test_v526_phase1_ingress_compactor tests.test_v526_phase2_wire_tools_and_gateway \
+            tests.test_v526_phase3_output_and_loop_breaker tests.test_v526_phase4_cache_hardening \
+            tests.test_cache_normalizer tests.test_governor tests.test_secret_redactor \
+            tests.test_host_session_binding
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/tool_compressor.py' --fail-under=78
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/loop_breaker.py' --fail-under=80
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/ingress_compactor.py' --fail-under=70
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/streaming.py' --fail-under=65
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/cache_normalizer.py' --fail-under=74
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/mcp_gateway.py' --fail-under=70
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/secret_redactor.py' --fail-under=72
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/host_session.py' --fail-under=75
+          python -m coverage report --data-file=.coverage.branch --include='tokensafe/session_audit.py' --fail-under=75
+          rm -f .coverage.branch
 
   # tree-sitter and Pillow are optional accelerators. This job removes them and
   # proves the stdlib fallback carries the AST/skeleton/graph path.
@@ -175,6 +204,30 @@ jobs:
         run: |
           python -m unittest tests.test_treesitter_fallback \
             tests.test_slicer tests.test_slicer_properties tests.test_graph_engine tests.test_docs_truth
+
+  # Keyless live edge checks, symbol-fidelity audit, provider contract matrix,
+  # golden host envelopes, and local session self-audit run on every push/PR.
+  edge-and-fidelity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run keyless live edge scenarios (gateway, replay)
+        run: python3 scripts/bench_edge_live.py --scenarios gateway,replay
+      - name: Verify MCP symbol fidelity
+        run: python3 scripts/mcp_symbol_fidelity.py
+      - name: Run contract matrix, host envelope & session audit suites
+        run: python3 -m unittest tests.test_provider_contracts tests.test_host_envelope_fixtures tests.test_session_audit
 
   # The hook runs on every tool call; p95 above the budget is a product bug.
   hook-latency:
@@ -336,7 +389,8 @@ jobs:
             tokensafe/read_baseline.py \
             tokensafe/review_contracts.py \
             tokensafe/stdio_io.py \
-            tokensafe/workspace_roots.py
+            tokensafe/workspace_roots.py \
+            tokensafe/session_audit.py
           ruff check --select C901,PLR0915 \
             tokensafe/repo_layout.py \
             tokensafe/wiring_state.py \
@@ -347,7 +401,8 @@ jobs:
             tokensafe/oumv_policy.py \
             tokensafe/read_baseline.py \
             tokensafe/review_contracts.py \
-            tokensafe/stdio_io.py
+            tokensafe/stdio_io.py \
+            tokensafe/session_audit.py
           vulture \
             tokensafe/repo_layout.py \
             tokensafe/wiring_state.py \
@@ -360,6 +415,7 @@ jobs:
             tokensafe/review_contracts.py \
             tokensafe/stdio_io.py \
             tokensafe/workspace_roots.py \
+            tokensafe/session_audit.py \
             vulture_whitelist.py --min-confidence 60
 
       - name: Security pattern scan (semgrep)

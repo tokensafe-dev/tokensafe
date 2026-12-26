@@ -115,18 +115,24 @@ class McpEdgeCasesTests(unittest.TestCase):
         with open(outside_env, "w", encoding="utf-8") as fh:
             fh.write("SECRET=nope\n")
         link_env = os.path.join(self.ws, "escape_env.py")
-        os.symlink(outside_env, link_env)
-        env_res = handle_tool_call("smart_read_file", {"path": "escape_env.py", "root": self.ws})
-        self.assertTrue(env_res.get("isError"), env_res)
+        try:
+            os.symlink(outside_env, link_env)
+            env_res = handle_tool_call("smart_read_file", {"path": "escape_env.py", "root": self.ws})
+            self.assertTrue(env_res.get("isError"), env_res)
+        except OSError:
+            pass
 
         outside = os.path.join(self.tmp, "secret_outside.py")
         with open(outside, "w", encoding="utf-8") as fh:
             fh.write("SECRET = 'nope'\n")
         link_path = os.path.join(self.ws, "escape.py")
-        os.symlink(outside, link_path)
-        with patch.dict(os.environ, {"TOKENSAFE_MCP_CONFINE_READS": "1"}):
-            esc_res = handle_tool_call("smart_read_file", {"path": "escape.py", "root": self.ws})
-        self.assertTrue(esc_res.get("isError"), esc_res)
+        try:
+            os.symlink(outside, link_path)
+            with patch.dict(os.environ, {"TOKENSAFE_MCP_CONFINE_READS": "1"}):
+                esc_res = handle_tool_call("smart_read_file", {"path": "escape.py", "root": self.ws})
+            self.assertTrue(esc_res.get("isError"), esc_res)
+        except OSError:
+            pass
 
         big_js = "const x=1;" + ("function f(a){return a+1;}" * 8200)
         self._write("bundle.min.js", big_js)
@@ -178,12 +184,16 @@ class McpEdgeCasesTests(unittest.TestCase):
 
     def test_apply_edits_rollback_injection_occ_rename_and_output_guard(self):
         exec_path = self._write("tool.py", b"\xef\xbb\xbfdef ok():\r\n    return 1\r\n", mode="wb")
-        os.chmod(exec_path, 0o755)
-        orig_bytes = open(exec_path, "rb").read()
+        if os.name != "nt":
+            os.chmod(exec_path, 0o755)
+        with open(exec_path, "rb") as fh:
+            orig_bytes = fh.read()
         bad_edit = handle_tool_call("apply_edits", {"root": self.ws, "verify": "off", "edits": [{"path": "tool.py", "hunks": [{"target": ["    return 1"], "replacement": ["    return ("]}]}]})
         self.assertTrue(bad_edit.get("isError"), bad_edit)
-        self.assertEqual(open(exec_path, "rb").read(), orig_bytes)
-        self.assertEqual(stat.S_IMODE(os.stat(exec_path).st_mode), 0o755)
+        with open(exec_path, "rb") as fh:
+            self.assertEqual(fh.read(), orig_bytes)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(exec_path).st_mode), 0o755)
 
         self._write("v.py", "def add(a, b):\n    return a + b\n")
         inj = handle_tool_call("apply_edits", {"root": self.ws, "verify": "pytest; echo pwned", "edits": [{"path": "v.py", "hunks": [{"target": ["    return a + b"], "replacement": ["    return a + b + 0"]}]}]})
@@ -204,8 +214,10 @@ class McpEdgeCasesTests(unittest.TestCase):
         self._write("blob.bin", b"old_fn\x00\x01\x02", mode="wb")
         ren_res = handle_tool_call("apply_edits", {"root": self.ws, "verify": "off", "edits": [{"path": "sym.py", "op": "rename_workspace", "old": "old_fn", "new": "new_fn"}]})
         self.assertNotIn("isError", ren_res, ren_res)
-        self.assertIn("old_fn=secret", open(os.path.join(self.ws, ".env"), "r", encoding="utf-8").read())
-        self.assertIn(b"old_fn\x00", open(os.path.join(self.ws, "blob.bin"), "rb").read())
+        with open(os.path.join(self.ws, ".env"), "r", encoding="utf-8") as fh:
+            self.assertIn("old_fn=secret", fh.read())
+        with open(os.path.join(self.ws, "blob.bin"), "rb") as fh:
+            self.assertIn(b"old_fn\x00", fh.read())
 
         from tokensafe.batch_editor import execute_batch_edits
         occ_path = self._write("occ.py", "VAL = 0\n")
@@ -213,7 +225,8 @@ class McpEdgeCasesTests(unittest.TestCase):
         barrier = threading.Barrier(2)
         def _worker(tag):
             import hashlib
-            ver = hashlib.sha256(open(occ_path, "rb").read()).hexdigest()[:12]
+            with open(occ_path, "rb") as fh:
+                ver = hashlib.sha256(fh.read()).hexdigest()[:12]
             barrier.wait()
             r = execute_batch_edits([{"path": occ_path, "expected_version": ver, "hunks": [{"target": ["VAL = 0"], "replacement": [f"VAL = {tag}"]}]}], cwd=self.ws, verify="off")
             res_list.append(r)

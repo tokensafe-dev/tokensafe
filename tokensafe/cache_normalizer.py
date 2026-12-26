@@ -81,6 +81,33 @@ def _count_existing_cache_controls(tools: Optional[List[Any]], messages: List[Di
     return count
 
 
+def _enforce_monotonic_cache_ttl(tools: Optional[List[Any]], messages: List[Dict[str, Any]]) -> None:
+    """Ensure no '1h' cache_control breakpoint appears after a '5m' breakpoint."""
+    seen_short = False
+    if isinstance(tools, list):
+        for t in tools:
+            if isinstance(t, dict) and isinstance(t.get("cache_control"), dict):
+                cc = t["cache_control"]
+                if str(cc.get("ttl") or "5m").strip().lower() != "1h":
+                    seen_short = True
+                elif seen_short:
+                    downgraded = dict(cc)
+                    downgraded.pop("ttl", None)
+                    t["cache_control"] = downgraded
+    for m in messages:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and isinstance(b.get("cache_control"), dict):
+                    cc = b["cache_control"]
+                    if str(cc.get("ttl") or "5m").strip().lower() != "1h":
+                        seen_short = True
+                    elif seen_short:
+                        downgraded = dict(cc)
+                        downgraded.pop("ttl", None)
+                        b["cache_control"] = downgraded
+
+
 def _has_shorter_ttl_breakpoint(tools: Optional[List[Any]], messages: List[Dict[str, Any]], upto_msg_idx: int) -> bool:
     """Return True if any cache_control in tools or messages[:upto_msg_idx] has TTL != '1h'."""
     if isinstance(tools, list):
@@ -339,6 +366,9 @@ class PromptCacheNormalizer:
                     )
                     if upto_tokens >= 1024 and _inject_cache_control_on_msg(normalized[penultimate_idx]):
                         breakpoints_injected += 1
+
+        if provider == "anthropic":
+            _enforce_monotonic_cache_ttl(norm_tools, normalized)
 
         meta: Dict[str, Any] = {
             "prefix_tokens": prefix_tokens,

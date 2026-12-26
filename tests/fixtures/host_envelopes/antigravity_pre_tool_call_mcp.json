@@ -1,0 +1,14 @@
+{
+  "hook_event_name": "PreToolUse",
+  "host": "antigravity",
+  "conversation_id": "conv-ag-001",
+  "cwd": "/workspace/demo-repo",
+  "tool_name": "call_mcp_tool",
+  "tool_input": {
+    "ServerName": "tokensafe",
+    "ToolName": "smart_read_file",
+    "Arguments": {
+      "path": "src/app.py"
+    }
+  }
+}

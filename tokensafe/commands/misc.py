@@ -280,6 +280,31 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
             print("\n" + _prompt_audit.render(_report))
         return
 
+    # `doctor --audit-recent` inspects local metrics.db, swallowed_errors.json,
+    # and proxy.log tail for unknown tools, unbound MCP calls, parse drops, and HTTP 4xx/5xx.
+    if "--audit-recent" in args or "audit-recent" in args:
+        from tokensafe import session_audit as _session_audit
+        _days = 7
+        for _i, _arg in enumerate(args):
+            if _arg == "--days" and _i + 1 < len(args):
+                try:
+                    _days = max(1, int(args[_i + 1]))
+                except ValueError:
+                    _days = 7
+            elif _arg.startswith("--days="):
+                try:
+                    _days = max(1, int(_arg.split("=", 1)[1]))
+                except ValueError:
+                    _days = 7
+        _report = _session_audit.audit_recent_sessions(days=_days)
+        if "--json" in args:
+            print(json.dumps(_report, indent=2, ensure_ascii=False))
+        else:
+            print(_session_audit.render_session_audit(_report))
+        if "--strict" in args and any(f.get("severity") == "high" for f in _report.get("findings") or []):
+            sys.exit(1)
+        return
+
     # `doctor --hook-budget` measures model-visible hook injections against
     # token budgets. Read-only: report first, exit 1 only with --strict.
     if "--hook-budget" in args or "hook-budget" in args:
