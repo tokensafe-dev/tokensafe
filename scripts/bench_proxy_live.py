@@ -190,23 +190,29 @@ def _run_one(
     use_mem = "+mem" in base_arm
     profile = base_arm.replace("+mem", "")
 
-    ws_src = task.get("fixture_dir") or task.get("workspace") or task.get("repo") or "."
-    if not os.path.isabs(ws_src):
-        cand = os.path.join(ROOT, ws_src)
-        if not os.path.isdir(cand):
-            cand = os.path.join(ROOT, "docs", ws_src)
-        ws_src = cand
+    raw_ws = task.get("fixture_dir") or task.get("workspace") or task.get("repo")
+    is_fixture = bool(raw_ws and str(raw_ws).strip() != ".")
     tmp_ws = tempfile.mkdtemp(prefix="ts_bench_ws_")
     try:
-        shutil.copytree(ws_src, tmp_ws, dirs_exist_ok=True)
+        if is_fixture:
+            ws_src = str(raw_ws)
+            if not os.path.isabs(ws_src):
+                cand = os.path.join(ROOT, ws_src)
+                if not os.path.isdir(cand):
+                    cand = os.path.join(ROOT, "docs", ws_src)
+                ws_src = cand
+            shutil.copytree(ws_src, tmp_ws, dirs_exist_ok=True)
+            tool_root = tmp_ws
+        else:
+            tool_root = ROOT
         test_cmd = str(task.get("verify_cmd") or task.get("test_cmd") or "")
 
         from tokensafe.eval_harness import _TOOL_PLAIN_GREP, _TOOL_PLAIN_READ, _TOOL_RUN_TESTS, _TOOL_WRITE, _TOOL_WRITE_FILE
         if profile == "plain":
             tools = [_TOOL_PLAIN_READ, _TOOL_PLAIN_GREP, _TOOL_RUN_TESTS, _TOOL_WRITE_FILE, _TOOL_WRITE]
-            reg = _plain_tools(ROOT, tmp_ws, test_cmd=test_cmd)
+            reg = _plain_tools(tool_root, tmp_ws, test_cmd=test_cmd)
         else:
-            tools_schemas, reg = _profile_tools(ROOT, tmp_ws, profile, test_cmd=test_cmd)
+            tools_schemas, reg = _profile_tools(tool_root, tmp_ws, profile, test_cmd=test_cmd)
             tools = _as_function_tools(tools_schemas) + [_TOOL_WRITE]
             if test_cmd:
                 tools.append(_TOOL_RUN_TESTS)
@@ -219,10 +225,10 @@ def _run_one(
         import urllib.request as _ur
         _orig_req = _ur.Request
         if use_proxy:
-            os.environ["TOKENSAFE_ACTIVE_WORKSPACE"] = ws_src
+            os.environ["TOKENSAFE_ACTIVE_WORKSPACE"] = tool_root
             def _ws_req(url, data=None, headers=None, *a, **kw):
                 h = dict(headers or {})
-                h.setdefault("x-tokensafe-workspace", ws_src)
+                h.setdefault("x-tokensafe-workspace", tool_root)
                 return _orig_req(url, data=data, headers=h, *a, **kw)
             _ur.Request = _ws_req
         client = DeepSeekClient(

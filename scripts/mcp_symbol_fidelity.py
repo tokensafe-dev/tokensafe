@@ -65,7 +65,7 @@ def _loose(probe: str, haystack: str) -> bool:
     return probe.replace('"', "'") in haystack.replace('"', "'")
 
 
-def _statement_probes(node: ast.AST):
+def _statement_probes(node: ast.AST, source_lines: list[str] | None = None):
     statements = list(getattr(node, "body", []))
     if statements and isinstance(statements[0], ast.Expr) and \
             isinstance(getattr(statements[0], "value", None), ast.Constant) and \
@@ -77,6 +77,14 @@ def _statement_probes(node: ast.AST):
             # Nested declarations are folded by design; their shape is asserted
             # by the enclosing body.
             continue
+        if source_lines is not None:
+            start = getattr(statement, "lineno", None)
+            end = getattr(statement, "end_lineno", start)
+            if isinstance(start, int) and isinstance(end, int):
+                for ln in range(start, end + 1):
+                    if 1 <= ln <= len(source_lines):
+                        lines.append(source_lines[ln - 1])
+                continue
         lines.extend(ast.unparse(statement).splitlines())
     picked = []
     for index in sorted({0, len(lines) - 1, len(lines) // 2,
@@ -143,7 +151,7 @@ def main(argv=None) -> int:
             declarations = _declarations(path)
         except (OSError, SyntaxError):
             continue
-        candidates.append((len(source), path, declarations, source.count("\n") + 1))
+        candidates.append((len(source), path, declarations, source.splitlines()))
     candidates.sort(reverse=True)
     candidates = candidates[: max(1, args.files)]
 
@@ -152,9 +160,9 @@ def main(argv=None) -> int:
     per_file = collections.Counter()
     per_file_total = collections.Counter()
 
-    for _size, path, declarations, _lines in candidates:
+    for _size, path, declarations, source_lines in candidates:
         for name, node, kind in declarations:
-            probes = _statement_probes(node)
+            probes = _statement_probes(node, source_lines)
             if not probes:
                 continue
             per_file_total[os.path.basename(path)] += 1
