@@ -38,7 +38,7 @@ VERSION_FILES = [
     ".codex-plugin/plugin.json", ".agents/plugins/marketplace.json", "kimi.plugin.json",
     ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
     "tokensafe/version_checker.py", "tokensafe/mcp_server.py",
-    "tokensafe/telemetry_sync.py", "server.json",
+    "tokensafe/telemetry_sync.py", "server.json", "AGENTS.md",
 ]
 
 
@@ -262,6 +262,12 @@ def bump_version(target: str) -> str:
         f'TokenSafe-Sync/{new_version}'
     )
 
+    # 8. AGENTS.md (embedded tokensafe:rules version marker)
+    replace_in_file(
+        "AGENTS.md",
+        r'<!-- tokensafe:rules v[0-9]+\.[0-9]+\.[0-9]+ -->',
+        f'<!-- tokensafe:rules v{new_version} -->'
+    )
 
 
     # 9. server.json (Official MCP Registry manifest)
@@ -390,6 +396,8 @@ def verify_version_consistency(expected: Optional[str] = None) -> Tuple[bool, Li
                 "derive it from tokensafe.__version__ instead"
             )
     check("tokensafe/telemetry_sync.py", f"TokenSafe-Sync/{version}", "sync UA")
+    if os.path.exists(os.path.join(PROJECT_ROOT, "AGENTS.md")):
+        check("AGENTS.md", f"<!-- tokensafe:rules v{version} -->", "rules marker")
 
     try:
         with open(os.path.join(PROJECT_ROOT, "server.json"), "r", encoding="utf-8") as f:

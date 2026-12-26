@@ -113,7 +113,7 @@ class McpServerVersionTest(unittest.TestCase):
             ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
             "tokensafe/version_checker.py", "tokensafe/mcp_server.py",
             "tokensafe/mcp/_shared.py", "tokensafe/telemetry_sync.py",
-            "server.json",
+            "server.json", "AGENTS.md",
         ]
         version = release.get_current_version()
         with tempfile.TemporaryDirectory() as tmp:
@@ -196,6 +196,21 @@ class ResumeAndDeployOptimizationTest(unittest.TestCase):
         self.assertTrue(release._should_dispatch_api_deploy("already synced", "5.26.5", prod_live_fn=lambda v: False))
         self.assertTrue(release._should_dispatch_api_deploy("synced & pushed", "5.26.5", prod_live_fn=lambda v: True))
         self.assertTrue(release._should_dispatch_api_deploy("already synced", "5.26.5", prod_live_fn=lambda v: (_ for _ in ()).throw(RuntimeError("net"))))
+
+    def test_verify_catches_stale_agents_md_rules_marker(self):
+        version = release.get_current_version()
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in release.VERSION_FILES:
+                dst = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(os.path.join(REPO, rel), dst)
+            agents_path = os.path.join(tmp, "AGENTS.md")
+            txt = open(agents_path, encoding="utf-8").read().replace(f"v{version}", "v0.0.1")
+            open(agents_path, "w", encoding="utf-8").write(txt)
+            with patch.object(release, "PROJECT_ROOT", tmp):
+                ok, problems = release.verify_version_consistency(version)
+        self.assertFalse(ok)
+        self.assertTrue(any("AGENTS.md" in p for p in problems), problems)
 
 
 if __name__ == "__main__":
