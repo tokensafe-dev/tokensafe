@@ -85,13 +85,21 @@ def normalize_mcp_call(tool: str, args: Any) -> Any:
     if tool_base(tool).lower() not in _MCP_BRIDGE_TOOLS or not isinstance(args, dict):
         return tool, args
     inner_name = ""
-    for key in ("Name", "name", "tool", "toolName", "tool_name", "mcp_tool", "mcpTool"):
+    for key in ("ToolName", "Name", "name", "tool", "toolName", "tool_name", "mcp_tool", "mcpTool"):
         value = args.get(key)
         if isinstance(value, str) and value.strip():
             inner_name = value.strip()
             break
     if not inner_name:
         return tool, args
+    server_name = ""
+    for key in ("ServerName", "serverName", "server_name", "server", "mcp_server", "mcpServer"):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            server_name = value.strip()
+            break
+    if server_name and ":" not in inner_name and "/" not in inner_name and "__" not in inner_name:
+        inner_name = f"{server_name}:{inner_name}"
     inner_args: Any = {}
     for key in ("Arguments", "arguments", "args", "input", "params"):
         if key in args:
@@ -162,7 +170,12 @@ def record_tool_call(conversation_id: str, root: str, agent: str,
     """Write the marker the MCP server reads for this exact tool call."""
     if not conversation_id:
         return
+    was_bridge = tool_base(tool).lower() in _MCP_BRIDGE_TOOLS
     tool, args = normalize_mcp_call(tool, args)
+    if was_bridge and ":" in str(tool):
+        srv = str(tool).split(":", 1)[0].strip().lower()
+        if srv and "tokensafe" not in srv and srv != "oumv":
+            return
     data_dir = _data_dir()
     base = tool_base(tool)
     digest = args_digest(args)
@@ -231,7 +244,8 @@ def _pid_match(payload: Dict[str, Any], my_chain: set) -> bool:
 
 
 def resolve_conversation_details(tool: str, args: Any,
-                                 workspace: str = "") -> Tuple[str, bool, str]:
+                                 workspace: str = "",
+                                 consume: bool = False) -> Tuple[str, bool, str]:
     """Return `(conversation_id, exact, reason)` for this MCP tool call.
 
     Precedence: an args-hash match wins; when two windows produced the same
@@ -258,23 +272,29 @@ def resolve_conversation_details(tool: str, args: Any,
             continue
         if str(payload.get("tool_base") or "") != base:
             continue
-        candidates.append(payload)
+        candidates.append((path, payload))
     if candidates:
-        exact = [c for c in candidates if str(c.get("args_hash") or "") == digest]
-        pid_exact = [c for c in exact if _pid_match(c, my_chain)]
+        exact = [(p, c) for p, c in candidates if str(c.get("args_hash") or "") == digest]
+        pid_exact = [(p, c) for p, c in exact if _pid_match(c, my_chain)]
         for pool, reason in ((pid_exact, "tool_marker_pid"), (exact, "tool_marker")):
-            ids = {str(c.get("conversation_id") or "") for c in pool}
+            ids = {str(c.get("conversation_id") or "") for _p, c in pool}
             ids.discard("")
             if len(ids) == 1:
+                if consume:
+                    for marker_path, _c in pool:
+                        try:
+                            os.unlink(marker_path)
+                        except OSError:
+                            pass
                 return next(iter(ids)), True, reason
         # No exact args-hash match: a unique per-call marker is still safe when
         # only one window produced it (or the PID chain selects one window).
-        pid_candidates = [c for c in candidates if _pid_match(c, my_chain)]
+        pid_candidates = [(p, c) for p, c in candidates if _pid_match(c, my_chain)]
         for pool, reason in (
             (pid_candidates, "tool_marker_pid_unique"),
             (candidates, "tool_marker_unique"),
         ):
-            ids = {str(c.get("conversation_id") or "") for c in pool}
+            ids = {str(c.get("conversation_id") or "") for _p, c in pool}
             ids.discard("")
             if len(ids) == 1:
                 return next(iter(ids)), False, reason

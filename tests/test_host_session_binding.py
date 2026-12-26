@@ -384,6 +384,155 @@ class HostSessionBindingTest(unittest.TestCase):
             ).fetchone()
         self.assertEqual(row[0], "convA")
 
+    def test_normalize_mcp_call_unwraps_antigravity_pascal_case_and_json_args(self):
+        from tokensafe.host_session import normalize_mcp_call
+        name, args = normalize_mcp_call(
+            "call_mcp_tool",
+            {
+                "ServerName": "tokensafe",
+                "ToolName": "session_context",
+                "Arguments": {"action": "turn", "root": self.root},
+            },
+        )
+        self.assertEqual(name, "tokensafe:session_context")
+        self.assertEqual(args, {"action": "turn", "root": self.root})
+
+        name2, args2 = normalize_mcp_call(
+            "call_mcp_tool",
+            {
+                "ServerName": "tokensafe",
+                "ToolName": "smart_read_file",
+                "Arguments": json.dumps({"path": "a.py"}),
+            },
+        )
+        self.assertEqual(name2, "tokensafe:smart_read_file")
+        self.assertEqual(args2, {"path": "a.py"})
+
+    def test_non_tokensafe_bridge_call_writes_no_marker(self):
+        import glob
+        from tokensafe.host_session import normalize_mcp_call
+        name, _args = normalize_mcp_call(
+            "call_mcp_tool",
+            {"ServerName": "context7", "ToolName": "query-docs", "Arguments": {"query": "x"}},
+        )
+        self.assertEqual(name, "context7:query-docs")
+        record_tool_call(
+            "convA", self.root, "antigravity", "call_mcp_tool",
+            {"ServerName": "context7", "ToolName": "query-docs", "Arguments": {"query": "x"}},
+            host_pid=99, host_pid_chain=[99, 1],
+        )
+        self.assertEqual(glob.glob(os.path.join(self.data, "active_conv_*.json")), [])
+
+    def test_shared_pid_antigravity_tabs_bind_and_consume_per_call_markers(self):
+        from tokensafe import mcp_server
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.root, agent="antigravity", prompt_hash="a")
+        record_turn_start(tracker, "convB", root=self.root, agent="antigravity", prompt_hash="b")
+        tracker.record_event("mcp:antigravity-client", "AST_SLICE", 1000, 200,
+                             measurement="measured", conversation_id="convA")
+        tracker.record_event("mcp:antigravity-client", "AST_SLICE", 5000, 1000,
+                             measurement="measured", conversation_id="convB")
+        record_prompt("convA", self.root, "antigravity", host_pid=101, host_pid_chain=[99348, 98817])
+        record_prompt("convB", self.root, "antigravity", host_pid=102, host_pid_chain=[99348, 98817])
+
+        turn_args = {"action": "turn", "root": self.root}
+        with patch("tokensafe.host_session._host_chain", return_value=[99348, 98817]):
+            # Prompt fallback alone is ambiguous when both tabs share the PID chain.
+            self.assertEqual(
+                resolve_conversation_details("session_context", turn_args, self.root),
+                ("", False, "ambiguous_prompt_marker"),
+            )
+            # Tab A calls via call_mcp_tool -> binds exact and consumes its marker.
+            record_tool_call(
+                "convA", self.root, "antigravity", "call_mcp_tool",
+                {"ServerName": "tokensafe", "ToolName": "session_context", "Arguments": turn_args},
+                host_pid=101, host_pid_chain=[99348, 98817],
+            )
+            res_a = mcp_server.handle_tool_call("session_context", turn_args)
+            payload_a = json.loads(res_a["content"][0]["text"])
+            self.assertEqual(payload_a["binding"], "exact")
+            self.assertEqual(payload_a["conversation_id"], "convA")
+            self.assertEqual(payload_a["saved_tokens"], 800)
+            self.assertIn("+800 measured", payload_a["footer"])
+
+            # Tab B calls identical turn right after -> binds cleanly to convB.
+            record_tool_call(
+                "convB", self.root, "antigravity", "call_mcp_tool",
+                {"ServerName": "tokensafe", "ToolName": "session_context", "Arguments": turn_args},
+                host_pid=102, host_pid_chain=[99348, 98817],
+            )
+            res_b = mcp_server.handle_tool_call("session_context", turn_args)
+            payload_b = json.loads(res_b["content"][0]["text"])
+            self.assertEqual(payload_b["binding"], "exact")
+            self.assertEqual(payload_b["conversation_id"], "convB")
+            self.assertEqual(payload_b["saved_tokens"], 4000)
+            self.assertIn("+4,000 measured", payload_b["footer"])
+
+    def test_footer_piggyback_and_read_cache_isolation_across_tabs(self):
+        from tokensafe import call_context, mcp_server
+        from tokensafe.agent_firewall import AgentFirewall
+        from tokensafe.mcp import protocol as mcp_protocol
+        sample = os.path.join(self.root, "mod.py")
+        with open(sample, "w", encoding="utf-8") as fh:
+            fh.write(
+                "def alpha(value=0):\n"
+                "    \"\"\"Compute a normalized sample payload for session isolation testing.\n\n"
+                "    This body is intentionally longer than sixty tokens so that\n"
+                "    AgentFirewall exercises the real session Pointer Hit branch when\n"
+                "    convA queries the same symbol again while convB remains isolated.\n"
+                "    \"\"\"\n"
+                "    items = [value + idx for idx in range(12)]\n"
+                "    total = sum(item * 2 for item in items)\n"
+                "    return {'items': items, 'total': total, 'count': len(items)}\n\n"
+                "def beta():\n"
+                "    return 2\n"
+            )
+        tracker = self._tracker()
+        record_turn_start(tracker, "convA", root=self.root, agent="antigravity", prompt_hash="a")
+        record_turn_start(tracker, "convB", root=self.root, agent="antigravity", prompt_hash="b")
+        read_args = {"path": "mod.py", "symbol": "alpha", "root": self.root}
+        bridge_args = {"ServerName": "tokensafe", "ToolName": "smart_read_file", "Arguments": read_args}
+        with patch("tokensafe.host_session._host_chain", return_value=[99348, 98817]):
+            # Tab A reads symbol -> footer piggyback is attached via exact binding.
+            record_tool_call("convA", self.root, "antigravity", "call_mcp_tool", bridge_args,
+                             host_pid=101, host_pid_chain=[99348, 98817])
+            ctx_a = call_context.CallContext("smart_read_file")
+            with call_context.bind(ctx_a):
+                res_a = mcp_server.handle_tool_call("smart_read_file", read_args)
+            self.assertEqual(ctx_a.host_conversation_id, "convA")
+            shaped_a = mcp_protocol._shape_result(
+                "smart_read_file", res_a, read_args, conversation_id=ctx_a.host_conversation_id,
+            )
+            text_a = shaped_a["content"][0]["text"]
+            self.assertIn("⚡ **TokenSafe**", text_a)
+            self.assertNotIn("turn boundary unknown", text_a)
+
+            # Verify AgentFirewall check_cache uses conv:<id>, not shared mcp:<client>.
+            is_hit_a, body_a, _ = AgentFirewall.check_cache("conv:convA", sample, symbol="alpha", tracker=tracker, allow_pointer=True)
+            self.assertTrue(is_hit_a)
+            self.assertIn("[TokenSafe Subagent Firewall: Pointer Hit", body_a)
+            is_hit_b, body_b, _ = AgentFirewall.check_cache("conv:convB", sample, symbol="alpha", tracker=tracker, allow_pointer=True)
+            # convB has no session entry of its own, so allow_pointer must never return a Pointer Hit.
+            self.assertFalse(body_b and "[TokenSafe Subagent Firewall: Pointer Hit" in body_b)
+            self.assertFalse(body_b and "Cached read" in body_b)
+
+            # Tab B reads the same symbol via MCP -> gets fresh content + its own footer, no Tab A pointer/delta.
+            record_tool_call("convB", self.root, "antigravity", "call_mcp_tool", bridge_args,
+                             host_pid=102, host_pid_chain=[99348, 98817])
+            ctx_b = call_context.CallContext("smart_read_file")
+            with call_context.bind(ctx_b):
+                res_b = mcp_server.handle_tool_call("smart_read_file", read_args)
+            self.assertEqual(ctx_b.host_conversation_id, "convB")
+            shaped_b = mcp_protocol._shape_result(
+                "smart_read_file", res_b, read_args, conversation_id=ctx_b.host_conversation_id,
+            )
+            text_b = shaped_b["content"][0]["text"]
+            self.assertIn("⚡ **TokenSafe**", text_b)
+            self.assertNotIn("[TokenSafe Subagent Firewall: Pointer Hit", text_b)
+            self.assertNotIn("Cached read", text_b)
+            self.assertNotIn("// [TS: unchanged]", text_b)
+            self.assertNotIn("turn boundary unknown", text_b)
+
 
 if __name__ == "__main__":
     unittest.main()

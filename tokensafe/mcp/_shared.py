@@ -2718,7 +2718,7 @@ def _observe_seed_read_cache(res, level, target, path_arg, workspace_dir) -> Non
     fget("_remember_delivered", _remember_delivered)(abs_path, "", "signature", cur_hash)
     try:
         fget("AgentFirewall", AgentFirewall).record_cache(
-            session_id=fget("_mcp_session_id", _mcp_session_id)(),
+            session_id=fget("_delivered_session_id", _delivered_session_id)(),
             file_path=abs_path,
             content=content,
             symbol="",

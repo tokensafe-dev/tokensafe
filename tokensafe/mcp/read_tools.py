@@ -78,6 +78,7 @@ from tokensafe.mcp._shared import (
     _ensure_delivered_loaded,
     _read_cache_key,
     _remember_delivered,
+    _delivered_session_id,
     _mcp_session_id,
     _workspace_root,
     _oumv_used_in_session,
@@ -1700,7 +1701,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 }
             from tokensafe.read_baseline import get as _get_read_baseline
 
-            baseline = _get_read_baseline(fget("_mcp_session_id", _mcp_session_id)(), path, tracker=tracker)
+            baseline = _get_read_baseline(fget("_delivered_session_id", _delivered_session_id)(), path, tracker=tracker)
             hash_matches = (
                 kind != "hash"
                 or str((baseline or {}).get("sha256") or "").startswith(diff_value)
@@ -1955,7 +1956,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             already_here = bool(delivered and cur_hash and delivered == (cur_hash, fget("_EPOCH_GEN", _shared._EPOCH_GEN)))
         allow_pointer = (not force_full) and fget("_client_supports_pointers", _client_supports_pointers)() and already_here
         is_hit, cached_text, saved_dedup = fget("AgentFirewall", AgentFirewall).check_cache(
-            fget("_mcp_session_id", _mcp_session_id)(),
+            fget("_delivered_session_id", _delivered_session_id)(),
             abs_path,
             symbol=cache_sym,
             tracker=tracker,

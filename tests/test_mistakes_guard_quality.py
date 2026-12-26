@@ -87,6 +87,25 @@ class GuardFormatTest(_IsolatedLedger):
         guard = MistakesLedger.get_guard_prompt(project_root=self.ws, include_team=False)
         self.assertEqual(guard.count("smart_read_file failed"), 1, guard)
 
+    def test_mcp_repeat_expires_with_command_ttl_and_avoids_duplicate_prefix(self):
+        stale = self._record(
+            "apply_edits failed 3x in a row with malformed/null payload",
+            file_path="apply_edits",
+            source="mcp_repeat",
+        )
+        self._age(stale, 15)  # well past the 2h command TTL
+        self.assertIsNone(MistakesLedger.get_guard_prompt(project_root=self.ws, include_team=False))
+
+        self._record(
+            "apply_edits failed 2x in a row with malformed/null payload",
+            file_path="apply_edits",
+            source="mcp_repeat",
+        )
+        guard = MistakesLedger.get_guard_prompt(project_root=self.ws, include_team=False)
+        self.assertIsNotNone(guard)
+        self.assertIn("apply_edits failed 2x", guard)
+        self.assertNotIn("apply_edits: apply_edits", guard)
+
     def test_stale_dead_ends_are_not_injected(self):
         stale = self._record("Command failed (exit 1): npm run build", source="command_failure")
         self._age(stale, 80)  # over the 72 h default

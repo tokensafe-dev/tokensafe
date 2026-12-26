@@ -566,6 +566,66 @@ class TestAccountingAndAudit(_EnvTest):
                 post_tool_use.main()
             self.assertEqual(_count("pt2", "MCP_TOOL_USED"), 0)
 
+    def test_normalize_mcp_tool_rejects_non_tokensafe_namespaces(self):
+        self.assertEqual(pe.normalize_mcp_tool("context7:explore"), "")
+        self.assertEqual(pe.normalize_mcp_tool("other:smart_read_file"), "")
+        self.assertEqual(pe.normalize_mcp_tool("mcp__other__smart_read_file"), "")
+        self.assertEqual(pe.normalize_mcp_tool("tokensafe:smart_read_file"), "smart_read_file")
+        self.assertEqual(pe.normalize_mcp_tool("oumv:brief"), "oumv")
+
+    def test_post_tool_use_unwraps_antigravity_call_mcp_tool(self):
+        from hooks import post_tool_use
+        from tokensafe.file_state import FileState
+        with tempfile.TemporaryDirectory() as tmp:
+            _fresh_env(tmp)
+            target = os.path.join(tmp, "sample.py")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+            ts_payload = {
+                "conversationId": "pt_ag1",
+                "cwd": tmp,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "tokensafe",
+                        "ToolName": "smart_read_file",
+                        "Arguments": {"path": "sample.py", "root": tmp},
+                    },
+                },
+            }
+            with patch("sys.stdin", io.StringIO(json.dumps(ts_payload))), \
+                 patch("sys.stdout", new_callable=io.StringIO), \
+                 patch.object(FileState, "record_seen") as mock_seen:
+                post_tool_use.main()
+            self.assertEqual(_count("pt_ag1", "MCP_TOOL_USED"), 1)
+            self.assertEqual(_count("pt_ag1", "HOST_TOOL_CALL"), 0)
+            mock_seen.assert_called_once()
+            self.assertEqual(mock_seen.call_args.args[0], target)
+
+            other_payload = {
+                "conversationId": "pt_ag2",
+                "cwd": tmp,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "context7",
+                        "ToolName": "query-docs",
+                        "Arguments": {"query": "react"},
+                    },
+                },
+            }
+            with patch("sys.stdin", io.StringIO(json.dumps(other_payload))), \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                post_tool_use.main()
+            self.assertEqual(_count("pt_ag2", "MCP_TOOL_USED"), 0)
+            self.assertEqual(_count("pt_ag2", "HOST_TOOL_CALL"), 1)
+            with MetricsTracker()._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT details FROM events WHERE session_id = ? AND event_type = 'HOST_TOOL_CALL'",
+                    ("pt_ag2",),
+                ).fetchone()
+            self.assertEqual(json.loads(row[0])["tool"], "context7:query-docs")
+
     def test_stop_hook_writes_audit_and_session_start_consumes_note(self):
         from hooks import stop_hook, session_start
         with tempfile.TemporaryDirectory() as tmp:

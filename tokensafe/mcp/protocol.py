@@ -459,6 +459,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 args.get("root") or args.get("cwd") or args.get("workspace_dir")
                 or args.get("project_path") or ""
             ) or (fget("_workspace_root", _workspace_root)() or ""),
+            consume=True,
         )
     except Exception:
         _bound_conv, _bound_exact, _bound_reason = "", False, "resolver_error"
@@ -515,7 +516,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                         with open(abs_path, "rb") as _dfh:
                             _dsha = hashlib.sha256(_dfh.read()).hexdigest()
                         _dkey = f"{cache_sym or '*'}:{args.get('start_line') or ''}:{args.get('end_line') or ''}"
-                        _dsid = fget("_mcp_session_id", _mcp_session_id)()
+                        _dsid = fget("_delivered_session_id", _delivered_session_id)()
                         _delta = check_read_delta(_dsid, abs_path, _dkey, _dsha, text_out)
                         if _delta is not None:
                             result = dict(result)
@@ -537,7 +538,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                     if not fget("AgentFirewall", AgentFirewall).is_cache_hit_header(text_out):
                         try:
                             fget("AgentFirewall", AgentFirewall).record_cache(
-                                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                                session_id=fget("_delivered_session_id", _delivered_session_id)(),
                                 file_path=abs_path,
                                 content=text_out,
                                 symbol=cache_sym,
@@ -555,7 +556,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                                     with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
                                         raw_text = fh.read()
                                     _store_baseline(
-                                        fget("_mcp_session_id", _mcp_session_id)(),
+                                        fget("_delivered_session_id", _delivered_session_id)(),
                                         abs_path,
                                         raw_text,
                                         mtime_ns=st.st_mtime_ns,

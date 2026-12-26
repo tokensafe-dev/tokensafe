@@ -228,6 +228,67 @@ class FirstPromptRecallTest(unittest.TestCase):
             self.assertIn("recall_transcript", hit)
             self.assertNotIn("other-session-1", hit)
 
+    def test_match_for_prompt_requires_multi_term_overlap_and_uses_log_idf(self):
+        from tokensafe.transcript_recall import tokenize
+        # Russian stopwords are stripped; technical terms survive.
+        self.assertEqual(
+            tokenize("А мы не должны сами поднимать live OUMV bridge?"),
+            ["поднимать", "live", "oumv", "bridge"],
+        )
+        deploy_tp = os.path.join(self.data, "deploy-session.jsonl")
+        _write_jsonl(deploy_tp, [
+            {
+                "type": "assistant",
+                "cwd": self.ws,
+                "message": {"content": "tokensafe-site Deploy Site passed: Post-deploy live smoke; backend CI (oumv@v1.21.2)."},
+            },
+            {
+                "type": "assistant",
+                "cwd": self.ws,
+                "message": {"content": "oumv v1.21.2 published and Playwright smoke:live passed on all routes."},
+            },
+            {
+                "type": "assistant",
+                "cwd": self.ws,
+                "message": {"content": "# Resuming from a compaction\nYou are continuing work on live OUMV bridge."},
+            },
+        ])
+        with mock.patch("tokensafe.transcript_analyzer.discover_transcript_paths",
+                        return_value=[("claude_code", deploy_tp, time.time())]):
+            # Only 1 overlapping token ("live", since "oumv@v1.21.2" stays intact) and compaction noise skipped.
+            self.assertIsNone(match_for_prompt(
+                "А мы не должны сами поднимать live OUMV bridge?",
+                cwd=self.ws,
+                session_id="new-session-3",
+            ))
+
+    def test_antigravity_transcript_path_uses_conversation_uuid_for_session_and_drill_down(self):
+        from tokensafe.transcript_recall import drill_down, turns_from_records
+        conv_uuid = "243fb0ab-6b4e-4fa5-91a4-f6829ac37946"
+        ag_logs = os.path.join(self.data, ".gemini", "antigravity", "brain", conv_uuid, ".system_generated", "logs")
+        os.makedirs(ag_logs, exist_ok=True)
+        ag_tp = os.path.join(ag_logs, "transcript_full.jsonl")
+        _write_jsonl(ag_tp, [{
+            "type": "user",
+            "cwd": self.ws,
+            "message": {"content": "Investigate OUMV bridge startup race condition"},
+        }])
+        turns = list(turns_from_records(
+            [{"type": "user", "cwd": self.ws, "message": {"content": "Investigate OUMV bridge startup"}}],
+            ag_tp,
+        ))
+        self.assertEqual(turns[0].session, conv_uuid)
+        with mock.patch("tokensafe.transcript_analyzer.discover_transcript_paths",
+                        return_value=[("antigravity", ag_tp, time.time())]):
+            self.assertIsNone(match_for_prompt(
+                "Investigate OUMV bridge startup race condition",
+                cwd=self.ws,
+                session_id=conv_uuid,
+            ))
+            res = drill_down(f"{conv_uuid}:0", scope="all")
+            self.assertTrue(res["ok"])
+            self.assertIn("OUMV bridge", res["text"])
+
     def test_maybe_match_first_prompt_is_one_shot_per_session(self):
         tracker = MetricsTracker(db_path=os.path.join(self.data, "metrics.db"))
         entries = [("claude_code", self.prior_tp, time.time())]

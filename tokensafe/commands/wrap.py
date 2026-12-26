@@ -342,7 +342,7 @@ def _run_wrapped_command(
         _ts_record_swallowed('commands.wrap', _ts_exc)
 
     lines = raw.splitlines()
-    if len(lines) > 40:
+    if len(lines) > 40 and (len(raw) > 4096 or len(lines) > 120):
         from tokensafe.output_fold import fold_lines, fold_runs
         _, marker = stash_block(raw, source="wrap")
         folded = "\n".join(fold_lines(fold_runs(lines)) + [marker])

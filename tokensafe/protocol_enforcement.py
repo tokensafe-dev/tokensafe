@@ -221,7 +221,12 @@ def normalize_mcp_tool(name: str) -> str:
     raw = str(name or "").strip().lower()
     if not raw:
         return ""
-    tail = re.split(r"[:/]+|__", raw)[-1].strip()
+    parts = re.split(r"[:/]+|__", raw)
+    if len(parts) >= 2:
+        prefix = " ".join(parts[:-1]).strip()
+        if prefix and "tokensafe" not in prefix and prefix != "oumv":
+            return ""
+    tail = parts[-1].strip()
     # `edit_file` is also a host-native editor name (Antigravity, Cursor), so a
     # BARE `edit_file` must never count as a TokenSafe MCP call; only the
     # qualified mcp__tokensafe__edit_file form does.

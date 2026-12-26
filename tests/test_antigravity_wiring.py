@@ -20,10 +20,11 @@ class AntigravityManifestTest(unittest.TestCase):
             manifest = json.load(handle)["token-optimizer"]
         matcher = manifest["PreToolUse"][0]["matcher"]
         for tool in (
-            "session_context", "scoped_search", "smart_read_file", "apply_edits",
-            "repo_map", "run_helper", "oumv", "review_gatekeeper",
+            "call_mcp_tool", "session_context", "scoped_search", "smart_read_file",
+            "apply_edits", "repo_map", "run_helper", "oumv", "review_gatekeeper",
         ):
             self.assertIn(tool, matcher)
+        self.assertEqual(matcher.split("|").count("call_mcp_tool"), 1)
 
     def test_user_prompt_submit_uses_the_prompt_hook(self):
         with open(os.path.join(PROJECT_ROOT, "hooks.json"), encoding="utf-8") as handle:

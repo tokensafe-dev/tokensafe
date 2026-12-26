@@ -34,6 +34,7 @@ from tokensafe.mcp._shared import (
     _repo_fingerprint_from_root,
     _HOST_CONVERSATION,
     _remember_delivered,
+    _delivered_session_id,
     _mcp_session_id,
     _workspace_root,
     _recent_hook_workspace,
@@ -253,7 +254,7 @@ def _warm_delivered_from_search(warmed) -> None:
         from tokensafe.agent_firewall import AgentFirewall
     except Exception:
         return
-    session_id = fget("_mcp_session_id", _mcp_session_id)()
+    session_id = fget("_delivered_session_id", _delivered_session_id)()
     for abs_path, text in warmed:
         try:
             fget("_remember_delivered", _remember_delivered)(

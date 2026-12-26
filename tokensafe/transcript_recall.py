@@ -15,6 +15,7 @@ from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -40,6 +41,13 @@ _STOPWORDS = {
     "session", "sessions", "log", "logs", "give", "show", "me", "please",
     "my", "get", "all", "new", "changes", "check", "fix", "help", "run",
     "make", "tell", "find", "need", "want", "list", "dump", "export",
+    "не", "мы", "вы", "он", "она", "они", "что", "как", "это", "для", "или",
+    "при", "без", "под", "над", "про", "все", "всё", "так", "уже", "ещё",
+    "еще", "надо", "нужно", "можно", "должны", "сами", "есть", "был", "была",
+    "были", "будет", "если", "когда", "почему", "где", "кто", "какой", "какая",
+    "какие", "посмотри", "покажи", "исправь", "сделай", "проверь", "логи",
+    "сессии", "ошибки", "особенно", "вернула", "команда", "ответ", "другие",
+    "тут", "там", "вот", "да", "нет", "давай",
 }
 
 _ERROR_RE = re.compile(r"\b(traceback|assertionerror|exception|error|failed|failure|panic|fatal)\b", re.IGNORECASE)
@@ -59,11 +67,28 @@ _TOOL_RESULT_TYPES = (
     "tool-output",
     "tool_output",
 )
-_NOISE_RE = re.compile(r"(system-reminder|system_message|task-notification|local-command-caveat|protocolVersion|not actually sent by the user)", re.IGNORECASE)
+_NOISE_RE = re.compile(r"(system-reminder|system_message|task-notification|local-command-caveat|protocolVersion|not actually sent by the user|resuming from a compaction)", re.IGNORECASE)
 _META_NOISE_RE = re.compile(r"^\s*(created at:|completed at:|step_index|[\[{])", re.IGNORECASE)
 _USER_ROLES = ("user", "human", "user_input", "user_explicit", "user_request")
 _ASSISTANT_ROLES = ("assistant", "ai", "model", "planner_response", "model_response")
-_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._/+#-]*")
+_TOKEN_RE = re.compile(r"[a-z0-9\u0400-\u04ff][a-z0-9\u0400-\u04ff._/+#@-]*")
+
+
+def _session_id_for_path(path: str) -> str:
+    """Return the logical session/conversation ID for a transcript path.
+
+    Antigravity stores logs at ``.../<conv-uuid>/.system_generated/logs/transcript_full.jsonl``;
+    use the conversation UUID instead of ``transcript_full``.
+    """
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if stem in ("transcript", "transcript_full"):
+        logs_dir = os.path.dirname(os.path.abspath(path))
+        sysgen_dir = os.path.dirname(logs_dir)
+        if os.path.basename(logs_dir) == "logs" and os.path.basename(sysgen_dir) == ".system_generated":
+            conv_dir = os.path.basename(os.path.dirname(sysgen_dir))
+            if conv_dir:
+                return conv_dir
+    return stem or "session"
 
 
 @dataclass
@@ -310,7 +335,7 @@ def turns_from_records(
     """Yield normalized turns from already-parsed JSONL records."""
     from tokensafe.history_compactor import _is_injected_prompt
 
-    session = os.path.splitext(os.path.basename(path))[0] or "session"
+    session = _session_id_for_path(path)
     produced = 0
     for rec in records:
         text, calls, prompt = _record_text(rec)
@@ -387,7 +412,7 @@ def _bm25_terms(query_tokens: Sequence[str], docs: Sequence[Sequence[str]]) -> D
     for doc in docs:
         for term in set(doc):
             df[term] = df.get(term, 0) + 1
-    idf = {term: (n - df[term] + 0.5) / (df[term] + 0.5) for term in df}
+    idf = {term: math.log(1.0 + (n - df[term] + 0.5) / (df[term] + 0.5)) for term in df}
     return idf
 
 
@@ -728,7 +753,7 @@ def drill_down(
     except ValueError:
         return {"ok": False, "reason": "index must be an integer"}
     for agent, path in discover(scope, cwd, session_id, transcript_path):
-        if os.path.splitext(os.path.basename(path))[0] != session:
+        if _session_id_for_path(path) != session and os.path.splitext(os.path.basename(path))[0] != session:
             continue
         for turn in iter_turns(path, agent):
             if turn.index == wanted:
@@ -766,7 +791,7 @@ def _match_for_prompt_with_score(
     exclude_transcript: str = "",
     max_files: int = 8,
     time_budget_ms: int = 120,
-    min_score: float = 2.0,
+    min_score: float = 3.0,
     limit: int = 2,
     max_chars: int = 450,
 ) -> Tuple[Optional[str], float]:
@@ -793,7 +818,7 @@ def _match_for_prompt_with_score(
     for agent, path, _mtime in entries:
         if excl_real and os.path.realpath(path) == excl_real:
             continue
-        if sid_clean and os.path.splitext(os.path.basename(path))[0] == sid_clean:
+        if sid_clean and _session_id_for_path(path) == sid_clean:
             continue
         if not _matches_project(path, cwd_real, cwd_map):
             continue
@@ -827,6 +852,15 @@ def _match_for_prompt_with_score(
     if not clean_turns:
         return None, 0.0
     ranked = rank_turns(query, clean_turns, limit=max(1, limit * 3))
+    unique_q = set(tokenize(query))
+    if len(unique_q) >= 2:
+        min_overlap = min(4, (len(unique_q) // 2) + 1)
+        filtered = []
+        for score, turn in ranked:
+            turn_tokens = set(tokenize(f"{turn.text} {turn.tool_text}"))
+            if len(unique_q & turn_tokens) >= min_overlap:
+                filtered.append((score, turn))
+        ranked = filtered
     top_score = float(ranked[0][0]) if ranked else 0.0
     above_gate = [(score, turn) for score, turn in ranked if score >= min_score]
     if not above_gate:
@@ -873,7 +907,7 @@ def match_for_prompt(
     exclude_transcript: str = "",
     max_files: int = 8,
     time_budget_ms: int = 120,
-    min_score: float = 2.0,
+    min_score: float = 3.0,
     limit: int = 2,
     max_chars: int = 450,
     _score_out: Optional[List[float]] = None,

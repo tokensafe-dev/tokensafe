@@ -194,6 +194,12 @@ def main():
             args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else (
                 payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
             )
+            eff_tool_name, eff_args = tool_name, args
+            try:
+                from tokensafe.host_session import normalize_mcp_call
+                eff_tool_name, eff_args = normalize_mcp_call(tool_name, args)
+            except Exception:
+                pass
 
             # MCP protocol accounting: a successful TokenSafe MCP call proves the
             # server is reachable, so strict PreToolUse enforcement may keep
@@ -206,7 +212,7 @@ def main():
                 if not call_failed:
                     from tokensafe.protocol_enforcement import note_mcp_tool_used
                     note_mcp_tool_used(
-                        tool_name,
+                        eff_tool_name,
                         session_id=str(payload.get("conversationId") or payload.get("session_id") or ""),
                         agent="antigravity",
                     )
@@ -217,11 +223,11 @@ def main():
             # canonical tail or the tracking list never fires.
             try:
                 from tokensafe.protocol_enforcement import normalize_mcp_tool
-                mcp_tool = normalize_mcp_tool(tool_name)
-                track_tool = mcp_tool or tool_name
+                mcp_tool = normalize_mcp_tool(eff_tool_name)
+                track_tool = mcp_tool or eff_tool_name
             except Exception:
                 mcp_tool = ""
-                track_tool = tool_name
+                track_tool = eff_tool_name
 
             # One zero-value counter per HOST tool call: the footer's `steps` is
             # the turn's real work, not just the bound MCP TOOL_CALLs. MCP tools
@@ -246,20 +252,26 @@ def main():
                               "NotebookEdit"):
                 tracked_path = ""
                 for key in ("Path", "TargetFile", "path", "FilePath", "file_path", "notebook_path"):
-                    val = args.get(key)
+                    val = eff_args.get(key)
                     if isinstance(val, str) and val.strip():
                         tracked_path = val
                         break
                 if tracked_path:
+                    if not os.path.isabs(tracked_path):
+                        _base = str(eff_args.get("root") or eff_args.get("cwd") or _payload_root(payload) or "")
+                        if _base:
+                            _cand = os.path.join(_base, tracked_path)
+                            if os.path.exists(_cand):
+                                tracked_path = _cand
                     from tokensafe.file_state import FileState
                     _read_ranges = None
                     if not call_failed and track_tool in ("read_file", "view_file", "Read"):
                         try:
-                            _s_raw = args.get("StartLine") if args.get("StartLine") is not None else args.get("offset")
-                            _e_raw = args.get("EndLine")
-                            if _e_raw is None and args.get("limit") is not None:
+                            _s_raw = eff_args.get("StartLine") if eff_args.get("StartLine") is not None else eff_args.get("offset")
+                            _e_raw = eff_args.get("EndLine")
+                            if _e_raw is None and eff_args.get("limit") is not None:
                                 _s0 = int(_s_raw) if _s_raw is not None else 1
-                                _e_raw = _s0 + int(args.get("limit")) - 1
+                                _e_raw = _s0 + int(eff_args.get("limit")) - 1
                             if _s_raw is not None and _e_raw is not None:
                                 _read_ranges = [(int(_s_raw), int(_e_raw))]
                             elif _s_raw is None and _e_raw is None and os.path.isfile(tracked_path):

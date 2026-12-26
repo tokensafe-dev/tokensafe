@@ -309,5 +309,35 @@ class TestCLIDev(unittest.TestCase):
         self.assertEqual(payload["rc"], 2)
         self.assertEqual(payload["verdict"], "Ran 4 · FAIL · 0.1s · rc=2")
 
+    def test_run_wrapped_command_keeps_compact_diagnostic_output_unfolded(self):
+        from types import SimpleNamespace
+        from tokensafe.cli import _run_wrapped_command
+        compact_json = json.dumps({f"k{i}": f"v{i}" for i in range(60)}, indent=2)
+        self.assertGreater(len(compact_json.splitlines()), 40)
+        self.assertLess(len(compact_json), 4096)
+        fake_proc = SimpleNamespace(
+            returncode=0, stdout=compact_json + "\n", stderr="",
+            status="exited", orphaned=False, pgid=None,
+        )
+        buf = io.StringIO()
+        with patch("tokensafe.proc_run.run_cancellable", return_value=fake_proc), \
+             patch("sys.stdout", buf):
+            rc = _run_wrapped_command("python3 diag.py")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("omitted by TokenSafe", buf.getvalue())
+        self.assertIn('"k30": "v30"', buf.getvalue())
+
+        big_stdout = "\n".join(f"item {i}: " + ("x" * 60) for i in range(150)) + "\n"
+        fake_big = SimpleNamespace(
+            returncode=0, stdout=big_stdout, stderr="",
+            status="exited", orphaned=False, pgid=None,
+        )
+        buf2 = io.StringIO()
+        with patch("tokensafe.proc_run.run_cancellable", return_value=fake_big), \
+             patch("sys.stdout", buf2):
+            rc2 = _run_wrapped_command("python3 big.py")
+        self.assertEqual(rc2, 0)
+        self.assertIn("omitted by TokenSafe", buf2.getvalue())
+
 if __name__ == "__main__":
     unittest.main()

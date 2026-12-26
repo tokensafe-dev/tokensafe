@@ -104,6 +104,7 @@ from tokensafe.workspace_roots import rebase_edits
 from tokensafe.mcp._shared import (
     get_dispatch_fn,
     _mcp_session_id,
+    _delivered_session_id,
     _window_key,
     _workspace_root,
     _oumv_used_in_session,
@@ -762,7 +763,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                             with open(_abs_path, "r", encoding="utf-8", errors="replace") as _fh:
                                 _new_text = _fh.read()
                             _store_baseline(
-                                fget("_mcp_session_id", _mcp_session_id)(),
+                                fget("_delivered_session_id", _delivered_session_id)(),
                                 _abs_path,
                                 _new_text,
                                 mtime_ns=_st.st_mtime_ns,

@@ -1181,6 +1181,8 @@ class MistakesLedger:
             if ts == 0:
                 return True
             src = str(entry.get("source") or "")
+            if src == "mcp_repeat":
+                return (not cmd_cutoff) or ts >= cmd_cutoff
             is_unanchored_cmd = (
                 src in ("command_failure", "subagent_command_failure")
                 and not entry.get("rel_path")
@@ -1211,7 +1213,12 @@ class MistakesLedger:
                 continue
             seen.add(key)
             f = one_line(m.get("file"), 40)
-            f_prefix = f"{f}: " if f else ""
+            f_low = f.lower()
+            s_low = summary.lower()
+            if f and (s_low == f_low or s_low.startswith(f_low + " ") or s_low.startswith(f_low + ":")):
+                f_prefix = ""
+            else:
+                f_prefix = f"{f}: " if f else ""
             lines.append(f"• {cls._age_label(m.get('timestamp'), now)}: {f_prefix}{summary}")
 
         # Merge up to 2 unique team mistakes
