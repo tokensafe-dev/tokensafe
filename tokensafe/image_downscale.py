@@ -372,7 +372,6 @@ class ImageDownscaler:
                 "was_downscaled": False,
                 "converted": False,
                 "original_path": image_path,
-                "original_path": image_path,
                 "optimized_path": image_path,
                 "dimensions": (w, h),
                 "bytes": orig_bytes,

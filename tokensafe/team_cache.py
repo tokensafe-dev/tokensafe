@@ -651,21 +651,21 @@ class TeamCache:
             _ts_record_swallowed('team_cache', _ts_exc)
 
         def _worker():
-            payload = dict(payload)
-            payload["license_key"] = lic_key
+            worker_payload = dict(payload)
+            worker_payload["license_key"] = lic_key
             # Ed25519 provenance: the server verifies the signature against the
             # public key this member registered, so a shared entry says who
             # wrote it. Unsigned fallback keeps older clouds working.
             try:
                 from tokensafe.team_signing import TeamSigning
-                payload.update(TeamSigning.sign_entry(
-                    cloud_url, lic_key, norm_type, h, safe_value, payload["tokens_saved"]))
+                worker_payload.update(TeamSigning.sign_entry(
+                    cloud_url, lic_key, norm_type, h, safe_value, worker_payload["tokens_saved"]))
             except Exception as _ts_exc:
                 _ts_record_swallowed('team_cache', _ts_exc)
             endpoint = f"{cloud_url}/api/team/cache"
             req = urllib.request.Request(
                 endpoint,
-                data=json.dumps(payload).encode("utf-8"),
+                data=json.dumps(worker_payload).encode("utf-8"),
                 headers={
                     "Authorization": f"Bearer {lic_key}",
                     "Content-Type": "application/json",

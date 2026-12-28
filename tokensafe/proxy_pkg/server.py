@@ -2266,8 +2266,9 @@ def run_proxy(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):
             if not _REQUEST_SEMAPHORE.acquire(timeout=10):
                 try:
                     self.shutdown_request(request)
-                finally:
-                    return
+                except OSError:
+                    pass
+                return
             try:
                 super().process_request(request, client_address)
             except Exception:

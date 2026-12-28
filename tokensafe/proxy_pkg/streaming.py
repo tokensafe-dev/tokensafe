@@ -403,16 +403,17 @@ class _OpenAISSEToResponsesTranslator:
             tool_index = int(tool_call.get("index") or 0)
         except (TypeError, ValueError):
             tool_index = 0
-        entry = self._tools.get(tool_index)
+        entry: Optional[Dict[str, Any]] = self._tools.get(tool_index)
         delta = tool_call.get("function") or {}
         if entry is None:
             out = self._close_message()
             call_id = str(tool_call.get("id") or f"call_tokensafe_{tool_index}")
-            entry = {
+            new_entry: Dict[str, Any] = {
                 "id": call_id,
                 "type": "function",
                 "function": {"name": str(delta.get("name") or "unknown"), "arguments": ""},
             }
+            entry = new_entry
             self._tools[tool_index] = entry
             output_index = self._next_index
             self._next_index += 1
@@ -424,9 +425,11 @@ class _OpenAISSEToResponsesTranslator:
         else:
             out = b""
             if delta.get("name"):
-                entry["function"]["name"] = str(delta["name"])
+                fn_obj: Dict[str, Any] = entry["function"]
+                fn_obj["name"] = str(delta["name"])
         if isinstance(delta.get("arguments"), str) and delta["arguments"]:
-            entry["function"]["arguments"] = str(entry["function"]["arguments"]) + delta["arguments"]
+            fn_obj = entry["function"]
+            fn_obj["arguments"] = str(fn_obj["arguments"]) + delta["arguments"]
             out += self._event("response.function_call_arguments.delta", {
                 "item_id": f"fc_{entry['id']}",
                 "output_index": entry.get("_output_index", 0),

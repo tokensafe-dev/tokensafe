@@ -1113,7 +1113,7 @@ def handle_telemetry(command: str, args: List[str], cli: Any) -> None:
     from tokensafe import config_store
     sub = args[1] if len(args) > 1 else "status"
     if sub == "sync":
-        return main(["sync"] + args[2:])
+        return cli.main(["sync"] + args[2:])
     if sub in ("off", "disable", "opt-out"):
         config_store.write_config({"telemetry_disabled": True}, reason="tokensafe telemetry off")
         print("\033[32m✔ Cloud telemetry is off.\033[0m Local metrics keep working; "

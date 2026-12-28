@@ -476,7 +476,7 @@ def _handle(payload: dict) -> dict:
                         f"# [TokenSafe Read Cache Hit: {os.path.basename(path)} ({range_key}) unchanged in this session]\n"
                         f"# Reuse the earlier read from context, or call smart_read_file(path={json.dumps(path)}, force_full=true) to re-fetch.\n"
                     )
-                ov: Dict[str, Any] = {path_key: stub_path}
+                ov: dict[str, int | str] = {path_key: stub_path}
                 if start_line is not None:
                     ov[start_key] = 1
                 if end_line is not None or (start_line is not None):

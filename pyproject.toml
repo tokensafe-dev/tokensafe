@@ -141,3 +141,66 @@ layers = [
 # collecting them from the repo root aborted the suite with ModuleNotFoundError
 # (2026-12-16). Run a fixture explicitly with `pytest docs/eval-fixtures/<name>`.
 testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.10"
+follow_imports = "silent"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+files = [
+    # Hardened core proxy / MCP / session modules
+    "tokensafe/session_audit.py",
+    "tokensafe/host_session.py",
+    "tokensafe/secret_redactor.py",
+    "tokensafe/cache_normalizer.py",
+    "tokensafe/mcp_gateway.py",
+    "tokensafe/proxy_pkg/tool_compressor.py",
+    "tokensafe/proxy_pkg/prompt_replay.py",
+    "tokensafe/proxy_pkg/loop_breaker.py",
+    "tokensafe/proxy_pkg/ingress_compactor.py",
+    "tokensafe/proxy_pkg/governor.py",
+    "tokensafe/proxy_pkg/streaming.py",
+    # Clean leaf modules (ruff / vulture ratchet)
+    "tokensafe/repo_layout.py",
+    "tokensafe/wiring_state.py",
+    "tokensafe/agent_rules.py",
+    "tokensafe/atomic_io.py",
+    "tokensafe/binary_files.py",
+    "tokensafe/pricing.py",
+    "tokensafe/oumv_policy.py",
+    "tokensafe/read_baseline.py",
+    "tokensafe/review_contracts.py",
+    "tokensafe/stdio_io.py",
+    "tokensafe/workspace_roots.py",
+]
+
+[tool.ty.environment]
+python-version = "3.10"
+
+[tool.ty.src]
+include = [
+    "tokensafe/session_audit.py",
+    "tokensafe/host_session.py",
+    "tokensafe/secret_redactor.py",
+    "tokensafe/cache_normalizer.py",
+    "tokensafe/mcp_gateway.py",
+    "tokensafe/proxy_pkg/tool_compressor.py",
+    "tokensafe/proxy_pkg/prompt_replay.py",
+    "tokensafe/proxy_pkg/loop_breaker.py",
+    "tokensafe/proxy_pkg/ingress_compactor.py",
+    "tokensafe/proxy_pkg/governor.py",
+    "tokensafe/proxy_pkg/streaming.py",
+    "tokensafe/repo_layout.py",
+    "tokensafe/wiring_state.py",
+    "tokensafe/agent_rules.py",
+    "tokensafe/atomic_io.py",
+    "tokensafe/binary_files.py",
+    "tokensafe/pricing.py",
+    "tokensafe/oumv_policy.py",
+    "tokensafe/read_baseline.py",
+    "tokensafe/review_contracts.py",
+    "tokensafe/stdio_io.py",
+    "tokensafe/workspace_roots.py",
+]

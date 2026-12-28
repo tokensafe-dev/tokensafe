@@ -474,8 +474,7 @@ def rebase_edits(
             if p and os.path.isabs(p):
                 absolutes.append(os.path.realpath(os.path.abspath(p)))
     if not absolutes:
-        base = _clean(cwd) if cwd else None
-        return edits, base, None
+        return edits, (_clean(cwd) if cwd else None), None
 
     base: Optional[str] = None
     if cwd:

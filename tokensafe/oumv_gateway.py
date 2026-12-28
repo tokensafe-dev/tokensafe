@@ -1993,8 +1993,13 @@ class OUMVGateway:
 
         # Alias `why_state` -> `causality` for parity with OUMV protocol docs.
         if query == "why_state":
-            return cls.understand(query="causality", target=target, runtime=runtime,
-                                  workspace_dir=workspace_dir, path=path, request_id=request_id)
+            return cls.understand(
+                query="causality",
+                target=target,
+                runtime=runtime,
+                workspace_dir=workspace_dir,
+                path=path,
+            )
 
         # Static outgoing dependencies for a file/symbol (`dependencies` query).
         if query == "dependencies":

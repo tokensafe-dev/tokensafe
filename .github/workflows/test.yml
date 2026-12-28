@@ -366,16 +366,16 @@ jobs:
       - name: Install scanners and linters
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pip-audit ruff vulture zizmor import-linter semgrep mypy
+          pip install -r requirements.txt pip-audit ruff vulture zizmor import-linter semgrep mypy ty
 
-      - name: Type-check hardened core modules (mypy)
-        run: >-
-          mypy --follow-imports=silent --ignore-missing-imports --check-untyped-defs
-          tokensafe/session_audit.py tokensafe/host_session.py tokensafe/secret_redactor.py
-          tokensafe/cache_normalizer.py tokensafe/mcp_gateway.py
-          tokensafe/proxy_pkg/tool_compressor.py tokensafe/proxy_pkg/prompt_replay.py
-          tokensafe/proxy_pkg/loop_breaker.py tokensafe/proxy_pkg/ingress_compactor.py
-          tokensafe/proxy_pkg/governor.py tokensafe/proxy_pkg/streaming.py
+      - name: Global static bug gate (ruff)
+        run: ruff check --select F821,F823,F601,B012 tokensafe/ hooks/
+
+      - name: Type-check hardened & leaf modules (mypy)
+        run: mypy
+
+      - name: Type-check hardened & leaf modules (ty)
+        run: ty check
 
       - name: Dependency audit (pip-audit)
         # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): Pillow 13.0.0 PIL.ImageMath DIV_I/MOD_I

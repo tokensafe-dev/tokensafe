@@ -12,12 +12,15 @@ import stat
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from tokensafe.call_context import check_cancelled
 from tokensafe.context_index import ContextIndex, index_db_path, legacy_graph_db_path
 from tokensafe.paths import resolve_data_dir
 from tokensafe.repo_layout import CACHE_SCHEMA_VERSION
+
+if TYPE_CHECKING:
+    from tokensafe.graph.indexer import CodeGraph
 
 _CACHE_SCHEMA_VERSION = CACHE_SCHEMA_VERSION
 

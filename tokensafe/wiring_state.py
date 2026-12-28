@@ -35,7 +35,8 @@ def mark_wiring_notice_seen(conversation_id: str) -> None:
     at = notice.get("at") if isinstance(notice, dict) else None
     if not at:
         return
-    seen = state.get("seen") if isinstance(state.get("seen"), dict) else {}
+    raw_seen = state.get("seen")
+    seen: Dict[str, Any] = raw_seen if isinstance(raw_seen, dict) else {}
     if str(seen.get(conv)) == str(at):
         return
     seen[conv] = at
