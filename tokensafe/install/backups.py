@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from tokensafe.agent_rules import UNIFIED_TOKENSAFE_RULE
@@ -58,7 +58,12 @@ from tokensafe.install._shared import (
 from tokensafe.win_paths import quote_hook_command
 
 
-class _BackupsMixin:
+if TYPE_CHECKING:
+    from tokensafe.install._types import _AgentInstallerHost as _InstallerMixinBase
+else:
+    _InstallerMixinBase = object
+
+class _BackupsMixin(_InstallerMixinBase):
     """Config backup, atomic write, and wiring state mixin."""
 
     @staticmethod

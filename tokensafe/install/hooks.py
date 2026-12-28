@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from tokensafe.agent_rules import UNIFIED_TOKENSAFE_RULE
@@ -58,7 +58,12 @@ from tokensafe.install._shared import (
 from tokensafe.win_paths import quote_hook_command
 
 
-class _HooksMixin:
+if TYPE_CHECKING:
+    from tokensafe.install._types import _AgentInstallerHost as _InstallerMixinBase
+else:
+    _InstallerMixinBase = object
+
+class _HooksMixin(_InstallerMixinBase):
     """Hook configuration, skill symlink, and rule injection mixin."""
 
     @staticmethod
@@ -258,7 +263,8 @@ class _HooksMixin:
             ):
                 data["statusLine"] = {"type": "command", "command": status_cmd, "padding": 0}
                 status_changed = True
-            hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+            raw_claude_hooks = data.get("hooks")
+            hooks: Dict[str, Any] = raw_claude_hooks if isinstance(raw_claude_hooks, dict) else {}
             prompt_entry = {"hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
             bash_entry = {"matcher": "Bash", "hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
             write_entry = {"matcher": "Write", "hooks": [{"type": "command", "command": claude_cmd, "timeout": 10}]}
@@ -315,9 +321,11 @@ class _HooksMixin:
             # with enabled=true. Register the dedicated zcode_hook.py adapter
             # (Claude-Code-compatible PreToolUse/PostToolUse/SessionStart contract
             # + live burn alerts) and upgrade any legacy Antigravity script entries.
-            hooks_block = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+            raw_hooks_block = data.get("hooks")
+            hooks_block: Dict[str, Any] = raw_hooks_block if isinstance(raw_hooks_block, dict) else {}
             hooks_block["enabled"] = True
-            events = hooks_block.get("events") if isinstance(hooks_block.get("events"), dict) else {}
+            raw_events = hooks_block.get("events")
+            events: Dict[str, Any] = raw_events if isinstance(raw_events, dict) else {}
 
             legacy_scripts = ("session_start.py", "pre_invocation.py", "pre_tool_use.py", "post_tool_use.py", "stop_hook.py")
             expected = fget("os", os).path.join(cls._install_root(), "hooks", "zcode_hook.py")
@@ -375,7 +383,8 @@ class _HooksMixin:
         data, err = cls._load_json_with_backup(config_file)
         if err or data is None:
             return False, err or f"Failed to parse {config_file}"
-        hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+        raw_hooks = data.get("hooks")
+        hooks = raw_hooks if isinstance(raw_hooks, dict) else {}
         shell_entry = {"command": cursor_cmd, "timeout": 10}
 
         def _sync_cursor_event(event_name: str) -> bool:

@@ -10,11 +10,16 @@ import os
 import posixpath
 import re
 import stat
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any, split_negations
 from tokensafe.repo_layout import CACHE_SCHEMA_VERSION, DEFAULT_IGNORED_DIRS
 from tokensafe.graph.cache import CodeSymbol
+
+if TYPE_CHECKING:
+    from tokensafe.graph._types import _CodeGraphHost as _GraphMixinBase
+else:
+    _GraphMixinBase = object
 
 IGNORED_DIRS = set(DEFAULT_IGNORED_DIRS)
 
@@ -616,7 +621,10 @@ def _line_at(offsets: List[int], pos: int) -> int:
 
 
 
-class _GraphParsersMixin:
+class _GraphParsersMixin(_GraphMixinBase):
+    if TYPE_CHECKING:
+        _sym_index: Optional[Any]
+
     def _index_file(self, full_path: str, rel_path: str):
         """Indexes a single code file using Tree-sitter (if available) or stdlib parsers."""
         self._purge_file(rel_path)

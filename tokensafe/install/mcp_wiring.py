@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from tokensafe.agent_rules import UNIFIED_TOKENSAFE_RULE
@@ -58,7 +58,12 @@ from tokensafe.install._shared import (
 from tokensafe.win_paths import quote_hook_command
 
 
-class _McpWiringMixin:
+if TYPE_CHECKING:
+    from tokensafe.install._types import _AgentInstallerHost as _InstallerMixinBase
+else:
+    _InstallerMixinBase = object
+
+class _McpWiringMixin(_InstallerMixinBase):
     """MCP config, plugin manifest, and proxy wiring mixin."""
 
     _TOML_KEY = r'(?:[A-Za-z0-9_-]+|"[^"\n]*"|\'[^\'\n]*\')'
@@ -138,7 +143,8 @@ class _McpWiringMixin:
         data, err = cls._load_json_with_backup(config_file)
         if err or data is None:
             return False, err or f"Failed to parse {config_file}"
-        env = data.get("env") if isinstance(data.get("env"), dict) else {}
+        raw_env = data.get("env")
+        env: Dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
         previous = env.get(cls.PROXY_ENV_KEY)
         if previous == cls.PROXY_BASE_URL:
             return True, "Claude Code already points at the local proxy"
@@ -172,7 +178,8 @@ class _McpWiringMixin:
         data, err = cls._load_json_with_backup(config_file)
         if err or data is None:
             return False, err or f"Failed to parse {config_file}"
-        env = data.get("env") if isinstance(data.get("env"), dict) else {}
+        raw_env = data.get("env")
+        env: Dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
         if env.get(cls.PROXY_ENV_KEY) != cls.PROXY_BASE_URL:
             return True, "Claude Code was not wired to the proxy"
         restored = None
@@ -313,8 +320,10 @@ class _McpWiringMixin:
         for rule in rules:
             if not isinstance(rule, dict):
                 continue
-            cfg = rule.get("config") if isinstance(rule.get("config"), dict) else {}
-            api = cfg.get("api") if isinstance(cfg.get("api"), dict) else {}
+            raw_cfg = rule.get("config")
+            cfg: Dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+            raw_api = cfg.get("api")
+            api: Dict[str, Any] = raw_api if isinstance(raw_api, dict) else {}
             models = [str(m) for m in (cfg.get("personalModelIds") or []) if str(m).strip()]
             if not models:
                 models = [str(m) for m in (cfg.get("modelOrder") or []) if str(m).strip()]
@@ -592,8 +601,12 @@ class _McpWiringMixin:
     def _strip_zcode_plan_overlay(cls, rule: Dict[str, Any]) -> bool:
         """Takes the proxy overlay out of one plan rule; True when it held one."""
         rule_config = rule.get("config")
-        api = rule_config.get("api") if isinstance(rule_config, dict) else None
-        headers = api.get("headers") if isinstance(api, dict) else None
+        if not isinstance(rule_config, dict):
+            return False
+        api = rule_config.get("api")
+        if not isinstance(api, dict):
+            return False
+        headers = api.get("headers")
         header = cls.ZCODE_PLAN_UPSTREAM_HEADER
         if not isinstance(headers, dict) or header not in headers:
             return False
@@ -742,23 +755,6 @@ class _McpWiringMixin:
             'wire_api = "responses"',
             cls._CODEX_BLOCK_END,
         ]
-
-    @staticmethod
-    def _strip_managed_block(lines: List[str], start: str, end: str) -> List[str]:
-        """Drops a previously written block between its two marker lines."""
-        out: List[str] = []
-        skipping = False
-        for line in lines:
-            stripped = line.strip()
-            if stripped == start:
-                skipping = True
-                continue
-            if skipping:
-                if stripped == end:
-                    skipping = False
-                continue
-            out.append(line)
-        return out
 
     @staticmethod
     def _strip_managed_block(lines: List[str], start: str, end: str) -> List[str]:
@@ -2096,6 +2092,8 @@ WantedBy=default.target
 
             return True, "Removed MCP, Plugin, Skill & AGENTS.md for Kimi Code"
 
+        return False, "Unsupported type"
+
     @staticmethod
     def _remove_user_level_tokensafe_mcp() -> bool:
         """Removes the tokensafe MCP entry from Antigravity's user-level
@@ -2164,7 +2162,8 @@ WantedBy=default.target
         try:
             from tokensafe.mcp_duplicates import is_auto_deduped as _is_auto_deduped
         except Exception:
-            _is_auto_deduped = lambda _p, _n: False
+            def _is_auto_deduped(path: str, name: str) -> bool:
+                return False
         # Antigravity merges both files: an explicit user opt-out in either one
         # disables the server, so writing the other file would silently undo the
         # user's choice. Ignore entries previously moved by TokenSafe's own deduper.
@@ -2507,7 +2506,8 @@ WantedBy=default.target
         install_if_missing: bool = True,
     ) -> Dict[str, Any]:
         """Installs or upgrades global `tokensafe-ui` for zero-footprint Vite+React `tokensafe dev`."""
-        candidates = npm_bins or ([cls._find_npm()] if cls._find_npm() else [])
+        npm_found = cls._find_npm()
+        candidates = npm_bins or ([npm_found] if npm_found else [])
         for npm_bin in candidates:
             if not npm_bin:
                 continue

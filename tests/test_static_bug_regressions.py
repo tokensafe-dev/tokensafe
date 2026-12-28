@@ -167,6 +167,37 @@ class TestStaticBugRegressions(unittest.TestCase):
         self.assertEqual(res["optimized_path"], img_path)
         self.assertEqual(res["dimensions"], (32, 32))
 
+    def test_uninstall_mcp_config_unknown_type_returns_tuple_not_none(self):
+        from tokensafe.installer import AgentInstaller
+
+        fake_registry = {"fake_agent": {"type": "unknown_future_type"}}
+        with patch.dict("tokensafe.installer.AGENTS_REGISTRY", fake_registry):
+            res = AgentInstaller.uninstall_mcp_config("fake_agent")
+        self.assertEqual(res, (False, "Unsupported type"))
+
+    def test_strip_managed_block_unclosed_marker_preserves_trailing_content(self):
+        from tokensafe.installer import AgentInstaller
+
+        lines = [
+            'model = "gpt-5"\n',
+            f"{AgentInstaller._CODEX_BLOCK_START}\n",
+            "[model_providers.tokensafe]\n",
+            'base_url = "http://127.0.0.1:8765/v1"\n',
+            "\n",
+            "[mcp_servers.other]\n",
+            'command = "other-mcp"\n',
+        ]
+        stripped = AgentInstaller._strip_managed_block(
+            lines,
+            AgentInstaller._CODEX_BLOCK_START,
+            AgentInstaller._CODEX_BLOCK_END,
+        )
+        joined = "".join(stripped)
+        self.assertIn('model = "gpt-5"', joined)
+        self.assertNotIn("model_providers.tokensafe", joined)
+        self.assertIn("[mcp_servers.other]", joined)
+        self.assertIn('command = "other-mcp"', joined)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ import hashlib
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from tokensafe.call_context import check_cancelled
 from tokensafe.graph.cache import CodeSymbol
@@ -59,7 +59,15 @@ class _SymbolNameIndex:
 
 
 
-class _GraphSlicerMixin:
+if TYPE_CHECKING:
+    from tokensafe.graph._types import _CodeGraphHost as _GraphMixinBase
+else:
+    _GraphMixinBase = object
+
+class _GraphSlicerMixin(_GraphMixinBase):
+    if TYPE_CHECKING:
+        _sym_index: Optional[_SymbolNameIndex]
+
     def _god_scores(self) -> Dict[str, Dict[str, Any]]:
         """Per-file centrality scores (internal `_rank` included)."""
         has_prod_files = any(not _is_test_file(p) and not _is_generated_file(p) for p in self.file_symbols.keys())
@@ -896,28 +904,28 @@ class _GraphSlicerMixin:
         if clean_target:
             if file_target:
                 for sk in self.file_symbols.get(file_target, []):
-                    sym = self.symbols.get(sk)
-                    if sym:
+                    sym_obj = self.symbols.get(sk)
+                    if sym_obj:
                         matching_symbols.append({
-                            "name": sym.name,
-                            "kind": sym.kind,
-                            "file": sym.file_path,
-                            "lines": [sym.line_start, sym.line_end],
+                            "name": sym_obj.name,
+                            "kind": sym_obj.kind,
+                            "file": sym_obj.file_path,
+                            "lines": [sym_obj.line_start, sym_obj.line_end],
                         })
             else:
-                for sk, sym in self.symbols.items():
+                for sk, sym_obj in self.symbols.items():
                     # Match both names and file paths, like get_static_impact: a target
                     # that is a file path ("src/api/wheel.ts") must resolve to that
                     # file's symbols, or every path-shaped target silently matches none.
-                    if t in sym.name.lower() or t in sym.file_path.lower():
+                    if t in sym_obj.name.lower() or t in sym_obj.file_path.lower():
                         matching_symbols.append({
-                            "name": sym.name,
-                            "kind": sym.kind,
-                            "file": sym.file_path,
-                            "lines": [sym.line_start, sym.line_end],
+                            "name": sym_obj.name,
+                            "kind": sym_obj.kind,
+                            "file": sym_obj.file_path,
+                            "lines": [sym_obj.line_start, sym_obj.line_end],
                         })
 
-        result = {
+        result: Dict[str, Any] = {
             "level": "L1",
             "target": rel_target or clean_target,
             "targetKind": "file" if file_target else ("target" if clean_target else "workspace"),
@@ -1483,14 +1491,14 @@ class _GraphSlicerMixin:
         routes: List[Dict[str, Any]] = []
         seen_routes = set()
         for rel_path, calls in self.file_api_calls.items():
-            for norm_route, caller_sym, method in calls:
+            for norm_route, caller_sym_key, method in calls:
                 if not norm_route:
                     continue
-                if caller_sym is not None and caller_sym not in depth_of:
+                if caller_sym_key is not None and caller_sym_key not in depth_of:
                     continue
-                if caller_sym is None and rel_path != self.symbols[next(iter(start))].file_path:
+                if caller_sym_key is None and rel_path != self.symbols[next(iter(start))].file_path:
                     continue
-                key = (norm_route, method, rel_path, caller_sym)
+                key = (norm_route, method, rel_path, caller_sym_key)
                 if key in seen_routes:
                     continue
                 seen_routes.add(key)
@@ -1498,7 +1506,7 @@ class _GraphSlicerMixin:
                     "route": norm_route,
                     "method": method,
                     "file": rel_path,
-                    "via": self.symbols[caller_sym].name if caller_sym else None,
+                    "via": self.symbols[caller_sym_key].name if caller_sym_key else None,
                 })
 
         dynamic_boundaries: List[Dict[str, Any]] = []
@@ -1511,16 +1519,16 @@ class _GraphSlicerMixin:
                 from tokensafe.source_provider import HybridSourceProvider
                 _prov = HybridSourceProvider(getattr(self, "root_dir", None))
                 for sk in sorted(start)[:4]:
-                    sym = self.symbols.get(sk)
-                    if not sym:
+                    sym_entry = self.symbols.get(sk)
+                    if not sym_entry:
                         continue
-                    _ih = (getattr(self, "file_hashes", None) or {}).get(sym.file_path, "")
-                    _res = _prov.resolve(sym.file_path, _ih)
+                    _ih = (getattr(self, "file_hashes", None) or {}).get(sym_entry.file_path, "")
+                    _res = _prov.resolve(sym_entry.file_path, _ih)
                     if not _res.text:
                         continue
                     _lines = _res.text.splitlines()
-                    _body = "\n".join(_lines[max(0, sym.line_start - 1):sym.line_end])
-                    for _bm in scan_dynamic_dispatch(_body, file_path=sym.file_path, start_line=max(1, sym.line_start), limit=4):
+                    _body = "\n".join(_lines[max(0, sym_entry.line_start - 1):sym_entry.line_end])
+                    for _bm in scan_dynamic_dispatch(_body, file_path=sym_entry.file_path, start_line=max(1, sym_entry.line_start), limit=4):
                         dynamic_boundaries.append(_bm.to_dict())
                         if len(dynamic_boundaries) >= 8:
                             break

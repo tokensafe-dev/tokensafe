@@ -8,7 +8,7 @@ import os
 import posixpath
 import re
 import stat
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from tokensafe.call_context import check_cancelled
 from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any, split_negations
@@ -321,6 +321,11 @@ def format_file_route_banner(content: str, rel_path: str, max_routes: int = 24) 
 
 
 
+if TYPE_CHECKING:
+    from tokensafe.graph._types import _CodeGraphHost as _GraphMixinBase
+else:
+    _GraphMixinBase = object
+
 def _changed_edge_sources(
     old: Dict[str, Set[str]], new: Dict[str, Set[str]]
 ) -> Set[str]:
@@ -335,7 +340,7 @@ def _changed_edge_sources(
 
 
 
-class _GraphRoutesMixin:
+class _GraphRoutesMixin(_GraphMixinBase):
     def _extract_api_routes_and_calls(self, content: str, rel_path: str) -> None:
         self.file_endpoints[rel_path] = []
         self.file_api_calls[rel_path] = []
@@ -381,10 +386,9 @@ class _GraphRoutesMixin:
                 self.file_mounts[rel_path].append((prefix, ident, module))
 
         # 1. Next.js file-based API routes
-        m_app = _NEXT_APP_ROUTE_RE.match(norm_rel)
-        m_pages = _NEXT_PAGES_ROUTE_RE.match(norm_rel)
-        if m_app or m_pages:
-            route_raw = "/" + (m_app.group(1) if m_app else m_pages.group(1))
+        m_route = _NEXT_APP_ROUTE_RE.match(norm_rel) or _NEXT_PAGES_ROUTE_RE.match(norm_rel)
+        if m_route:
+            route_raw = "/" + m_route.group(1)
             norm_route = _normalize_route_path(route_raw)
             if norm_route:
                 sym_keys = self.file_symbols.get(rel_path, [])
@@ -624,7 +628,7 @@ class _GraphRoutesMixin:
             check_cancelled()
             src_node = f"file:{rel_path}"
             src_dir = os.path.dirname(rel_path)
-            positive, negative = split_negations(patterns)
+            positive, negative = split_negations(list(patterns))
             try:
                 pos = [
                     p
@@ -712,11 +716,11 @@ class _GraphRoutesMixin:
                 base_dir = src_dir
                 for _ in range(dots - 1):
                     base_dir = posixpath.dirname(base_dir)
-                prefixes = [_repo_rel_join(base_dir, rest) if rest else base_dir]
+                prefixes: List[Optional[str]] = [_repo_rel_join(base_dir, rest) if rest else base_dir]
             else:
-                prefix = mod.replace(".", "/")
+                mod_prefix = mod.replace(".", "/")
                 # `src/` layout: `import mypkg.x` lives in `<root>/src/mypkg/x.py`.
-                prefixes = [prefix, f"src/{prefix}"]
+                prefixes = [mod_prefix, f"src/{mod_prefix}"]
             for prefix in prefixes:
                 if prefix is None:
                     continue
@@ -729,8 +733,8 @@ class _GraphRoutesMixin:
         if ext in _JS_TS_EXTS:
             prefer_ts = ext in _TS_SOURCE_EXTS
             if mod.startswith("."):
-                base = _repo_rel_join(src_dir, mod)
-                bases = [base] if base is not None else []
+                rel_base = _repo_rel_join(src_dir, mod)
+                bases = [rel_base] if rel_base is not None else []
             elif ts_resolver is not None:
                 bases = ts_resolver.bases(src_dir, mod)
             else:
@@ -749,8 +753,8 @@ class _GraphRoutesMixin:
             return []
 
         if ext in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
-            cand = _repo_rel_join(src_dir, mod)
-            return [cand] if cand and cand in indexed_files else []
+            c_cand = _repo_rel_join(src_dir, mod)
+            return [c_cand] if c_cand and c_cand in indexed_files else []
 
         if ext == ".rs" and mod.startswith(("crate::", "super::", "self::")):
             parts = mod.split("::")[1:]

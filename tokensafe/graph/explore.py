@@ -579,12 +579,12 @@ def explore_codebase(
 
     for rel in files_order:
         ihash = (getattr(graph, "file_hashes", None) or {}).get(rel, "")
-        resolved = provider.resolve(rel, ihash) if not metadata_only else None
-        file_lines = resolved.text.splitlines() if (resolved and resolved.text is not None) else None
+        resolved_src = provider.resolve(rel, ihash) if not metadata_only else None
+        file_lines = resolved_src.text.splitlines() if (resolved_src and resolved_src.text is not None) else None
         abs_path = os.path.join(abs_root, rel) if abs_root else rel
         block_lines = [f"\n## `{rel}`"]
-        if resolved and resolved.banner:
-            block_lines.append(resolved.banner)
+        if resolved_src and resolved_src.banner:
+            block_lines.append(resolved_src.banner)
 
         emitted_ranges: List[Tuple[int, int]] = []
         f_hits = text_hits.get(rel) or []

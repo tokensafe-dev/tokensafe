@@ -332,10 +332,10 @@ def _replace_dir_link(link: str, target: str) -> bool:
         if fget("os", os).name != "nt":
             return False
         try:
-            import _winapi  # type: ignore[import-not-found]
+            import _winapi
             if fget("os", os).path.lexists(link):
                 fget("_remove_dir_link", _remove_dir_link)(link)
-            _winapi.CreateJunction(target, link)
+            getattr(_winapi, "CreateJunction")(target, link)
             return True
         except Exception:
             return False

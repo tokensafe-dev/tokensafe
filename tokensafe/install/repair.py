@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from tokensafe.agent_rules import UNIFIED_TOKENSAFE_RULE
@@ -61,7 +61,12 @@ from tokensafe.install.hosts import _HostsMixin
 from tokensafe.install.mcp_wiring import _McpWiringMixin
 
 
-class _RepairMixin:
+if TYPE_CHECKING:
+    from tokensafe.install._types import _AgentInstallerHost as _InstallerMixinBase
+else:
+    _InstallerMixinBase = object
+
+class _RepairMixin(_InstallerMixinBase):
     """Self-heal, install, uninstall, and self-update mixin."""
 
     @classmethod
@@ -502,7 +507,7 @@ class _RepairMixin:
         if fget("os", os).path.normcase(fget("os", os).path.abspath(cwd)) == engine_root:
             # The installer runs `install --all` from {app}; never write project
             # rule files into the installed engine tree.
-            proj_res = {"created_rules": []}
+            proj_res: Dict[str, Any] = {"created_rules": []}
         else:
             proj_res = cls.install_project(cwd) if cls._looks_like_project(cwd) else {"created_rules": []}
         # The proxy is the default route for every wire-able agent. Every install
@@ -1196,7 +1201,7 @@ class _RepairMixin:
         if pip_bin:
             pip_cmds.append([pip_bin])
         upgraded_pip = False
-        seen_pip_bins = set()
+        seen_pip_bins: Set[str] = set()
         for pip_base in pip_cmds:
             if upgraded_pip:
                 break
@@ -1344,8 +1349,8 @@ class _RepairMixin:
         try:
             tokensafe_bin = fresh_bin or fget("shutil", shutil).which("tokensafe")
             sync_cmd = [tokensafe_bin, "version", "--check"] if tokensafe_bin else [fget("sys", sys).executable, fget("os", os).path.join(fget("PROJECT_ROOT", PROJECT_ROOT), "tokensafe", "cli.py"), "version", "--check"]
-            sync_env = cls._npm_subprocess_env(tokensafe_bin) if tokensafe_bin else None
-            fget("subprocess", subprocess).run(sync_cmd, env=sync_env, capture_output=True, text=True, timeout=5)
+            check_env: Optional[Dict[str, str]] = cls._npm_subprocess_env(tokensafe_bin) if tokensafe_bin else None
+            fget("subprocess", subprocess).run(sync_cmd, env=check_env, capture_output=True, text=True, timeout=5)
         except Exception as _ts_exc:
             _ts_record_swallowed('install.repair', _ts_exc)
 

@@ -12,7 +12,7 @@ import stat
 import threading
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, cast
 
 from tokensafe.call_context import check_cancelled
 from tokensafe.context_index import ContextIndex, index_db_path, legacy_graph_db_path
@@ -20,7 +20,10 @@ from tokensafe.paths import resolve_data_dir
 from tokensafe.repo_layout import CACHE_SCHEMA_VERSION
 
 if TYPE_CHECKING:
+    from tokensafe.graph._types import _CodeGraphHost as _GraphMixinBase
     from tokensafe.graph.indexer import CodeGraph
+else:
+    _GraphMixinBase = object
 
 _CACHE_SCHEMA_VERSION = CACHE_SCHEMA_VERSION
 
@@ -85,6 +88,22 @@ class _GraphState:
     `symbols` of the old one (a renamed function's key then raised KeyError).
     """
     __slots__ = _GRAPH_STATE_FIELDS
+    if TYPE_CHECKING:
+        symbols: Dict[str, CodeSymbol]
+        file_symbols: Dict[str, List[str]]
+        edges: Dict[str, Set[str]]
+        rev_edges: Dict[str, Set[str]]
+        file_mtimes: Dict[str, float]
+        file_stats: Dict[str, Tuple[float, int]]
+        file_hashes: Dict[str, str]
+        scip_doc_hashes: Dict[str, str]
+        edge_provenance: Dict[Tuple[str, str], str]
+        file_imports: Dict[str, Set[str]]
+        glob_imports: Dict[str, Set[str]]
+        file_endpoints: Dict[str, List[Tuple[str, Optional[str], Optional[str]]]]
+        file_api_calls: Dict[str, List[Tuple[str, Optional[str], Optional[str]]]]
+        file_mounts: Dict[str, List[Tuple[str, str, str]]]
+        api_links: List[Dict[str, Any]]
 
 
 def _graph_state_property(name: str) -> property:
@@ -114,12 +133,16 @@ def _reads_snapshot(fn):
         finally:
             pin.state = None
 
-    wrapper.__tokensafe_snapshot__ = True
+    setattr(wrapper, "__tokensafe_snapshot__", True)
     return wrapper
 
 
 
-class _GraphCacheMixin:
+class _GraphCacheMixin(_GraphMixinBase):
+    if TYPE_CHECKING:
+        _ctx_index: Optional[ContextIndex]
+        _dirty_edge_sources: Optional[Set[str]]
+
     @staticmethod
     def _detect_backend() -> str:
         try:
@@ -438,7 +461,7 @@ class _GraphCacheMixin:
         work._dirty_edge_sources = (
             None if self._dirty_edge_sources is None else set(self._dirty_edge_sources)
         )
-        return work
+        return cast("CodeGraph", work)
 
     def _adopt(self, work: "CodeGraph") -> None:
         """Publishes a forked graph version in one step.
