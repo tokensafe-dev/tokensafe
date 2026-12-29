@@ -445,6 +445,12 @@ class TestV61AuditFixes(unittest.TestCase):
             tr.close()
         self.assertIn("85.0%", res_none.get("text", ""))
 
+        # 9. Whole-file fallback on ranged lookup labels itself honestly as whole file.
+        self.assertTrue(shared_workset.publish_fact(repo, src, session_id="agent-w", digest="full summary"))
+        wf_hit = shared_workset.lookup_sibling_fact(repo, src, session_id="agent-r", start_line=60, end_line=90)
+        self.assertIsNotNone(wf_hit)
+        self.assertIn("(whole file, sha:", wf_hit["text"])
+
         # 8. batch_editor refuses symlink replacement_file via O_NOFOLLOW.
         real_src = os.path.join(self._td.name, "real_rep.txt")
         sym_src = os.path.join(self._td.name, "sym_rep.txt")

@@ -1,4 +1,4 @@
-"""One measured context-budget warning per turn, for every host.
+"""One measured context-budget warning per (session, band), for every host.
 
 Antigravity's PreInvocation hook carried this logic; the Claude Code family
 (ZCode, Claude, Kimi, ...) had no such signal, so the installed protocol rule
@@ -7,7 +7,8 @@ model call per large task for a figure the harness can compute for free.
 
 The warning is the harness's own resource signal: it fires on a *measured*
 figure only (an estimate is a floor and would warn on the wrong turns), once
-per (turn, band), so a turn cannot warn twice while growing past the next band.
+per (session_id, band) with at most one escalation when budget_pct crosses
+150% in critical band, so long sessions are not spammed on every turn.
 """
 
 from __future__ import annotations

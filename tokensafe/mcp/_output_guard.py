@@ -434,7 +434,7 @@ def _cap_mcp_output_size(
         # Final guarantee on the wire budget even if the fold overshot.
         if fget("_wire_bytes", _wire_bytes)(kept) > budget:
             kept = fget("_fit_prefix", _fit_prefix)(kept, budget)
-        new_content[first] = {**content[first], "text": kept}
+        new_content[first] = {**new_content[first], "text": kept}
 
     new_res = dict(result)
     new_res["content"] = new_content

@@ -295,7 +295,7 @@ def lookup_sibling_fact(
                 "sha": cur_sha,
                 "symbols": entry.get("symbols") or [],
                 "text": (
-                    f"// [TokenSafe Shared Workset Hit: {rel}:{sl}-{el} (sha:{cur_sha[:8]})]\n"
+                    f"// [TokenSafe Shared Workset Hit: {rel} (whole file, sha:{cur_sha[:8]})]\n"
                     f"{entry.get('digest', '')}\n"
                     f"// Full slice: smart_read_file(path='{rel}', start_line={sl}, end_line={el}, force_full=true)"
                 ),
