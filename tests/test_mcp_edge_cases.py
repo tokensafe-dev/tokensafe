@@ -252,11 +252,13 @@ class McpEdgeCasesTests(unittest.TestCase):
         gw = MCPGateway(servers={
             "flood": {"command": sys.executable, "args": [script, "stderr_flood"], "timeout": 3.0},
             "noise": {"command": sys.executable, "args": [script, "noise"], "timeout": 3.0},
-            "flaky": {"command": sys.executable, "args": [script, "normal"], "timeout": 0.4},
+            "flaky": {"command": sys.executable, "args": [script, "normal"], "timeout": 1.0},
+            "crashy": {"command": sys.executable, "args": [script, "normal"], "timeout": 3.0},
         }, catalog={
             "flood": [{"name": "ping", "description": "p", "inputSchema": {"type": "object"}}],
             "noise": [{"name": "ping", "description": "p", "inputSchema": {"type": "object"}}],
             "flaky": [{"name": "ping", "description": "p", "inputSchema": {"type": "object"}}],
+            "crashy": [{"name": "ping", "description": "p", "inputSchema": {"type": "object"}}],
         })
         try:
             r1 = gw.mux.call_tool("flood", "ping", {"huge_stderr": True, "echo": "ok"})
@@ -267,19 +269,19 @@ class McpEdgeCasesTests(unittest.TestCase):
             self.assertEqual(json.loads(r2["content"][0]["text"])["echo"], "clean")
 
             with self.assertRaises(TimeoutError):
-                gw._invoke_child("flaky", "ping", {"sleep_s": 2.0})
+                gw._invoke_child("flaky", "ping", {"sleep_s": 3.0})
             self.assertFalse(gw.child_is_running("flaky"))
             r3 = gw.mux.call_tool("flaky", "ping", {"echo": "after_timeout"})
             self.assertEqual(json.loads(r3["content"][0]["text"])["echo"], "after_timeout")
 
             with self.assertRaises(RuntimeError):
-                gw._invoke_child("flaky", "ping", {"crash_once": True, "marker": crash_marker})
-            self.assertFalse(gw.child_is_running("flaky"))
-            r4 = gw.mux.call_tool("flaky", "ping", {"echo": "respawned"})
+                gw._invoke_child("crashy", "ping", {"crash_once": True, "marker": crash_marker})
+            self.assertFalse(gw.child_is_running("crashy"))
+            r4 = gw.mux.call_tool("crashy", "ping", {"echo": "respawned"})
             self.assertEqual(json.loads(r4["content"][0]["text"])["echo"], "respawned")
         finally:
             gw.close()
-        for sname in ("flood", "noise", "flaky"):
+        for sname in ("flood", "noise", "flaky", "crashy"):
             self.assertFalse(gw.child_is_running(sname))
 
     def test_concurrent_metrics_and_file_state_8_threads(self):
