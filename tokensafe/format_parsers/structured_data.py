@@ -85,8 +85,8 @@ class StructuredDataReducer:
         digests: List[str] = []
         for doc in docs:
             kind_m = re.search(r"(?m)^kind:\s*(\S+)", doc)
-            meta_m = re.search(r"(?ms)^metadata:\s*\n((?:[ \t]+.*\n?)*)", doc)
-            meta_blk = meta_m.group(1) if meta_m else doc
+            meta_m = re.search(r"(?m)^metadata:\s*\n((?:[ \t]+[^\n]*\n?)*)", doc)
+            meta_blk = meta_m.group(1) if meta_m else ""
             name_m = re.search(r"(?m)^[ \t]+name:\s*(\S+)", meta_blk)
             ns_m = re.search(r"(?m)^[ \t]+namespace:\s*(\S+)", meta_blk)
             images = re.findall(r"(?m)^\s+-?\s*image:\s*(\S+)", doc)

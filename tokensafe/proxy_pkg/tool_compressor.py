@@ -415,9 +415,10 @@ def multiplex_wire_tools(
         ]
 
     # Preserve trailing cache_control breakpoint if the last original tool held one.
-    if tools and isinstance(tools[-1], dict) and "cache_control" in tools[-1] and meta_tools:
-        meta_tools[-1] = {**meta_tools[-1], "cache_control": tools[-1]["cache_control"]}
-    candidate = kept + meta_tools
+    meta_tools_out: List[Dict[str, Any]] = list(meta_tools)
+    if tools and isinstance(tools[-1], dict) and "cache_control" in tools[-1] and meta_tools_out:
+        meta_tools_out[-1] = {**meta_tools_out[-1], "cache_control": tools[-1]["cache_control"]}
+    candidate = kept + meta_tools_out
     orig_tok = count_tokens(json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
     new_tok = count_tokens(json.dumps(candidate, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
     if new_tok >= orig_tok * 0.90:

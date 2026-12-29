@@ -104,6 +104,10 @@ def _migrate_into(target: str) -> None:
         _mig_fh = open(os.path.join(target, ".migrated.lock"), "a+b")
         _mig_kind = lock_file(_mig_fh, 5.0)
         if not _mig_kind:
+            try:
+                _mig_fh.close()
+            except OSError:
+                pass
             return
     except Exception:
         pass

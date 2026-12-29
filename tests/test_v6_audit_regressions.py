@@ -249,6 +249,56 @@ class TestV6AuditRegressions(unittest.TestCase):
         mcp_proxy._remember_call({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "foo"}})
         self.assertNotIn(None, mcp_proxy._CALL_META)
 
+    def test_mcp_gateway_wrap_conflict_fallback_and_init_error(self):
+        import json as _json
+        import queue as _q
+        cfg_p = os.path.join(self._td.name, "mcp.json")
+        gw_p = os.path.join(self._td.name, "gateway.json")
+        with open(gw_p, "w", encoding="utf-8") as fh:
+            _json.dump({"servers": {"srv": {"command": "echo", "args": ["old"]}}}, fh)
+        with open(cfg_p, "w", encoding="utf-8") as fh:
+            _json.dump({"mcpServers": {"srv": {"command": "echo", "args": ["new"]}, "other": {"command": "echo", "args": ["ok"]}}}, fh)
+        with patch("shutil.which", return_value=None):
+            res = mcp_gateway.wrap_client_config(cfg_p, gateway_config_path=gw_p)
+        self.assertEqual(res["migrated"], ["other"])
+        self.assertIn("srv", res["kept"])
+        with open(cfg_p, "r", encoding="utf-8") as fh:
+            updated = _json.load(fh)
+        self.assertIn("-m", updated["mcpServers"]["tokensafe-gateway"]["args"])
+        # Verify _recv_id_locked ignores bool True when waiting for int 1
+        ch = mcp_gateway._ChildMCPClient("dummy", {"command": "echo"})
+        ch._proc = object()  # type: ignore[assignment]
+        ch._stdout_q = _q.Queue()
+        ch._stdout_q.put('{"jsonrpc":"2.0","id":true,"result":{}}')
+        ch._stdout_q.put('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}')
+        msg = ch._recv_id_locked(1)
+        self.assertEqual(msg["result"], {"ok": True})
+        ch._proc = None
+        # Verify initialize error raises RuntimeError
+        with patch.object(ch, "_start_locked"), patch.object(ch, "_send_locked"), \
+             patch.object(ch, "_recv_id_locked", return_value={"jsonrpc": "2.0", "id": 1, "error": {"message": "bad init"}}):
+            with self.assertRaises(RuntimeError):
+                ch.request("tools/list", {})
+
+    def test_mcp_gateway_cleanup_and_invalid_limit(self):
+        gw = mcp_gateway.MCPGateway(servers={}, catalog_path=os.path.join(self._td.name, "cat.json"))
+        resp = gw.handle_jsonrpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "mcp_discover", "arguments": {"query": "x", "limit": "abc"}}})
+        self.assertEqual(resp["id"], 7)
+        gw.close()
+
+    def test_mcp_gateway_absorb_and_restore_dedup(self):
+        import json as _json
+        cfg_p = os.path.join(self._td.name, "host_mcp.json")
+        gw_p = os.path.join(self._td.name, "abs_gw.json")
+        with open(cfg_p, "w", encoding="utf-8") as fh:
+            _json.dump({"mcpServers": {"a": {"command": "echo", "args": ["1"]}, "b": {"command": "echo", "args": ["2"]}}}, fh)
+        link_p = os.path.join(self._td.name, "host_link.json")
+        os.symlink(cfg_p, link_p)
+        summary = mcp_gateway.absorb_host_mcp_configs(host_map={"h1": [cfg_p]}, gateway_config_path=gw_p, min_servers=2)
+        self.assertEqual(summary["total_migrated"], 2)
+        rest = mcp_gateway.restore_host_mcp_configs(host_map={"h1": [cfg_p, link_p]}, mark_optout=False)
+        self.assertEqual(len(rest["restored"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

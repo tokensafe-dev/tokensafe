@@ -124,7 +124,6 @@ class PutSignsPayloadTest(unittest.TestCase):
 
         def fake_urlopen(req, timeout=None, context=None):
             captured.append(req)
-            done.set()
             return FakeResponse()
 
         with mock.patch.object(TeamCache, "_get_cloud_url", new=classmethod(lambda cls: "https://cloud.test")), \

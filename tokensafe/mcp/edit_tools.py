@@ -728,7 +728,6 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     _af_abs = [p if os.path.isabs(p) else os.path.join(cwd or "", p) for p in _af_paths]
                     if _af_abs:
                         res["autofix"] = run_safe_autofix(_af_abs, cwd=cwd or "")
-                        _af_fixed = set(res["autofix"].get("fixed") or [])
                 except Exception as _ts_exc:
                     _ts_record_swallowed("mcp.edit_tools", _ts_exc)
             # A write invalidates the windows it touched; the conservative

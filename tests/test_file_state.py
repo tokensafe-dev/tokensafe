@@ -48,7 +48,7 @@ class TestFileState(unittest.TestCase):
         # Edit asked "changed on disk" right after a fresh read.
         literal = "/var/tmp/tokensafe_alias_probe.py"
         resolved = "/private/var/tmp/tokensafe_alias_probe.py"
-        if os.path.realpath("/var") == "/var":
+        if os.name == "nt" or os.path.realpath("/var") == "/var":
             self.skipTest("no /var -> /private/var symlink on this host")
         keys = path_keys(literal)
         self.assertIn(literal, keys)

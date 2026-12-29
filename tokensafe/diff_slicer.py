@@ -118,7 +118,7 @@ class DiffSlicer:
 
         _base = os.path.basename(path).lower()
         is_ignored = (
-            _base in cls.IGNORED_DIFF_PATTERNS
+            _base in {p.lower() for p in cls.IGNORED_DIFF_PATTERNS}
             or path.lower().endswith((".min.js", ".min.css", ".bundle.js", ".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".svg"))
         )
         if is_ignored:

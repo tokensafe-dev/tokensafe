@@ -179,6 +179,7 @@ def _handle(payload: dict) -> dict:
             "NOTIFICATION_TURN",
             "PRIOR_CONTEXT_INJECTED",
             "ANTI_STUCK_INJECTED",
+            "QUOTA_AUTOPILOT_NUDGE",
         ))
     except Exception:
         recent_events = {}

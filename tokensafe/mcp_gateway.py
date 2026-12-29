@@ -122,7 +122,7 @@ class _ChildMCPClient:
             return
         try:
             while True:
-                line = stream.read(4096)
+                line = stream.readline(4096)
                 if not line:
                     break
                 data = line.encode("utf-8", errors="replace")
@@ -483,7 +483,7 @@ def _is_tokensafe_server(name: str, spec: Dict[str, Any]) -> bool:
         return True
     if "-m" in args_list:
         idx = args_list.index("-m")
-        if idx + 1 < len(args_list) and args_list[idx + 1] in ("tokensafe", "tokensafe.mcp_server", "tokensafe.mcp_gateway"):
+        if idx + 1 < len(args_list) and args_list[idx + 1] in ("tokensafe", "tokensafe.cli", "tokensafe.mcp_server", "tokensafe.mcp_gateway"):
             return True
     return False
 
@@ -531,7 +531,7 @@ def wrap_client_config(
         else:
             kept["tokensafe-gateway"] = {
                 "command": sys.executable,
-                "args": ["-m", "tokensafe", "gateway", "serve", "--config", _abs_gw],
+                "args": ["-m", "tokensafe.cli", "gateway", "serve", "--config", _abs_gw],
             }
 
     result = {

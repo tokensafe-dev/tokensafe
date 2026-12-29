@@ -103,16 +103,20 @@ def compute_visual_delta(
         _safe_max_px = 40_000_000
         if _prev_max_px is None or _prev_max_px > _safe_max_px:
             Image.MAX_IMAGE_PIXELS = _safe_max_px
-        with Image.open(io.BytesIO(prev_bytes)) as raw_prev, Image.open(io.BytesIO(image_bytes)) as raw_cur:
-            if (
-                getattr(raw_prev, "n_frames", 1) > 1
-                or getattr(raw_cur, "n_frames", 1) > 1
-                or raw_prev.mode in ("RGBA", "LA", "PA")
-                or raw_cur.mode in ("RGBA", "LA", "PA")
-            ):
-                raise ImportError("skip animated/alpha visual delta")
-            im_prev = raw_prev.convert("RGB")
-            im_cur = raw_cur.convert("RGB")
+        try:
+            with Image.open(io.BytesIO(prev_bytes)) as raw_prev, Image.open(io.BytesIO(image_bytes)) as raw_cur:
+                if (
+                    getattr(raw_prev, "n_frames", 1) > 1
+                    or getattr(raw_cur, "n_frames", 1) > 1
+                    or raw_prev.mode in ("RGBA", "LA", "PA")
+                    or raw_cur.mode in ("RGBA", "LA", "PA")
+                ):
+                    raise ImportError("skip animated/alpha visual delta")
+                im_prev = raw_prev.convert("RGB")
+                im_cur = raw_cur.convert("RGB")
+        finally:
+            if _prev_max_px is None or _prev_max_px > _safe_max_px:
+                Image.MAX_IMAGE_PIXELS = _prev_max_px
         if im_prev.size == im_cur.size and im_cur.size[0] > 0 and im_cur.size[1] > 0:
             diff = ImageChops.difference(im_prev, im_cur)
             # Check all RGB channels (luminance misses pure-blue edits).
