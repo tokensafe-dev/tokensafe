@@ -41,6 +41,20 @@ class TestV6Sprint4(unittest.TestCase):
             fh.write("def refresh_token(): return False\n")
         self.assertIsNone(shared_workset.lookup_sibling_fact(repo, src, session_id="subagent-2"))
 
+    def test_shared_workset_cross_drive_relpath_safe(self):
+        repo = os.path.join(self._td.name, "repo")
+        os.makedirs(repo, exist_ok=True)
+        src = os.path.join(repo, "win.py")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("x = 1\n")
+        with patch("os.path.relpath", side_effect=ValueError("path is on mount 'C:', start on mount 'D:'")):
+            self.assertTrue(
+                shared_workset.publish_fact(repo, src, session_id="a1", digest="win.py: x = 1")
+            )
+            sib = shared_workset.lookup_sibling_fact(repo, src, session_id="a2")
+            self.assertIsNotNone(sib)
+            self.assertIn("win.py", sib["text"])
+
     def test_task_packet_compiler_one_turn(self):
         repo = os.path.join(self._td.name, "repo")
         os.makedirs(repo, exist_ok=True)

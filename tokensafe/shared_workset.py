@@ -58,6 +58,15 @@ def _prune(files: Dict[str, Any], now: float) -> Dict[str, Any]:
     return live
 
 
+def _rel_key(abs_path: str, root: str) -> str:
+    real_p = os.path.realpath(abs_path)
+    real_r = os.path.realpath(root)
+    try:
+        return os.path.relpath(real_p, real_r).replace("\\", "/")
+    except ValueError:
+        return real_p.replace("\\", "/")
+
+
 def file_sha256(abs_path: str) -> str:
     try:
         with open(abs_path, "rb") as fh:
@@ -80,7 +89,7 @@ def publish_fact(
     cur_sha = sha or file_sha256(abs_path)
     if not cur_sha:
         return False
-    rel = os.path.relpath(os.path.realpath(abs_path), os.path.realpath(root))
+    rel = _rel_key(abs_path, root)
     bp = _bus_path(root)
     now = time.time()
     try:
@@ -115,7 +124,7 @@ def lookup_sibling_fact(
     cur_sha = sha or file_sha256(abs_path)
     if not cur_sha:
         return None
-    rel = os.path.relpath(os.path.realpath(abs_path), os.path.realpath(root))
+    rel = _rel_key(abs_path, root)
     data = _load(_bus_path(root))
     entry = data.get("files", {}).get(rel)
     if not isinstance(entry, dict):

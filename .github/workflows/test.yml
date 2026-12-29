@@ -173,7 +173,9 @@ jobs:
             tests.test_v526_phase3_output_and_loop_breaker tests.test_v526_phase4_cache_hardening \
             tests.test_cache_normalizer tests.test_governor tests.test_governor_streaming_branches tests.test_secret_redactor \
             tests.test_host_session_binding tests.test_compactor_multilingual_and_replay \
-            tests.test_swallowed_errors_gate
+            tests.test_swallowed_errors_gate \
+            tests.test_v6_sprint1_ttl_and_rules tests.test_v6_sprint2_quota_and_offload \
+            tests.test_v6_sprint3_reducers tests.test_v6_sprint4_turn_bus_mux
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/tool_compressor.py' --fail-under=78
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/prompt_replay.py' --fail-under=75
           python -m coverage report --data-file=.coverage.branch --include='tokensafe/proxy_pkg/loop_breaker.py' --fail-under=80

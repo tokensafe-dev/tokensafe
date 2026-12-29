@@ -1434,7 +1434,6 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
                     return {"content": [{"type": "text", "text": _pdiff["text"]}]}
         except Exception as _ts_exc:
             _ts_record_swallowed("mcp.read_tools", _ts_exc)
-            _ts_record_swallowed("mcp.read_tools", _ts_exc)
 
     # 1.5 Cross-Agent Shared Working-Set Bus (sibling/subagent hit at identical SHA)
     if _abs_pre and os.path.isfile(_abs_pre) and not _force_full and not _raw_sym and not _args.get("endpoint") and not _args.get("start_line"):
