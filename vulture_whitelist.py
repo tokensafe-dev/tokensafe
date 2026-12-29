@@ -17,7 +17,9 @@ from tokensafe.repo_layout import (
     DEFAULT_FIXTURE_DIRS,
     DEFAULT_IGNORED_DIRS,
     IGNORED_EXTS,
+    REPO_MARKER_NAMES,
     load_graph_excludes,
+    multi_repo_children,
 )
 from tokensafe.review_contracts import (
     ACTOR_TYPES,
@@ -51,6 +53,7 @@ _KEEP = (
     DEFAULT_FIXTURE_DIRS,
     DEFAULT_IGNORED_DIRS,
     IGNORED_EXTS,
+    REPO_MARKER_NAMES,
     UNIFIED_TOKENSAFE_RULE,
     WRITE_TOOLS,
     audit_recent_sessions,
@@ -71,6 +74,7 @@ _KEEP = (
     normalize_route,
     is_vision_mime,
     load_graph_excludes,
+    multi_repo_children,
     outcome_problems,
     outcome_record,
     primary_client_root,

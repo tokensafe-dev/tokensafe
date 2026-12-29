@@ -69,3 +69,47 @@ def load_graph_excludes(root: str):
             if stripped.startswith("**/") and "/" not in stripped[3:]:
                 dir_names.add(stripped[3:].lower())
     return dir_names, globs, include_fixtures
+
+
+REPO_MARKER_NAMES = (
+    "package.json", "pyproject.toml", "go.mod", "Cargo.toml", "pom.xml",
+    "build.gradle", "composer.json", "Gemfile", "mix.exs", "CMakeLists.txt",
+)
+
+
+def _dir_has_repo_marker(entries: set[str] | list[str]) -> bool:
+    """Return True when a directory listing contains ``.git`` or a known repo marker."""
+    return ".git" in entries or any(name in entries for name in REPO_MARKER_NAMES)
+
+
+def multi_repo_children(path: str, limit: int = 40) -> list[str]:
+    """Child directories that are repositories themselves, when ``path`` is not.
+
+    ``path`` counts as a project when it carries a marker or a ``.git`` of its own;
+    a folder of repositories carries neither and is reported instead of being
+    crawled as one giant graph.
+    """
+    import os
+
+    try:
+        entries = sorted(os.listdir(path))
+    except OSError:
+        return []
+    if _dir_has_repo_marker(entries):
+        return []
+    children: list[str] = []
+    for name in entries:
+        if name.startswith("."):
+            continue
+        child = os.path.join(path, name)
+        if not os.path.isdir(child):
+            continue
+        try:
+            child_entries = set(os.listdir(child))
+        except OSError:
+            continue
+        if _dir_has_repo_marker(child_entries):
+            children.append(name)
+            if len(children) >= limit:
+                break
+    return children

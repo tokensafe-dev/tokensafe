@@ -104,7 +104,7 @@ class TestOumvGatewayBriefAndTools(unittest.TestCase):
 
     def test_graph_refuses_multi_repo_container(self):
         from tokensafe.oumv_gateway import OUMVGateway
-        with patch("tokensafe.mcp._shared._multi_repo_children", return_value=["service-backend", "service-core"]):
+        with patch("tokensafe.repo_layout.multi_repo_children", return_value=["service-backend", "service-core"]):
             res = OUMVGateway.graph(workspace_dir="/fake/workspace")
         self.assertEqual(res.get("error"), "MULTI_REPO_CONTAINER")
         self.assertEqual(res.get("repos"), ["service-backend", "service-core"])

@@ -136,6 +136,19 @@ layers = [
     "tokensafe.repo_layout",
 ]
 
+[[tool.importlinter.contracts]]
+name = "OUMV gateway stays independent of installer and CLI"
+type = "forbidden"
+source_modules = [
+    "tokensafe.oumv",
+    "tokensafe.oumv_gateway",
+]
+forbidden_modules = [
+    "tokensafe.installer",
+    "tokensafe.install",
+    "tokensafe.cli",
+]
+
 [tool.pytest.ini_options]
 # `docs/eval-fixtures/` holds deliberately buggy sample projects for evaluation:
 # collecting them from the repo root aborted the suite with ModuleNotFoundError
@@ -179,6 +192,8 @@ files = [
     "tokensafe/graph_engine.py",
     "tokensafe/install",
     "tokensafe/installer.py",
+    "tokensafe/oumv",
+    "tokensafe/oumv_gateway.py",
 ]
 
 [tool.ty.environment]
@@ -212,4 +227,6 @@ include = [
     "tokensafe/graph_engine.py",
     "tokensafe/install",
     "tokensafe/installer.py",
+    "tokensafe/oumv",
+    "tokensafe/oumv_gateway.py",
 ]
