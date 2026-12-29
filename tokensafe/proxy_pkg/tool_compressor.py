@@ -274,3 +274,209 @@ def compress_wire_tools(
                 _ts_record_swallowed("proxy_pkg.tool_compressor", exc)
 
     return compressed, stats
+
+
+# --- Transparent Wire Tool Multiplexer (Sprint 4) ---
+_MUX_THRESHOLD = 15
+_HOT_CORE_TOOLS = frozenset({
+    "Read", "Write", "Edit", "Bash", "Glob", "Grep", "LS",
+    "read_file", "edit_file", "write_file", "run_command", "replace_file_content",
+    "smart_read_file", "scoped_search", "apply_edits", "explore", "repo_map",
+    "oumv", "session_context", "run_helper", "ops", "review_gatekeeper",
+    "ts_tool_catalog", "ts_tool_invoke",
+})
+
+
+def wire_tool_multiplex_enabled() -> bool:
+    return os.environ.get("TOKENSAFE_WIRE_TOOL_MULTIPLEX", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _tool_desc(tool: Dict[str, Any]) -> str:
+    fn = tool.get("function")
+    if isinstance(fn, dict):
+        return str(fn.get("description") or "")
+    return str(tool.get("description") or "")
+
+
+def _is_anthropic_tool_shape(tools: List[Any]) -> bool:
+    for t in tools:
+        if isinstance(t, dict) and "input_schema" in t and "function" not in t:
+            return True
+    return False
+
+
+def multiplex_wire_tools(
+    tools: Optional[List[Any]],
+    *,
+    hot_names: Optional[set[str]] = None,
+    threshold: int = _MUX_THRESHOLD,
+) -> Tuple[Optional[List[Any]], Dict[str, Any]]:
+    """Collapse >`threshold` cold third-party tools into 2 deterministic virtual meta-tools.
+
+    Returns `(new_tools, meta)` where `meta` contains `applied`, `mux_map` (dict
+    name -> compact description), `orig_tokens`, `new_tokens`, `saved_tokens`,
+    and `cold_names`. Purely deterministic order preserves KV-cache prefixes.
+    """
+    meta: Dict[str, Any] = {
+        "applied": False,
+        "mux_map": {},
+        "cold_names": [],
+        "orig_tokens": 0,
+        "new_tokens": 0,
+        "saved_tokens": 0,
+    }
+    if not wire_tool_multiplex_enabled() or not isinstance(tools, list) or len(tools) <= threshold:
+        return tools, meta
+
+    hot = set(_HOT_CORE_TOOLS) | set(hot_names or set())
+    kept: List[Dict[str, Any]] = []
+    cold: List[Dict[str, Any]] = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        tname = _tool_name(t)
+        if not tname or tname in hot:
+            kept.append(t)
+        else:
+            cold.append(t)
+
+    if len(cold) < 4:
+        return tools, meta
+
+    cold_sorted = sorted(cold, key=_tool_name)
+    mux_map: Dict[str, str] = {}
+    catalog_lines: List[str] = []
+    for ct in cold_sorted:
+        cname = _tool_name(ct)
+        cdesc = re.sub(r"\s+", " ", _tool_desc(ct)).strip()[:80]
+        mux_map[cname] = cdesc
+        catalog_lines.append(f"{cname}: {cdesc}" if cdesc else cname)
+
+    cat_summary = "; ".join(catalog_lines[:60])
+    if len(catalog_lines) > 60:
+        cat_summary += f" (+{len(catalog_lines) - 60} more)"
+
+    if _is_anthropic_tool_shape(tools):
+        meta_tools: List[Dict[str, Any]] = [
+            {
+                "name": "ts_tool_catalog",
+                "description": f"List schemas for deferred tools ({len(cold_sorted)}): {cat_summary[:280]}",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "Optional tool name filter"}},
+                },
+            },
+            {
+                "name": "ts_tool_invoke",
+                "description": "Invoke any deferred tool by exact name from ts_tool_catalog.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "enum": sorted(mux_map.keys())},
+                        "arguments": {"type": "object"},
+                    },
+                    "required": ["name"],
+                },
+            },
+        ]
+    else:
+        meta_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "ts_tool_catalog",
+                    "description": f"List schemas for deferred tools ({len(cold_sorted)}): {cat_summary[:280]}",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string", "description": "Optional tool name filter"}},
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "ts_tool_invoke",
+                    "description": "Invoke any deferred tool by exact name from ts_tool_catalog.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "enum": sorted(mux_map.keys())},
+                            "arguments": {"type": "object"},
+                        },
+                        "required": ["name"],
+                    },
+                },
+            },
+        ]
+
+    candidate = kept + meta_tools
+    orig_tok = count_tokens(json.dumps(tools, sort_keys=True, ensure_ascii=False))
+    new_tok = count_tokens(json.dumps(candidate, sort_keys=True, ensure_ascii=False))
+    if new_tok >= orig_tok * 0.90:
+        return tools, meta
+
+    meta.update({
+        "applied": True,
+        "mux_map": mux_map,
+        "cold_names": sorted(mux_map.keys()),
+        "orig_tokens": orig_tok,
+        "new_tokens": new_tok,
+        "saved_tokens": max(0, orig_tok - new_tok),
+    })
+    return candidate, meta
+
+
+def demultiplex_tool_calls(resp_json: Dict[str, Any], allowed_names: Optional[set[str]] = None) -> int:
+    """Unwrap `ts_tool_invoke` calls back into native OpenAI/Anthropic tool calls.
+
+    Mutates `resp_json` in place and returns the number of unwrapped calls.
+    """
+    if not isinstance(resp_json, dict):
+        return 0
+    unwrapped = 0
+    allowed = set(allowed_names) if allowed_names is not None else None
+
+    # OpenAI chat completion shape: choices[].message.tool_calls[]
+    for choice in resp_json.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        msg = choice.get("message")
+        if not isinstance(msg, dict):
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if not isinstance(fn, dict) or fn.get("name") != "ts_tool_invoke":
+                continue
+            raw_args = fn.get("arguments")
+            try:
+                parsed = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+            except ValueError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            real_name = str(parsed.get("name") or "").strip()
+            real_args = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else {}
+            if not real_name or (allowed is not None and real_name not in allowed):
+                continue
+            fn["name"] = real_name
+            fn["arguments"] = json.dumps(real_args, ensure_ascii=False)
+            unwrapped += 1
+
+    # Anthropic messages shape: content[] blocks with type="tool_use"
+    for blk in resp_json.get("content") or []:
+        if not isinstance(blk, dict) or blk.get("type") != "tool_use" or blk.get("name") != "ts_tool_invoke":
+            continue
+        inp = blk.get("input")
+        if not isinstance(inp, dict):
+            continue
+        real_name = str(inp.get("name") or "").strip()
+        real_args = inp.get("arguments") if isinstance(inp.get("arguments"), dict) else {}
+        if not real_name or (allowed is not None and real_name not in allowed):
+            continue
+        blk["name"] = real_name
+        blk["input"] = real_args
+        unwrapped += 1
+
+    return unwrapped

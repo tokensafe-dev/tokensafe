@@ -1810,7 +1810,37 @@ class CommandSanitizer:
         if was_docker and len(reduced_docker) < len(raw) * 0.8:
             return _accept(reduced_docker)
 
+        try:
+            from tokensafe.format_parsers.structured_data import StructuredDataReducer
+            reduced_sd, was_sd = StructuredDataReducer.reduce(raw)
+            if was_sd and len(reduced_sd) < len(raw) * 0.8:
+                return _accept(reduced_sd)
+        except Exception as _ts_exc:
+            _ts_record_swallowed('command_sanitizer', _ts_exc)
+
         compacted = cls.compact_test_output(raw, resolved_exit)
         if compacted is raw or len(compacted) >= len(raw) * 0.6:
             return None
         return _accept(compacted)
+
+    _AUTO_WRAP_NOISY_RE = re.compile(
+        r"^(?:docker\s+(?:logs|compose\s+logs)|kubectl\s+(?:logs|describe|get\s+.*-o\s+yaml)|"
+        r"gh\s+(?:pr|run)\s+view|terraform\s+plan|psql\b.*-c\s+|sqlite3\b)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def auto_wrap_noisy_command(cls, cmd: str) -> Optional[str]:
+        """Auto-wrap noisy read-only CLI commands in `tokensafe wrap` (kill switch TOKENSAFE_AUTO_WRAP=0)."""
+        if os.environ.get("TOKENSAFE_AUTO_WRAP", "1").strip().lower() in ("0", "false", "no", "off"):
+            return None
+        s = (cmd or "").strip()
+        if not s or "tokensafe wrap" in s or cls._is_non_posix_shell(s):
+            return None
+        if any(tok in s for tok in (">", "|", "&&", "||", ";", "\n", "-it ", " -f ", "--follow")):
+            return None
+        if not cls._AUTO_WRAP_NOISY_RE.match(s):
+            return None
+        if not cls._is_tokensafe_available():
+            return None
+        return f"tokensafe wrap {shlex.quote(s)}"

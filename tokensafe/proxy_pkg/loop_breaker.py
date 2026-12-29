@@ -219,4 +219,26 @@ def detect_and_nudge_loop(
             stats.update({"nudged": True, "kind": "repeated_error", "count": 3, "tool": ""})
             return messages, stats
 
+    # Check 3: Semantic edit-fail loop (3 edits to the same file with repeated errors)
+    edit_targets: List[str] = []
+    for _idx, tname, targs in all_calls:
+        if any(m in (tname or "").lower() for m in ("edit", "write", "apply_edits", "patch")):
+            if isinstance(targs, dict):
+                p = targs.get("path") or targs.get("file_path") or ""
+                if not p and isinstance(targs.get("edits"), list) and targs["edits"] and isinstance(targs["edits"][0], dict):
+                    p = targs["edits"][0].get("path") or ""
+                if p:
+                    edit_targets.append(str(p))
+    if len(edit_targets) >= 3 and len(set(edit_targets[-3:])) == 1 and len(tool_items) >= 2:
+        err_sigs = [_error_signature_text(txt, is_error=is_err) for txt, is_err in tool_items[-2:]]
+        if err_sigs[0] and err_sigs[0] == err_sigs[1]:
+            stuck_file = os.path.basename(edit_targets[-1])
+            note = (
+                f"{LOOP_MARKER} semantic edit-fail loop on `{stuck_file}` (3× edits, same error) — "
+                "stop patching blindly; record dead-end in mistakes and re-evaluate root cause or ask user.]"
+            )
+            _append_to_tail(tail_target, note)
+            stats.update({"nudged": True, "kind": "semantic_edit_fail_loop", "count": 3, "tool": stuck_file})
+            return messages, stats
+
     return messages, stats

@@ -17,8 +17,13 @@ from typing import List
 
 HOME = os.path.expanduser("~")
 
-# Only the full rule carries this sentence; POINTER_RULE does not.
+# Only the full rule carries one of these markers; POINTER_RULE does not.
 FULL_RULE_FINGERPRINT = "Zero Hardcoded Fallbacks"
+FULL_RULE_FINGERPRINTS = (
+    "Zero Hardcoded Fallbacks",
+    "TOKENSAFE GRAPH-FIRST PROTOCOL",
+    "no hardcoded fallbacks",
+)
 
 _AGENT_RULE_FILES = {
     "zcode": ("~/.zcode/AGENTS.md",),
@@ -27,7 +32,11 @@ _AGENT_RULE_FILES = {
     "kimi": ("~/.kimi-code/AGENTS.md",),
     "cursor": ("~/.cursor/rules/tokensafe.mdc", "~/.cursorrules"),
     "windsurf": ("~/.codeium/windsurf/memories/global_rules.md",),
-    "gemini": ("~/.gemini/GEMINI.md", "~/.gemini/antigravity/GEMINI.md"),
+    "gemini": (
+        "~/.gemini/GEMINI.md",
+        "~/.gemini/antigravity/GEMINI.md",
+        "~/.gemini/antigravity/global_rules.md",
+    ),
 }
 
 _ALIASES = {
@@ -44,6 +53,11 @@ def rule_files_for(agent: str) -> List[str]:
     """Absolute global rule files the given host reads, in priority order."""
     key = _ALIASES.get((agent or "").strip().lower(), (agent or "").strip().lower())
     return [os.path.expanduser(p) for p in _AGENT_RULE_FILES.get(key, ())]
+
+
+def _has_full_rule_fingerprint(text: str) -> bool:
+    low = (text or "").lower()
+    return any(fp.lower() in low for fp in FULL_RULE_FINGERPRINTS)
 
 
 def rule_block_current(agent: str, version: str = "") -> bool:
@@ -63,6 +77,6 @@ def rule_block_current(agent: str, version: str = "") -> bool:
                 text = fh.read()
         except OSError:
             continue
-        if marker in text and FULL_RULE_FINGERPRINT in text:
+        if marker in text and _has_full_rule_fingerprint(text):
             return True
     return False

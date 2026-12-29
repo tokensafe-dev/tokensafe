@@ -211,6 +211,14 @@ def main():
             system_sections.append(mistake_guard)
     except Exception:
         pass
+    try:
+        if explicit_root and os.path.isdir(explicit_root):
+            from tokensafe.session_handoff import latest_capsule_banner
+            _cap = latest_capsule_banner(explicit_root)
+            if _cap:
+                system_sections.append(_cap)
+    except Exception:
+        pass
 
     try:
         if workspace_paths:

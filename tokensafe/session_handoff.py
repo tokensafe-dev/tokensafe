@@ -407,6 +407,95 @@ def extract_and_save(
     return handoff
 
 
+def compile_resume_capsule(
+    transcript_path: str,
+    workspace_root: str = "",
+    *,
+    session_id: str = "layer1",
+    agent: str = "",
+    max_tokens: int = 1200,
+) -> Optional[Dict[str, Any]]:
+    """Compile a zero-loss Layer-1 Resume Capsule for clean session rollover.
+
+    Captures goal, edited files (path+mtime), active decisions, unresolved errors,
+    and open TODOs so a fresh session can resume at ~300-1200 tok instead of
+    replaying 200k+ history on hosts without a proxy.
+    """
+    handoff = extract_and_save(session_id, transcript_path, agent=agent, cwd=workspace_root)
+    if not handoff:
+        return None
+    lines: List[str] = ["[TokenSafe Auto-Handoff Capsule]"]
+    if handoff.get("goal"):
+        lines.append(f"Goal: {handoff['goal']}")
+    if handoff.get("last_state"):
+        lines.append(f"State: {handoff['last_state']}")
+    if handoff.get("next_focus"):
+        lines.append(f"Next: {handoff['next_focus']}")
+    files = [str(f.get("path") or "") for f in (handoff.get("files_edited") or []) if isinstance(f, dict) and f.get("path")]
+    if files:
+        lines.append("Edited: " + ", ".join(files[:10]))
+    for dec in (handoff.get("decisions") or [])[:MAX_DECISIONS_PER_HANDOFF]:
+        txt = dec.get("text") if isinstance(dec, dict) else str(dec)
+        if txt:
+            lines.append(f"Decision: {_clip(txt, 140)}")
+    for todo in (handoff.get("open_todos") or [])[:MAX_TODOS_PER_HANDOFF]:
+        txt = todo.get("text") if isinstance(todo, dict) else str(todo)
+        if txt:
+            lines.append(f"TODO: {_clip(txt, 120)}")
+    for err in (handoff.get("resolved_errors") or [])[:MAX_ERRORS_PER_HANDOFF]:
+        txt = err.get("text") if isinstance(err, dict) else str(err)
+        if txt:
+            lines.append(f"PriorErr: {_clip(txt, 120)}")
+
+    capsule_text = "\n".join(lines)
+    char_cap = max(400, int(max_tokens) * 3)
+    if len(capsule_text) > char_cap:
+        capsule_text = capsule_text[: char_cap - 1].rstrip() + "…"
+    return {
+        "session_id": handoff.get("session_id"),
+        "cwd": handoff.get("cwd"),
+        "ts": handoff.get("ts"),
+        "text": capsule_text,
+        "approx_tokens": max(1, len(capsule_text) // 4),
+    }
+
+
+def latest_capsule_banner(
+    root: str,
+    *,
+    max_age_seconds: float = 7200.0,
+    max_chars: int = 1200,
+    now: Optional[float] = None,
+) -> str:
+    """Return a compact fresh resume capsule for SessionStart (<2h old), or ''."""
+    if not root or not os.path.isdir(root):
+        return ""
+    data = _load(handoffs_path(root))
+    handoffs = data.get("handoffs") or []
+    if not handoffs:
+        return ""
+    h = handoffs[0]
+    ts = float(h.get("ts") or 0.0)
+    cur = time.time() if now is None else now
+    if not ts or (cur - ts) > max_age_seconds:
+        return ""
+    stale, _reason = is_handoff_stale(h, root, now=cur)
+    if stale:
+        return ""
+    parts = ["[TokenSafe Auto-Handoff (fresh session resume)]"]
+    if h.get("goal"):
+        parts.append(f"Goal: {_clip(h['goal'], 120)}")
+    if h.get("next_focus"):
+        parts.append(f"Next: {_clip(h['next_focus'], 120)}")
+    files = [str(f.get("path") or "") for f in (h.get("files_edited") or []) if isinstance(f, dict) and f.get("path")]
+    if files:
+        parts.append("Files: " + ", ".join(files[:6]))
+    banner = " | ".join(parts)
+    if len(banner) > max_chars:
+        banner = banner[: max_chars - 1].rstrip() + "…"
+    return banner
+
+
 def is_handoff_stale(
     handoff: Dict[str, Any],
     root: str,

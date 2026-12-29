@@ -121,6 +121,47 @@ def _msg_tokens(msg: Any) -> int:
     return total
 
 
+_REM_TURNS_CACHE: Tuple[float, int] = (0.0, 16)
+
+
+def estimate_remaining_turns(session_id: str = "", current_turns: int = 0) -> int:
+    """Rolling median remaining-turn estimate from local usage_sessions (60s TTL).
+
+    Replaces the static `remaining_turns=8` constant so ROI fold decisions stay
+    accurate across long 40-100 turn sessions. Fails open to 16, clamped [6, 40].
+    """
+    global _REM_TURNS_CACHE
+    now = time.time()
+    cached_ts, median_total = _REM_TURNS_CACHE
+    if (now - cached_ts) > 60.0:
+        samples: List[int] = []
+        try:
+            import sqlite3
+            from tokensafe.paths import resolve_data_dir
+            db_path = os.path.join(resolve_data_dir(), "metrics.db")
+            if os.path.isfile(db_path):
+                conn = sqlite3.connect(db_path, timeout=0.5)
+                try:
+                    rows = conn.execute(
+                        "SELECT calls FROM usage_sessions WHERE calls > 1 "
+                        "ORDER BY rowid DESC LIMIT 40"
+                    ).fetchall()
+                    samples = sorted(int(r[0]) for r in rows if r and r[0])
+                finally:
+                    conn.close()
+        except Exception as _ts_exc:
+            _ts_record_swallowed("burn_monitor", _ts_exc)
+        if samples:
+            mid = len(samples) // 2
+            median_total = samples[mid] if len(samples) % 2 else (samples[mid - 1] + samples[mid]) // 2
+            median_total = max(12, min(80, median_total))
+        else:
+            median_total = 16
+        _REM_TURNS_CACHE = (now, median_total)
+    rem = max(6, median_total - max(0, int(current_turns)))
+    return min(40, rem)
+
+
 def evaluate_fold_roi(
     messages: List[Dict[str, Any]],
     earliest_fold_idx: int,
@@ -128,7 +169,7 @@ def evaluate_fold_roi(
     model: str = "",
     provider: str = "",
     cache_warm: Optional[bool] = None,
-    remaining_turns: int = 8,
+    remaining_turns: Optional[int] = 8,
     force_fold: bool = False,
     frozen_from: Optional[int] = None,
 ) -> Dict[str, Any]:
@@ -143,6 +184,9 @@ def evaluate_fold_roi(
     of the last warm request): a fold starting there rewrites no cached
     block, so its break cost is zero.
     """
+    if remaining_turns is None:
+        cur_turns = sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant")
+        remaining_turns = estimate_remaining_turns(current_turns=cur_turns)
     m_in, m_cache, _ = get_model_multipliers(model, provider)
     suffix_tokens = sum(_msg_tokens(m) for m in messages[earliest_fold_idx + 1 :])
     total_tokens = sum(_msg_tokens(m) for m in messages)
@@ -182,7 +226,8 @@ def plan_epoch_rollover(
     cache_warm: Optional[bool] = None,
     frozen_from: Optional[int] = None,
     keep_recent: int = 4,
-    remaining_turns: int = 8,
+    remaining_turns: Optional[int] = None,
+    force_fold: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Coordinated KV-Cache Epoch Rollover (Layer 2 Proxy, v5.25).
 
@@ -255,6 +300,7 @@ def plan_epoch_rollover(
         provider=provider,
         cache_warm=cache_warm,
         remaining_turns=remaining_turns,
+        force_fold=force_fold,
         frozen_from=frozen_from,
     )
     if not roi.get("should_fold"):

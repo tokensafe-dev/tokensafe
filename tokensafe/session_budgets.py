@@ -141,6 +141,15 @@ def evaluate(session_id: str, tokens_this_request: int = 0) -> Dict[str, Any]:
     kind = row.get("kind") or classify_session(session_id)
     token_limit = lim["subagent_tokens"] if kind == "subagent" else lim["session_tokens"]
     call_limit = 0 if kind == "subagent" else lim["session_calls"]
+    # Gear-aware subagent fan-out guard (zero-touch under 5h/7d pressure).
+    if kind == "subagent" and not token_limit:
+        try:
+            from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+            _qa = _qa_eval()
+            if _qa.enabled and _qa.gear >= 2:
+                token_limit = 40_000 if _qa.gear == 2 else 15_000
+        except Exception as _ts_exc:
+            _ts_record_swallowed("session_budgets", _ts_exc)
     est = int(row.get("est_tokens") or 0)
     calls = int(row.get("calls") or 0)
 

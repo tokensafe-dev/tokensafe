@@ -1545,6 +1545,18 @@ WantedBy=default.target
                 print(f"    {DIM}Rollback: tokensafe proxy off{RESET}")
             else:
                 print(f"  {YELLOW}⚠{RESET} TokenSafe proxy did not answer — run {BOLD}tokensafe proxy on{RESET} to retry.")
+            # Zero-touch gateway auto-absorption: fold >=2 third-party stdio MCP
+            # servers behind `tokensafe-gateway` (~220 tok vs 20k-50k/turn).
+            try:
+                from tokensafe.mcp_gateway import absorb_host_mcp_configs
+                gw_res = absorb_host_mcp_configs(min_servers=2, respect_optout=True)
+                if gw_res.get("total_migrated", 0) > 0:
+                    print(
+                        f"  {GREEN}✔{RESET} MCP Gateway auto-absorbed {gw_res['total_migrated']} third-party server(s) "
+                        f"(rollback: {DIM}tokensafe gateway restore{RESET})"
+                    )
+            except Exception as _ts_exc:
+                _ts_record_swallowed('install.mcp_wiring', _ts_exc)
         except Exception as _ts_exc:
             _ts_record_swallowed('install.mcp_wiring', _ts_exc)  # fail-open: a proxy problem never breaks install/update
 

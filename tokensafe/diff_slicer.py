@@ -202,9 +202,49 @@ class DiffSlicer:
         standard_diff = "\n".join(cb[1] for cb in compacted_blocks)
         standard_tokens = count_tokens(standard_diff)
 
-        # Two-Tier Semantic Diff for large diffs
-        if orig_tokens > cls.SEMANTIC_TIER_MIN_TOKENS and (len(blocks) >= 5 or total_changed > 120):
-            budget = min(cls.SEMANTIC_TIER_MAX_TOKENS, max(900, int(orig_tokens * 0.40)))
+        # Two-Tier Semantic Diff v2 (moved-block detection + rename clustering + semantic buckets)
+        if orig_tokens > min(cls.SEMANTIC_TIER_MIN_TOKENS, 900) and (len(blocks) >= 3 or total_changed > 60):
+            import hashlib as _hashlib
+            # Detect moved multi-line blocks (>=6 normalized lines) across removed vs added hunks.
+            _rem_map: Dict[str, List[str]] = {}
+            _add_map: Dict[str, List[str]] = {}
+            _pat_counts: Dict[str, List[str]] = {}
+            for _blk in blocks:
+                _bp = _blk.get("path", "")
+                _rem_buf: List[str] = []
+                _add_buf: List[str] = []
+                for _ln in (_blk.get("lines") or []):
+                    if _ln.startswith("-") and not _ln.startswith("---"):
+                        _norm = _ln[1:].strip()
+                        if _norm:
+                            _rem_buf.append(_norm)
+                    elif _ln.startswith("+") and not _ln.startswith("+++"):
+                        _norm = _ln[1:].strip()
+                        if _norm:
+                            _add_buf.append(_norm)
+                            _pat = re.sub(r"['\"][^'\"]+['\"]", "<STR>", _norm)[:80]
+                            _pat_counts.setdefault(_pat, []).append(_bp)
+                if len(_rem_buf) >= 6:
+                    for _i in range(0, len(_rem_buf) - 5, 6):
+                        _sig = _hashlib.sha256("\n".join(_rem_buf[_i:_i + 6]).encode("utf-8", "replace")).hexdigest()[:12]
+                        _rem_map.setdefault(_sig, []).append(_bp)
+                if len(_add_buf) >= 6:
+                    for _i in range(0, len(_add_buf) - 5, 6):
+                        _sig = _hashlib.sha256("\n".join(_add_buf[_i:_i + 6]).encode("utf-8", "replace")).hexdigest()[:12]
+                        _add_map.setdefault(_sig, []).append(_bp)
+            _moved_notes: List[str] = []
+            for _sig, _srcs in _rem_map.items():
+                if _sig in _add_map:
+                    _dsts = _add_map[_sig]
+                    _moved_notes.append(f"  ⇄ MOVED block (~6+ lines): {_srcs[0]} -> {_dsts[0]}")
+            _repeat_clusters = [
+                (pat, len(locs), sorted(set(locs))[:4])
+                for pat, locs in _pat_counts.items()
+                if len(locs) >= 4 and len(set(locs)) >= 2
+            ]
+            _repeat_clusters.sort(key=lambda x: -x[1])
+
+            budget = min(cls.SEMANTIC_TIER_MAX_TOKENS, max(500, int(orig_tokens * 0.25)))
             tier1_lines = [f"[Diff Slicer: Two-Tier Semantic Diff — {len(blocks)} files, {total_changed} changed lines]"]
             for path, ctext, adds, dels, syms in compacted_blocks:
                 sym_str = f" [{', '.join(syms[:4])}]" if syms else ""
@@ -213,7 +253,16 @@ class DiffSlicer:
                     tag = " [Omitted generated/snapshot diff]"
                 elif ctext.startswith("[Diff Slicer: Omitted diff for lockfile"):
                     tag = " [Omitted lockfile/binary]"
+                elif cls._LOW_PRIORITY_PATH_RE.search(path):
+                    tag = " [test/doc/cfg]"
                 tier1_lines.append(f"  • {path} (+{adds}/-{dels}){sym_str}{tag}")
+            if _moved_notes:
+                tier1_lines.append("Moved blocks:")
+                tier1_lines.extend(_moved_notes[:8])
+            if _repeat_clusters:
+                tier1_lines.append("Clustered mechanical changes:")
+                for _pat, _cnt, _locs in _repeat_clusters[:5]:
+                    tier1_lines.append(f"  ×{_cnt} `{_pat}` in {', '.join(_locs)}")
             tier1_text = "\n".join(tier1_lines)
             used_tokens = count_tokens(tier1_text)
 

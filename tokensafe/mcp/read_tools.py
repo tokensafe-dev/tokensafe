@@ -1410,7 +1410,87 @@ def _find_mapped_test_file(abs_path: str, root: str) -> str:
 
 
 def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    _args = args if isinstance(args, dict) else {}
+    _force_full = bool(_args.get("force_full", False))
+    _raw_p = str(_args.get("path") or "").strip()
+    _raw_sym = str(_args.get("symbol") or _args.get("sym") or "").strip()
+    _root_pre = str(_args.get("root") or _args.get("cwd") or fget("_workspace_root", _workspace_root)() or "")
+    _abs_pre = (_raw_p if os.path.isabs(_raw_p) else os.path.join(_root_pre, _raw_p)) if (_raw_p and _root_pre) else ""
+    _sid = str(fget("_mcp_session_id", _mcp_session_id)())
+
+    # 1. Post-Edit Semantic Delta for whole-file re-reads (explicit start_line/end_line
+    #    stays on `_handle_smart_read_file_core`'s battle-tested `_slice_coverage` paging/dedupe).
+    if _abs_pre and os.path.isfile(_abs_pre) and not _force_full and not _raw_sym and not _args.get("endpoint"):
+        try:
+            _sl = _args.get("start_line")
+            _el = _args.get("end_line")
+            if _sl is None and _el is None:
+                with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
+                    _full_src = _fh.read()
+                from tokensafe import delta_read as _dr
+                _pdiff = _dr.compute_post_edit_delta(_sid, _abs_pre, _full_src)
+                if _pdiff:
+                    _dr.record_delivered_slice(_sid, _abs_pre, _full_src, 1, max(1, len(_full_src.splitlines())))
+                    return {"content": [{"type": "text", "text": _pdiff["text"]}]}
+        except Exception as _ts_exc:
+            _ts_record_swallowed("mcp.read_tools", _ts_exc)
+            _ts_record_swallowed("mcp.read_tools", _ts_exc)
+
+    # 1.5 Cross-Agent Shared Working-Set Bus (sibling/subagent hit at identical SHA)
+    if _abs_pre and os.path.isfile(_abs_pre) and not _force_full and not _raw_sym and not _args.get("endpoint") and not _args.get("start_line"):
+        try:
+            from tokensafe import shared_workset as _sw
+            _sib = _sw.lookup_sibling_fact(_root_pre, _abs_pre, session_id=_sid)
+            if _sib:
+                return {"content": [{"type": "text", "text": _sib["text"]}]}
+        except Exception as _ts_exc:
+            _ts_record_swallowed("mcp.read_tools", _ts_exc)
+
+    # 2. Intra-Symbol L1 Class Outline for giant classes/structs/impls (>120 lines)
+    if _abs_pre and os.path.isfile(_abs_pre) and _raw_sym and "." not in _raw_sym and not _force_full and not _args.get("endpoint"):
+        try:
+            from tokensafe.intra_symbol import outline_class_symbol
+            with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
+                _full_src = _fh.read()
+            _ext = os.path.splitext(_abs_pre)[1].lower()
+            _outlined = outline_class_symbol(_full_src, _ext, _raw_sym)
+            if _outlined:
+                _otext, _otok, _ntok = _outlined
+                try:
+                    tracker.record_event(
+                        session_id=_sid,
+                        event_type="AST_SKELETON",
+                        original_tokens=_otok,
+                        optimized_tokens=_ntok,
+                        details={"file": os.path.basename(_abs_pre), "class": _raw_sym, "kind": "intra_symbol_l1"},
+                        measurement="measured",
+                    )
+                except Exception as _ts_exc:
+                    _ts_record_swallowed("mcp.read_tools", _ts_exc)
+                return {"content": [{"type": "text", "text": _otext}]}
+        except Exception as _ts_exc:
+            _ts_record_swallowed("mcp.read_tools", _ts_exc)
+
     result = _handle_smart_read_file_core(name, args, tracker, quota, is_quota_exceeded)
+
+    # Record delivered lines into delta_read snapshot cache for subsequent calls.
+    if _abs_pre and os.path.isfile(_abs_pre) and isinstance(result, dict) and not result.get("isError"):
+        try:
+            _sl = int(_args.get("start_line") or 1)
+            with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
+                _full_src = _fh.read()
+            _total_ln = max(1, len(_full_src.splitlines()))
+            _el = min(_total_ln, int(_args.get("end_line") or _total_ln))
+            if not _raw_sym:
+                from tokensafe import delta_read as _dr
+                _dr.record_delivered_slice(_sid, _abs_pre, _full_src, _sl, _el)
+            if _root_pre and isinstance(result.get("content"), list) and result["content"]:
+                from tokensafe import shared_workset as _sw
+                _txt_pub = str(result["content"][0].get("text") or "")
+                if _txt_pub and not _txt_pub.startswith("// [TS:") and len(_txt_pub) > 80:
+                    _sw.publish_fact(_root_pre, _abs_pre, session_id=_sid, digest=_txt_pub[:380])
+        except Exception as _ts_exc:
+            _ts_record_swallowed("mcp.read_tools", _ts_exc)
     try:
         if isinstance(result, dict) and not result.get("isError") and not result.get("_oumv_delegated"):
             content = result.get("content")

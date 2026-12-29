@@ -63,22 +63,47 @@ _DEEP_REASONING_RE = re.compile(
 )
 
 
+def provider_cache_ttl_seconds(
+    provider: str = "",
+    model: str = "",
+    ttl_1h_active: bool = False,
+    retention: str = "",
+) -> float:
+    """Estimated upstream KV-cache TTL minus safety margin for proactive pre-compaction."""
+    p = (provider or "").strip().lower()
+    m = (model or "").strip().lower()
+    ret = (retention or "").strip().lower()
+    if p == "anthropic" or "claude" in m:
+        return 3540.0 if ttl_1h_active else 290.0
+    if "glm" in m or "z.ai" in p or "zai" in p:
+        return 290.0
+    if p == "openai" or m.startswith(("gpt-", "o1", "o3", "o4", "codex")):
+        return 86000.0 if ret == "24h" else 540.0
+    if p == "deepseek" or "deepseek" in m:
+        return 540.0
+    if p == "gemini" or "gemini" in m:
+        return 290.0
+    return 290.0
+
+
 def _apply_effort_clamp(
     payload: Dict[str, Any],
     messages: List[Dict[str, Any]],
     provider: str,
+    gear: int = 0,
 ) -> Optional[str]:
     """Clamps reasoning/thinking effort on routine or tool-continuation turns.
 
-    Z.ai Coding Plan defaults `thinking: enabled` (without explicit effort) to
-    `max` effort, inflating expensive output tokens (x16-x24). Tool-result
-    continuation turns clamp to `low`; routine non-architectural turns clamp
-    to `medium`. Opt-out via TOKENSAFE_EFFORT_CLAMP=0.
+    Gear-aware across Anthropic, OpenAI Chat & Responses, Gemini, DeepSeek, and
+    Z.ai GLM. Safety rule: NEVER clamp when the latest tool output reports an
+    error, failure, traceback, exception, or conflict (unless Reserve Shield).
+    Opt-out via TOKENSAFE_EFFORT_CLAMP=0.
     """
     mode = os.environ.get("TOKENSAFE_EFFORT_CLAMP", "1").strip().lower()
     if mode in ("0", "false", "no", "off"):
         return None
     strict = mode == "strict"
+    eff_gear = max(0, min(3, int(gear or 0)))
 
     last_msg = messages[-1] if messages and isinstance(messages[-1], dict) else {}
     last_role = str(last_msg.get("role") or "")
@@ -95,25 +120,39 @@ def _apply_effort_clamp(
             break
 
     is_deep = bool(_DEEP_REASONING_RE.search(last_user_text)) or len(last_user_text) >= 600
-    # Safety rule (v5.25): NEVER clamp reasoning effort when the latest tool
-    # output reports an error, failure, traceback, exception, or conflict.
-    if last_role == "tool" and _tool_msg_has_error(last_msg):
+    has_err = last_role == "tool" and _tool_msg_has_error(last_msg)
+    if has_err and eff_gear < 3:
         return None
     if last_role == "tool":
         target_effort = "low"
-    elif not is_deep:
+        target_budget = 256 if eff_gear >= 3 else 512
+        max_out_cap = 1536 if eff_gear >= 2 else 2048
+    elif eff_gear >= 2:
+        target_effort = "low"
+        target_budget = 256 if eff_gear >= 3 else 512
+        max_out_cap = 1536 if eff_gear >= 3 else 2048
+    elif not is_deep or eff_gear == 1:
         target_effort = "medium"
+        target_budget = 1024 if eff_gear == 1 else 2048
+        max_out_cap = 3072 if eff_gear == 1 else 4096
     else:
         return None
 
     if provider == "gemini":
         gen_cfg = payload.get("generationConfig")
         if isinstance(gen_cfg, dict) and isinstance(gen_cfg.get("thinkingConfig"), dict):
-            budget = 512 if target_effort == "low" else 2048
-            cur_b = gen_cfg["thinkingConfig"].get("thinkingBudget")
-            if cur_b is None or (isinstance(cur_b, (int, float)) and not isinstance(cur_b, bool) and cur_b > budget) or strict:
-                gen_cfg["thinkingConfig"]["thinkingBudget"] = budget
-                return target_effort
+            tc = gen_cfg["thinkingConfig"]
+            changed = False
+            cur_b = tc.get("thinkingBudget")
+            if cur_b is None or (isinstance(cur_b, (int, float)) and not isinstance(cur_b, bool) and cur_b > target_budget) or strict:
+                tc["thinkingBudget"] = target_budget
+                changed = True
+            if "thinkingLevel" in tc:
+                lvl = "LOW" if target_effort == "low" else "MEDIUM"
+                if str(tc.get("thinkingLevel") or "").upper() != lvl:
+                    tc["thinkingLevel"] = lvl
+                    changed = True
+            return target_effort if changed else None
         return None
 
     if provider == "anthropic":
@@ -123,7 +162,6 @@ def _apply_effort_clamp(
         clamped_any = False
         if isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "enabled":
             cur_budget = thinking_cfg.get("budget_tokens")
-            target_budget = 1024 if last_role == "tool" else 2048
             if isinstance(cur_budget, int) and not isinstance(cur_budget, bool) and (cur_budget > target_budget or (strict and cur_budget != target_budget)):
                 new_think = dict(thinking_cfg)
                 new_think["budget_tokens"] = max(1024, target_budget)
@@ -134,31 +172,40 @@ def _apply_effort_clamp(
                 if isinstance(cur_max, int) and not isinstance(cur_max, bool) and cur_max <= new_think["budget_tokens"]:
                     payload["max_tokens"] = new_think["budget_tokens"] + 1024
                 clamped_any = True
-        # Only touch payloads that use thinking/effort or GLM/Claude models.
+        if last_role == "tool" and not has_err and isinstance(payload.get("max_tokens"), int):
+            if payload["max_tokens"] > max_out_cap and not isinstance(thinking_cfg, dict):
+                payload["max_tokens"] = max_out_cap
+                clamped_any = True
         if thinking_cfg is None and out_cfg is None and "glm" not in model_l and "claude" not in model_l:
             return target_effort if clamped_any else None
         out_cfg_dict = dict(out_cfg) if isinstance(out_cfg, dict) else {}
         cur_effort = str(out_cfg_dict.get("effort") or "").strip().lower()
-        if cur_effort and cur_effort not in ("high", "max", "xhigh", "ultra", "auto", "adaptive") and not strict:
+        if cur_effort and cur_effort not in ("high", "max", "xhigh", "ultra", "auto", "adaptive") and not strict and eff_gear < 2:
             return target_effort if clamped_any else None
-        if cur_effort == "high" and not strict and last_role != "tool":
+        if cur_effort == "high" and not strict and last_role != "tool" and eff_gear < 1:
             return target_effort if clamped_any else None
         out_cfg_dict["effort"] = target_effort
         payload["_tokensafe_output_config"] = out_cfg_dict
         return target_effort
 
-    if "reasoning_effort" in payload:
+    clamped = False
+    if "reasoning_effort" in payload or eff_gear >= 1:
         cur_re = str(payload.get("reasoning_effort") or "").strip().lower()
-        if cur_re in ("", "high", "xhigh", "max") or strict:
+        if (cur_re in ("", "high", "xhigh", "max") or strict) and ("reasoning_effort" in payload or str(payload.get("model") or "").lower().startswith(("o1", "o3", "o4", "gpt-5", "deepseek-reasoner"))):
             payload["reasoning_effort"] = target_effort
-            return target_effort
-    # OpenAI Responses API `reasoning.effort`
+            clamped = True
     if isinstance(payload.get("reasoning"), dict):
         cur_r = str(payload["reasoning"].get("effort") or "").strip().lower()
         if cur_r in ("", "high", "xhigh", "max") or strict:
             payload["reasoning"]["effort"] = target_effort
-            return target_effort
-    return None
+            clamped = True
+    if last_role == "tool" and not has_err:
+        for cap_key in ("max_completion_tokens", "max_output_tokens", "max_tokens"):
+            val = payload.get(cap_key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > max_out_cap:
+                payload[cap_key] = max_out_cap
+                clamped = True
+    return target_effort if clamped else None
 
 
 _TOOL_ERROR_RE = re.compile(

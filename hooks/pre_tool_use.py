@@ -839,6 +839,10 @@ def _handle(payload: dict) -> dict:
         else:
             if repaired_cmd and rep_class == 4:
                 new_cmd, est_saved, reason, repaired = repaired_cmd, 0, repaired_reason, True
+            else:
+                _wrapped = CommandSanitizer.auto_wrap_noisy_command(base_cmd)
+                if _wrapped:
+                    new_cmd, est_saved, reason = _wrapped, 2000, "Auto-wrapped noisy CLI output in tokensafe wrap"
 
         if new_cmd and (est_saved > 0 or repaired):
             cmd_key = "command" if "command" in args and "CommandLine" not in args else "CommandLine"

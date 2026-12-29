@@ -1,0 +1,198 @@
+"""Intra-Symbol Progressive Folding (L0 -> L1 -> L2) for giant classes/structs/impls.
+
+When a caller requests `symbol="BigClass"` spanning > `line_threshold` (120) lines
+without specifying a method (`BigClass.method`) or `force_full=True`, emits an
+L1 Class Outline: declaration, fields/attributes, and every method signature
+with exact `[Lstart-Lend]` spans plus a reversible `#hash` stash of the full body.
+Pure Python stdlib (Python AST exact + brace-aware outline for TS/JS/Go/Rust/Java/C#/PHP/Swift/C/C++).
+Kill switch: `TOKENSAFE_INTRA_SYMBOL_FOLD=0`.
+"""
+from __future__ import annotations
+
+import ast
+import os
+import re
+from typing import List, Optional, Set, Tuple
+
+from tokensafe.stash import stash_block
+from tokensafe.tokenizer import count_tokens
+
+_DEFAULT_THRESHOLD = 120
+_CLASS_DEF_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+|internal\s+|open\s+|final\s+|abstract\s+)*"
+    r"(?:class|struct|interface|enum|impl|extension|protocol)\s+(?:<[^>]+>\s+)?([A-Za-z_]\w*)\b"
+)
+_METHOD_SIG_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|open|override|static|async|virtual|abstract|mutating|func|fn|def|function|constructor|init|get|set)\s+)*"
+    r"([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\([^;]*$"
+)
+
+
+def intra_symbol_fold_enabled() -> bool:
+    return os.environ.get("TOKENSAFE_INTRA_SYMBOL_FOLD", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def outline_python_class(
+    code: str,
+    class_name: str,
+    *,
+    line_threshold: int = _DEFAULT_THRESHOLD,
+    focus_methods: Optional[Set[str]] = None,
+) -> Optional[Tuple[str, int, int]]:
+    """Return `(outline_text, orig_tokens, new_tokens)` if class > threshold, else None."""
+    if not intra_symbol_fold_enabled() or not code or "." in class_name:
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    target: Optional[ast.ClassDef] = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            target = node
+            break
+    if target is None:
+        return None
+    end_ln = getattr(target, "end_lineno", target.lineno)
+    span = end_ln - target.lineno + 1
+    if span <= line_threshold:
+        return None
+
+    lines = code.splitlines()
+    raw_class = "\n".join(lines[target.lineno - 1 : end_ln])
+    orig_tok = count_tokens(raw_class)
+    _, marker = stash_block(raw_class, source=f"class:{class_name}")
+
+    header = lines[target.lineno - 1]
+    out: List[str] = [
+        f"# [TokenSafe L1 Class Outline: {class_name} (L{target.lineno}-L{end_ln}, {span} lines)]",
+        header,
+    ]
+    focus = {m.strip() for m in (focus_methods or set()) if m.strip()}
+    for stmt in target.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            s_ln = stmt.lineno
+            e_ln = getattr(stmt, "end_lineno", s_ln)
+            if stmt.name in focus:
+                out.append(f"    # --- L{s_ln}-L{e_ln} (focused) ---")
+                out.extend(lines[s_ln - 1 : e_ln])
+            else:
+                sig_line = lines[s_ln - 1].rstrip()
+                # Handle multi-line signature cleanly up to '):'
+                if ":" not in sig_line:
+                    for j in range(s_ln, min(e_ln, s_ln + 6)):
+                        sig_line += " " + lines[j].strip()
+                        if "):" in sig_line or sig_line.rstrip().endswith(":"):
+                            break
+                out.append(f"    {sig_line.strip()}  # [L{s_ln}-L{e_ln}, {e_ln - s_ln + 1} lines]")
+        elif isinstance(stmt, (ast.AnnAssign, ast.Assign)):
+            s_ln = stmt.lineno
+            if s_ln - 1 < len(lines):
+                fld = lines[s_ln - 1].strip()
+                if len(fld) <= 120:
+                    out.append(f"    {fld}")
+    out.append(f"# Narrow read: smart_read_file(symbol='{class_name}.<method>') or pass force_full=true")
+    out.append(marker)
+    outline_text = "\n".join(out)
+    new_tok = count_tokens(outline_text)
+    if new_tok >= orig_tok * 0.85:
+        return None
+    return outline_text, orig_tok, new_tok
+
+
+def outline_brace_class(
+    code: str,
+    class_name: str,
+    *,
+    line_threshold: int = _DEFAULT_THRESHOLD,
+    focus_methods: Optional[Set[str]] = None,
+) -> Optional[Tuple[str, int, int]]:
+    """Brace-aware L1 outline for TS/JS/Go/Rust/Java/C#/PHP/Swift/C/C++ giant classes."""
+    if not intra_symbol_fold_enabled() or not code or "." in class_name:
+        return None
+    lines = code.splitlines()
+    start_idx: Optional[int] = None
+    for idx, ln in enumerate(lines):
+        m = _CLASS_DEF_RE.match(ln)
+        if m and m.group(1) == class_name:
+            start_idx = idx
+            break
+    if start_idx is None:
+        return None
+
+    depth = 0
+    started = False
+    end_idx = len(lines) - 1
+    for idx in range(start_idx, len(lines)):
+        ln = lines[idx]
+        opens = ln.count("{")
+        closes = ln.count("}")
+        if opens > 0:
+            started = True
+        depth += opens - closes
+        if started and depth <= 0:
+            end_idx = idx
+            break
+
+    span = end_idx - start_idx + 1
+    if span <= line_threshold:
+        return None
+    raw_class = "\n".join(lines[start_idx : end_idx + 1])
+    orig_tok = count_tokens(raw_class)
+    _, marker = stash_block(raw_class, source=f"class:{class_name}")
+
+    out: List[str] = [
+        f"// [TokenSafe L1 Class Outline: {class_name} (L{start_idx + 1}-L{end_idx + 1}, {span} lines)]",
+        lines[start_idx],
+    ]
+    depth = 0
+    started = False
+    idx = start_idx + 1
+    focus = {m.strip() for m in (focus_methods or set()) if m.strip()}
+    while idx < end_idx:
+        ln = lines[idx]
+        stripped = ln.strip()
+        if depth <= 1 and stripped and not stripped.startswith(("//", "/*", "*")):
+            m = _METHOD_SIG_RE.match(ln)
+            if m and m.group(1) not in ("if", "for", "while", "switch", "catch", "return", "new"):
+                m_start = idx
+                m_depth = ln.count("{") - ln.count("}")
+                m_end = idx
+                if "{" in ln and m_depth > 0:
+                    j = idx + 1
+                    while j <= end_idx and m_depth > 0:
+                        m_depth += lines[j].count("{") - lines[j].count("}")
+                        m_end = j
+                        j += 1
+                if m.group(1) in focus and m_end > m_start:
+                    out.append(f"  // --- L{m_start + 1}-L{m_end + 1} (focused) ---")
+                    out.extend(lines[m_start : m_end + 1])
+                else:
+                    sig = stripped.split("{", 1)[0].strip()
+                    out.append(f"  {sig}; // [L{m_start + 1}-L{m_end + 1}, {m_end - m_start + 1} lines]")
+                idx = m_end + 1
+                continue
+        depth += ln.count("{") - ln.count("}")
+        idx += 1
+    out.append(f"// Narrow read: smart_read_file(symbol='{class_name}.<method>') or pass force_full=true")
+    out.append(marker)
+    outline_text = "\n".join(out)
+    new_tok = count_tokens(outline_text)
+    if new_tok >= orig_tok * 0.85:
+        return None
+    return outline_text, orig_tok, new_tok
+
+
+def outline_class_symbol(
+    code: str,
+    ext: str,
+    class_name: str,
+    *,
+    line_threshold: int = _DEFAULT_THRESHOLD,
+    focus_methods: Optional[Set[str]] = None,
+) -> Optional[Tuple[str, int, int]]:
+    """Dispatch L1 class outlining by file extension."""
+    e = (ext or "").lower()
+    if e == ".py":
+        return outline_python_class(code, class_name, line_threshold=line_threshold, focus_methods=focus_methods)
+    return outline_brace_class(code, class_name, line_threshold=line_threshold, focus_methods=focus_methods)

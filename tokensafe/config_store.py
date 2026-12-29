@@ -20,9 +20,16 @@ from typing import Any, Dict, List, Optional, Tuple
 CONFIG_KEYS = (
     "mcp_enforcement", "verify_default", "history_fold_min_pct", "telemetry_disabled",
     "session_token_budget", "session_call_budget", "subagent_token_budget",
+    "mcp_profile", "quota_plan", "quota_autopilot", "auto_gateway", "local_slm_url",
 )
 _MCP_MODES = ("off", "advise", "deny")
 _VERIFY_VALUES = ("auto", "off")
+_MCP_PROFILES = ("default", "compact", "lean", "full")
+_QUOTA_PLANS = (
+    "auto", "claude-pro", "claude-max-5x", "claude-max-20x",
+    "codex-plus", "codex-pro", "zai-coding", "gemini-pro",
+    "antigravity", "deepseek", "local-only", "custom",
+)
 
 # Enough history to undo a session's worth of mistakes without turning the data
 # dir into a log.
@@ -38,6 +45,11 @@ ENV_OVERRIDES = {
     "session_token_budget": "TOKENSAFE_SESSION_TOKEN_BUDGET",
     "session_call_budget": "TOKENSAFE_SESSION_CALL_BUDGET",
     "subagent_token_budget": "TOKENSAFE_SUBAGENT_TOKEN_BUDGET",
+    "mcp_profile": "TOKENSAFE_MCP_PROFILE",
+    "quota_plan": "TOKENSAFE_QUOTA_PLAN",
+    "quota_autopilot": "TOKENSAFE_QUOTA_AUTOPILOT",
+    "auto_gateway": "TOKENSAFE_AUTO_GATEWAY",
+    "local_slm_url": "TOKENSAFE_LOCAL_SLM_URL",
 }
 
 
@@ -118,8 +130,32 @@ def validate_config_updates(body: Dict[str, Any]) -> Dict[str, Any]:
                 updates[budget_key] = budget_val
             else:
                 updates[budget_key] = None
+    if "mcp_profile" in body:
+        prof = str(body.get("mcp_profile") or "").strip().lower()
+        if prof and prof not in _MCP_PROFILES:
+            raise ValueError(f"mcp_profile must be {'|'.join(_MCP_PROFILES)} (or empty)")
+        updates["mcp_profile"] = prof or None
+    if "quota_plan" in body:
+        plan = str(body.get("quota_plan") or "").strip().lower()
+        if plan and plan not in _QUOTA_PLANS:
+            raise ValueError(f"quota_plan must be {'|'.join(_QUOTA_PLANS)} (or empty)")
+        updates["quota_plan"] = plan or None
+    for bool_key in ("quota_autopilot", "auto_gateway"):
+        if bool_key in body:
+            raw_b = body.get(bool_key)
+            b_text = str(raw_b if raw_b is not None else "").strip().lower()
+            if b_text:
+                if b_text not in ("1", "0", "true", "false", "yes", "no", "on", "off"):
+                    raise ValueError(f"{bool_key} must be on|off (or empty)")
+                updates[bool_key] = b_text in ("1", "true", "yes", "on")
+            else:
+                updates[bool_key] = None
+    if "local_slm_url" in body:
+        url_val = str(body.get("local_slm_url") or "").strip()
+        if url_val and not (url_val.startswith("http://") or url_val.startswith("https://")):
+            raise ValueError("local_slm_url must start with http:// or https:// (or empty)")
+        updates["local_slm_url"] = url_val or None
     return updates
-
 
 def parse_value(key: str, text: str) -> Any:
     """Validates one `key value` pair the way the panel would.

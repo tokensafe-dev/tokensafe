@@ -140,6 +140,14 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
     except Exception as _ts_exc:
         _ts_record_swallowed('mcp_proxy', _ts_exc)
 
+    try:
+        from tokensafe.format_parsers.structured_data import StructuredDataReducer
+        reduced_sd, was_sd = StructuredDataReducer.reduce(text)
+        if was_sd:
+            return reduced_sd, True
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp_proxy', _ts_exc)
+
     hash8, marker = stash_block(text, source=f"mcp:{tool_name}")
     from tokensafe.output_fold import fold_lines
     folded_lines = fold_lines(

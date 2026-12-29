@@ -554,9 +554,20 @@ def _handle(payload: dict) -> dict:
                         "render_info": {"markdown": burn_warn},
                     }
                 })
+            try:
+                from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+                _qa = _qa_eval(provider="antigravity")
+                if _qa.enabled and _qa.gear >= 2:
+                    inject_steps.append({
+                        "systemMessage": {
+                            "systemMessage": f"[TokenSafe Quota Autopilot Gear {_qa.gear} ({_qa.gear_name})]: keep answers concise, prefer compact slices/AST ops, handoff threshold {_qa.handoff_threshold_tokens // 1000}k.",
+                            "render_info": {"markdown": f"⚡ **Quota Autopilot**: {_qa.hud_line}"},
+                        }
+                    })
+            except Exception:
+                pass
         except Exception:
             pass
-
     # 6.5 Compaction survival + one-shot first-prompt prior-session match.
     try:
         from tokensafe.transcript_recall import maybe_match_first_prompt, remember_session

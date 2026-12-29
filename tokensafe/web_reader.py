@@ -964,3 +964,63 @@ class WebReader:
 
 
 sanitize_url = WebReader.sanitize_url
+
+
+def filter_markdown_for_query(markdown: str, query: str, max_tokens: int = 1800) -> str:
+    """Rank markdown paragraphs/sections using pure-stdlib BM25 for query-focused reads."""
+    import math
+    if not markdown or not query or not query.strip():
+        return markdown
+    from tokensafe.tokenizer import count_tokens
+    if count_tokens(markdown) <= max_tokens:
+        return markdown
+    q_terms = [t for t in re.findall(r"[a-zA-Z0-9_]{2,}", query.lower())]
+    if not q_terms:
+        return markdown
+    # Split on headings or blank lines, strip short nav boilerplate.
+    blocks = [b.strip() for b in re.split(r"\n{2,}", markdown) if b.strip()]
+    docs_tokens = [re.findall(r"[a-zA-Z0-9_]{2,}", b.lower()) for b in blocks]
+    n_docs = len(docs_tokens)
+    if n_docs <= 2:
+        return markdown
+    avg_dl = sum(len(d) for d in docs_tokens) / float(max(1, n_docs))
+    df: Dict[str, int] = {}
+    for toks in docs_tokens:
+        for t in set(toks):
+            df[t] = df.get(t, 0) + 1
+    k1, b = 1.5, 0.75
+    scored: List[Tuple[float, int, str]] = []
+    for idx, (blk, toks) in enumerate(zip(blocks, docs_tokens)):
+        dl = len(toks)
+        if dl < 2:
+            continue
+        tf_map: Dict[str, int] = {}
+        for t in toks:
+            tf_map[t] = tf_map.get(t, 0) + 1
+        score = 0.0
+        for qt in q_terms:
+            tf = tf_map.get(qt, 0)
+            if tf == 0:
+                continue
+            idf = math.log((n_docs - df.get(qt, 0) + 0.5) / (df.get(qt, 0) + 0.5) + 1.0)
+            score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl)))))
+        if blk.startswith("#"):
+            score *= 1.2
+        if score > 0:
+            scored.append((score, idx, blk))
+    if not scored:
+        return markdown
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    picked: List[Tuple[int, str]] = []
+    used = 0
+    for _sc, idx, blk in scored:
+        bt = count_tokens(blk)
+        if used + bt > max_tokens and picked:
+            continue
+        picked.append((idx, blk))
+        used += bt
+        if used >= max_tokens:
+            break
+    picked.sort(key=lambda x: x[0])
+    header = f"[TokenSafe BM25 Query-Focused Web Extract: '{query}' ({len(picked)}/{n_docs} blocks)]"
+    return header + "\n\n" + "\n\n".join(p[1] for p in picked)

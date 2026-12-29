@@ -1292,6 +1292,24 @@ def _oumv_explore_hint(root_dir: str, args: dict, res: dict) -> str:
 
 def handle_explore(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     """Hybrid explorer: AST symbols + FTS5 constant/config windows + direct path reading."""
+    task_text = str(args.get("task") or "").strip()
+    if task_text or str(args.get("mode") or "").strip().lower() == "task":
+        raw_root_t = str(args.get("root") or args.get("project_path") or args.get("cwd") or "").strip()
+        root_t = raw_root_t or fget("_workspace_root", _workspace_root)()
+        if root_t and fget("os", os).path.isdir(root_t):
+            try:
+                from tokensafe.task_packet import compile_task_packet
+                pkt = compile_task_packet(root_t, task_text or str(args.get("query") or ""), max_files=fget("_safe_int", _safe_int)(args.get("max_files"), 4, 1, 8))
+                if pkt.get("found") or pkt.get("text"):
+                    from tokensafe.mcp._shared import _remember_read_window
+                    for abs_p, lo, hi in pkt.get("delivered_windows") or []:
+                        try:
+                            _remember_read_window(abs_p, lo, hi)
+                        except Exception:
+                            pass
+                    return {"content": [{"type": "text", "text": pkt["text"]}]}
+            except Exception as _ts_exc:
+                _ts_record_swallowed("mcp.search_tools", _ts_exc)
     query = str(args.get("query") or "").strip()
     raw_path = str(args.get("path") or args.get("file_path") or "").strip()
     if not query and not raw_path:
@@ -1377,6 +1395,35 @@ def handle_explore(name: str, args: dict, tracker: Any, quota: dict, is_quota_ex
             except Exception:
                 pass
         text_out = res.get("text") or ""
+        if str(args.get("mode") or "").strip().lower() == "investigate" and not repo_name:
+            try:
+                from tokensafe.proxy_pkg.micro_offload import call_local_slm_chat, discover_local_slm
+                _slm = discover_local_slm() if fget("os", os).environ.get("TOKENSAFE_TESTS") != "1" else None
+                _evidence = text_out[:6000]
+                if _slm:
+                    _synth = call_local_slm_chat(
+                        _slm,
+                        [
+                            {"role": "system", "content": "Summarize the code evidence concisely (<250 words). Cite exact file paths, line ranges, and symbols. No fluff."},
+                            {"role": "user", "content": f"Question: {query}\n\nEvidence:\n{_evidence}"},
+                        ],
+                        max_tokens=320,
+                    )
+                    if _synth:
+                        text_out = f"// [TokenSafe Local SLM Scout ({_slm['model']}) — 0% frontier quota]\n{_synth}"
+                else:
+                    # Deterministic AST/graph synthesis fallback (<300 tok).
+                    _files = res.get("files") or []
+                    _syms = res.get("symbols") or []
+                    _lines = [f"// [TokenSafe Investigate Summary: '{query}']"]
+                    if _files:
+                        _lines.append("Files: " + ", ".join(str(f) for f in _files[:8]))
+                    if _syms:
+                        _lines.append("Symbols: " + ", ".join(str(s) for s in _syms[:12]))
+                    _lines.append(_evidence[:1000])
+                    text_out = "\n".join(_lines)
+            except Exception as _ts_exc:
+                _ts_record_swallowed('mcp.search_tools', _ts_exc)
         if not repo_name:
             hint = _oumv_explore_hint(root_dir, args, res)
             if hint:

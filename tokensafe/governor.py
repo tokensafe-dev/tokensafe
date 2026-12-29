@@ -29,14 +29,85 @@ class ContextGovernor:
     CODE_BLOCK_REGEX = re.compile(r"```([a-zA-Z0-9_\-+]*)\n(.*?)```", re.DOTALL)
 
     @classmethod
-    def resolve_epoch_limit(cls, model: str = "", window_tokens: Optional[int] = None) -> int:
+    def resolve_epoch_limit(
+        cls,
+        model: str = "",
+        window_tokens: Optional[int] = None,
+        gear: Optional[int] = None,
+    ) -> int:
         """Epoch ceiling: the fold band of the model window, capped by the cost ceiling.
 
-        A pure percentage policy folds a 1M-token window at 800k, which is late by
-        both price and attention; the effective limit is min(band * window, ceiling).
+        When `gear` (0..3 from Quota Autopilot) is supplied, applies the adaptive
+        gear ceiling (80k / 45k / 24k / 16k), still respecting any lower explicit
+        TOKENSAFE_CONTEXT_CEILING override.
         """
-        return ContextBudget.effective_limit(model, window_tokens)
+        return ContextBudget.effective_limit(model, window_tokens, gear=gear)
 
+    @classmethod
+    def force_cold_rollover(
+        cls,
+        messages: List[Dict[str, Any]],
+        session_id: str = "proxy_session",
+        model: str = "",
+        keep_recent: int = 4,
+        gear: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Proactive cold-cache rollover before an expired KV-cache rebuilds at full price.
+
+        Collapses historical middle turns into a compact State Ledger + trailing
+        `keep_recent` messages when the upstream prefix TTL has already expired.
+        """
+        if not messages or len(messages) <= keep_recent + 2:
+            return messages, {"applied": False, "saved_tokens": 0, "initial_tokens": 0, "current_tokens": 0}
+        initial_tokens = cls._calculate_total_tokens(messages)
+        if initial_tokens < 20_000:
+            return messages, {
+                "applied": False,
+                "saved_tokens": 0,
+                "initial_tokens": initial_tokens,
+                "current_tokens": initial_tokens,
+            }
+        sys_offset = 1 if messages[0].get("role") in ("system", "developer") else 0
+        raw_cut = max(sys_offset + 1, len(messages) - max(2, int(keep_recent)))
+        while raw_cut > sys_offset + 1 and cls._starts_with_tool_result(messages[raw_cut]):
+            raw_cut -= 1
+        max_budget = cls.resolve_epoch_limit(model=model, gear=gear)
+        consolidated = cls._consolidate_middle_turns(
+            [dict(m) for m in messages],
+            label="Cold-Cache Epoch Ledger",
+            cut=raw_cut,
+            max_budget=min(max_budget, 24_000),
+        )
+        current_tokens = cls._calculate_total_tokens(consolidated)
+        saved = max(0, initial_tokens - current_tokens)
+        if saved < 1_000 or current_tokens >= initial_tokens:
+            return messages, {
+                "applied": False,
+                "saved_tokens": 0,
+                "initial_tokens": initial_tokens,
+                "current_tokens": initial_tokens,
+            }
+        conv_key = cls._conversation_key(session_id, messages)
+        ledger_text = str(consolidated[sys_offset].get("content") or "") if len(consolidated) > sys_offset else None
+        cls._store_epoch(conv_key, messages, raw_cut, summary=ledger_text)
+        try:
+            MetricsTracker().record_event(
+                session_id=session_id,
+                event_type="TTL_PRECOMPACT",
+                original_tokens=initial_tokens,
+                optimized_tokens=current_tokens,
+                details={"cut": raw_cut, "model": model, "gear": gear},
+                measurement="measured",
+            )
+        except Exception as _ts_exc:
+            _ts_record_swallowed("governor", _ts_exc)
+        return consolidated, {
+            "applied": True,
+            "saved_tokens": saved,
+            "initial_tokens": initial_tokens,
+            "current_tokens": current_tokens,
+            "cut": raw_cut,
+        }
     @staticmethod
     def _calculate_total_tokens(msgs: List[Dict[str, Any]]) -> int:
         total = 0
@@ -698,13 +769,14 @@ class ContextGovernor:
         session_id: str = "governor_session",
         model: str = "",
         append_only: Optional[bool] = None,
+        gear: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Inspects message list and enforces context budgets.
         - When max_tokens is omitted (auto epoch mode) or append_only=True:
           never mutates historical turns messages[0..N-2] within an epoch;
           only folds the newly appended tail message or performs an atomic
-          Epoch Rollover when exceeding 80% of the model's context window.
+          Epoch Rollover when exceeding the model's epoch limit.
         - When explicit max_tokens is passed with append_only=False (default
           for explicit ceilings): runs cascading 3-stage reduction.
         """
@@ -713,11 +785,8 @@ class ContextGovernor:
             max_budget = max_tokens
             target_budget = target_tokens if target_tokens is not None else cls.DEFAULT_TARGET_TURN_TOKENS
         else:
-            max_budget = cls.resolve_epoch_limit(model)
+            max_budget = cls.resolve_epoch_limit(model, gear=gear)
             target_budget = target_tokens if target_tokens is not None else int(max_budget * 0.65)
-
-        if max_budget <= 0:
-            return messages, {"throttled": False, "epoch_rollover": False, "saved_tokens": 0}
 
         initial_tokens = cls._calculate_total_tokens(messages)
         if initial_tokens <= max_budget:
@@ -877,6 +946,7 @@ class ContextBudget:
     # ceiling keeps the HUD honest even when a caller passes window_tokens.
     DEFAULT_FOLD_BAND = 0.70
     DEFAULT_CEILING = 200_000
+    GEAR_CEILINGS = {0: 80_000, 1: 45_000, 2: 24_000, 3: 16_000}
 
     @classmethod
     def fold_band(cls) -> float:
@@ -897,11 +967,19 @@ class ContextBudget:
         return ceiling if ceiling > 0 else cls.DEFAULT_CEILING
 
     @classmethod
-    def effective_limit(cls, model: str = "", window_tokens: Optional[int] = None) -> int:
-        """Token budget at which folding starts: min(band * window, ceiling)."""
+    def effective_limit(
+        cls,
+        model: str = "",
+        window_tokens: Optional[int] = None,
+        gear: Optional[int] = None,
+    ) -> int:
+        """Token budget at which folding starts: min(band * window, ceiling[, gear_cap])."""
         window = cls.resolve_window(model, window_tokens)
-        return max(1, int(min(window * cls.fold_band(), cls.context_ceiling())))
-
+        ceiling = cls.context_ceiling()
+        if gear is not None:
+            g_cap = cls.GEAR_CEILINGS.get(max(0, min(3, int(gear))), 80_000)
+            ceiling = min(ceiling, g_cap)
+        return max(1, int(min(window * cls.fold_band(), ceiling)))
     @classmethod
     def resolve_window(cls, model: str = "", window_tokens: Optional[int] = None) -> int:
         """Explicit window > env override > model-family default."""

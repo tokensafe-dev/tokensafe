@@ -468,8 +468,10 @@ def handle_gateway(command: str, args: List[str], cli: Any) -> None:
 
     from tokensafe.mcp_gateway import (
         MCPGateway,
+        absorb_host_mcp_configs,
         default_gateway_config_path,
         load_gateway_config,
+        restore_host_mcp_configs,
         serve_gateway_stdio,
         wrap_client_config,
     )
@@ -493,8 +495,90 @@ def handle_gateway(command: str, args: List[str], cli: Any) -> None:
             raise SystemExit("Usage: tokensafe gateway wrap <client-mcp-config.json> [--config gateway.json] [--dry-run]")
         res = wrap_client_config(targets[0], gateway_config_path=config_path, dry_run=dry_run)
         print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif action == "absorb":
+        dry_run = "--dry-run" in rest
+        hosts = []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--host" and i + 1 < len(rest):
+                hosts.append(rest[i + 1])
+                i += 2
+            else:
+                i += 1
+        res = absorb_host_mcp_configs(
+            hosts=hosts or None,
+            gateway_config_path=config_path,
+            dry_run=dry_run,
+            min_servers=1 if "--all" in rest else 2,
+            discover="--discover" in rest,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif action == "restore":
+        hosts = []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--host" and i + 1 < len(rest):
+                hosts.append(rest[i + 1])
+                i += 2
+            else:
+                i += 1
+        res = restore_host_mcp_configs(hosts=hosts or None)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
     else:
-        raise SystemExit(f"Unknown gateway subcommand '{action}'. Use: serve | wrap | list | discover")
+        raise SystemExit(f"Unknown gateway subcommand '{action}'. Use: serve | wrap | absorb | restore | list | discover")
+
+
+def handle_quota(command: str, args: List[str], cli: Any) -> None:
+    """CLI handler for Zero-Touch 5h/7d Quota Autopilot (`tokensafe quota ...`)."""
+    json_mod = cli.json
+    sub = args[1].lower() if len(args) > 1 else "status"
+    from tokensafe import quota_autopilot as qa
+    if sub == "status":
+        snap = qa.summary_all_buckets()
+        if "--json" in args:
+            print(json_mod.dumps(snap, indent=2, ensure_ascii=False))
+            return
+        print(f"\n⚡ TokenSafe 5h/7d Quota Autopilot: {'ON' if snap['enabled'] else 'OFF'}")
+        buckets = snap.get("buckets") or {}
+        if not buckets:
+            print("  No turns recorded yet — auto-detects provider & self-calibrates on first 429/usage.\n")
+            return
+        for key, info in buckets.items():
+            cal = " [calibrated]" if info.get("calibrated") else " [preset]"
+            print(f"  • {key} ({info.get('plan')}){cal}: {info.get('hud_line')}")
+        print()
+    elif sub == "set-plan":
+        if len(args) < 3:
+            raise SystemExit(f"Usage: tokensafe quota set-plan <auto|{','.join(sorted(qa.PLAN_PRESETS))}> [--provider P]")
+        prov = ""
+        if "--provider" in args:
+            idx = args.index("--provider")
+            if idx + 1 < len(args):
+                prov = args[idx + 1]
+        print(json_mod.dumps(qa.set_plan(args[2], provider=prov), indent=2))
+    elif sub == "set-budget":
+        b5 = b7 = None
+        prov = "generic"
+        i = 2
+        while i < len(args):
+            if args[i] == "--5h" and i + 1 < len(args):
+                b5 = float(args[i + 1])
+                i += 2
+            elif args[i] == "--7d" and i + 1 < len(args):
+                b7 = float(args[i + 1])
+                i += 2
+            elif args[i] == "--provider" and i + 1 < len(args):
+                prov = args[i + 1]
+                i += 2
+            else:
+                i += 1
+        print(json_mod.dumps(qa.set_budget(budget_5h_wqu=b5, budget_7d_wqu=b7, provider=prov), indent=2))
+    elif sub == "reset":
+        prov = args[2] if len(args) > 2 and not args[2].startswith("-") else ""
+        qa.reset_state(provider=prov)
+        print("✔ Quota Autopilot state reset.")
+    else:
+        raise SystemExit("Usage: tokensafe quota [status [--json] | set-plan <plan> | set-budget --5h N --7d N | reset]")
 
 
 def handle_team_cloud(command: str, args: List[str], cli: Any) -> None:

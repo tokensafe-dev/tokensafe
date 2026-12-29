@@ -289,6 +289,15 @@ def _run_structural_cascade(tool_name: str, tool_args: Dict[str, Any], raw_text:
     except Exception as exc:
         _ts_record_swallowed("proxy_pkg.ingress_compactor", exc)
 
+    # 5.5 Structured non-code outputs (Terraform, SQL tables, K8s YAML, GraphQL SDL)
+    try:
+        from tokensafe.format_parsers.structured_data import StructuredDataReducer
+        out, ok = StructuredDataReducer.reduce(raw_text)
+        if ok and out and out != raw_text:
+            return out, "structured_data"
+    except Exception as exc:
+        _ts_record_swallowed("proxy_pkg.ingress_compactor", exc)
+
     # 6. Native whole-file code reads (>=500 lines god-files without range/offset) -> AST skeleton
     # Calibrated from live DeepSeek A/B: 250-499 line files cost extra re-read/reasoning tokens when skeletonized.
     if tool_name in _NATIVE_READ_TOOLS and not _has_range_args(tool_args):

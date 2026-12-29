@@ -110,6 +110,14 @@ def _fold_text_for_guard(
         clean_text = strip_ansi(text)
     except Exception:
         clean_text = text
+    # Quota Autopilot dynamic response cap under Gear 1..3 (zero-touch).
+    try:
+        from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+        _qa = _qa_eval()
+        if _qa.enabled and _qa.gear >= 1:
+            limit_bytes = min(limit_bytes, max(2048, int(_qa.mcp_response_budget_bytes)))
+    except Exception as _ts_exc:
+        _ts_record_swallowed("mcp._output_guard", _ts_exc)
     if fget("_wire_bytes", _wire_bytes)(clean_text) <= limit_bytes:
         return clean_text
 

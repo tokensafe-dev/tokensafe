@@ -557,6 +557,11 @@ def handle_context_budget(name: str, args: dict, tracker: Any, quota: dict, is_q
         "note": "the full environment audit is running in the background; call budget again in a few seconds",
     }
     try:
+        from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+        budget["quota_autopilot"] = _qa_eval(model=model).to_dict()
+    except Exception as _ts_exc:
+        _ts_record_swallowed("mcp.context_tools", _ts_exc)
+    try:
         from tokensafe.install_drift import notice as _install_drift_notice
         from tokensafe.mcp_status import serving_version as _serving_version
         from tokensafe.version_checker import CURRENT_VERSION as _current_version

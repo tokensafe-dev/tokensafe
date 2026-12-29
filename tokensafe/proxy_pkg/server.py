@@ -984,16 +984,60 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 f"transmission (types: {kinds})."
             )
         frozen_state_key = (key_fp, active_model, proxy_session_id)
+        _ttl_1h = False
         with _CACHE_STATE_LOCK:
+            from tokensafe.proxy_pkg.governor import _SESSION_LAST_TS, _SESSION_TTL_1H, provider_cache_ttl_seconds
             session_cache_warm = _SESSION_CACHE_WARM.get(cache_state_key)
             cold_restart = _COLD_CACHE_PENDING.pop(cache_state_key, False)
             frozen_from = _FROZEN_FROM.get(frozen_state_key)
-            if cold_restart:
+            _prev_ts = _SESSION_LAST_TS.get(cache_state_key)
+            _ttl_1h = bool(_SESSION_TTL_1H.get(cache_state_key))
+            _ret = str(payload.get("prompt_cache_retention") or "")
+            _ttl_s = provider_cache_ttl_seconds(provider, active_model, ttl_1h_active=_ttl_1h, retention=_ret)
+            _ttl_expired = (
+                os.environ.get("TOKENSAFE_CACHE_TTL_PRECOMPACT", "1").strip().lower() not in ("0", "false", "no", "off")
+                and _prev_ts is not None
+                and (time.time() - _prev_ts) >= _ttl_s
+            )
+            if cold_restart or _ttl_expired:
+                cold_restart = True
                 _FROZEN_FROM.pop(frozen_state_key, None)
                 frozen_from = None
         if frozen_from is not None and frozen_from > len(messages):
             # History shrank (rewind/new turn tree): drop stale boundary.
             frozen_from = None
+        # 0.7 Quota Autopilot (5h/7d rolling WQU PID Cruise Control, zero-config auto-ON)
+        _autopilot_gear = 0
+        _autopilot_decision = None
+        try:
+            from tokensafe.quota_autopilot import evaluate_autopilot
+            _autopilot_decision = evaluate_autopilot(
+                provider, active_model, account_fp=str(key_fp or "default"),
+            )
+            _autopilot_gear = int(_autopilot_decision.gear)
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+
+        _ttl_precompacted = False
+        if _ttl_expired and messages and not is_quota_exceeded:
+            try:
+                messages, _ttl_meta = ContextGovernor.force_cold_rollover(
+                    messages,
+                    session_id=proxy_session_id,
+                    model=active_model,
+                    keep_recent=4,
+                    gear=_autopilot_gear,
+                )
+                if _ttl_meta.get("applied"):
+                    payload["messages"] = messages
+                    _ttl_precompacted = True
+                    self._log(
+                        f"Proactive TTL-expiry cold-cache pre-compaction: "
+                        f"{_ttl_meta['initial_tokens']} -> {_ttl_meta['current_tokens']} tok "
+                        f"(-{_ttl_meta['saved_tokens']} tok before cache-write)."
+                    )
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
         active_epoch_cut = (
             ContextGovernor.active_epoch_cut(proxy_session_id, messages)
             if messages and not is_quota_exceeded
@@ -1006,7 +1050,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             if active_epoch_cut is not None
             else frozen_from
         )
-        if cold_restart:
+        if cold_restart and not _ttl_precompacted:
             self._log("Cold prompt cache detected — forcing a history fold to shrink the uncached bill.")
 
         # 0.9 Wire guard activation: only sessions the hooks cannot see
@@ -1465,35 +1509,55 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
-        # 4.5 Effort Clamp: reduce Z.ai/Anthropic/Gemini/Responses default `max` effort
-        #     on clean tool-continuation ("low") and routine ("medium") turns.
+        # 4.5 Effort Clamp: gear-aware across Anthropic, OpenAI Chat/Responses, Gemini, DeepSeek, Z.ai.
         if messages and not is_quota_exceeded:
             try:
-                clamped_effort = fget("_apply_effort_clamp", _apply_effort_clamp)(payload, messages, provider)
+                clamped_effort = fget("_apply_effort_clamp", _apply_effort_clamp)(
+                    payload, messages, provider, gear=_autopilot_gear
+                )
                 if clamped_effort:
-                    BROADCASTER.publish("effort_clamp", {"model": active_model, "effort": clamped_effort})
+                    BROADCASTER.publish("effort_clamp", {"model": active_model, "effort": clamped_effort, "gear": _autopilot_gear})
             except Exception:
                 clamped_effort = None
 
-        # 4.6 Automatic Fail-Safe Model Tier Routing (default ON; kill switch TOKENSAFE_MODEL_ROUTING=0)
+        # 4.6 Automatic Fail-Safe Micro-Context Offload / Model Tier Routing
         _routed_from_model = None
         _routed_fast_model = None
+        _offload_orig_state = None
         if messages and not is_quota_exceeded:
             try:
-                from tokensafe.proxy_pkg.governor import select_fast_model
-                _cand_fast = select_fast_model(
+                from tokensafe.proxy_pkg.micro_offload import build_micro_context, select_micro_offload_target
+                _probe_slm = os.environ.get("TOKENSAFE_TESTS") != "1"
+                _offload = select_micro_offload_target(
                     payload, messages, provider,
+                    gear=_autopilot_gear,
                     cache_warm=bool(session_cache_warm),
                     key_fp=str(key_fp or ""),
+                    probe_local=_probe_slm,
                 )
-                if _cand_fast:
+                if _offload and _offload.get("tier") in (0, 1):
+                    _offload_orig_state = (upstream_url, provider, dict(payload))
                     _routed_from_model = str(payload.get("model") or "")
-                    _routed_fast_model = _cand_fast
-                    payload["model"] = _cand_fast
-                    self._log(f"Model tier routing: {_routed_from_model} -> {_cand_fast} (clean tool continuation)")
-            except Exception:
+                    _routed_fast_model = str(_offload["model"])
+                    _micro = build_micro_context(payload, messages, target_model=_routed_fast_model)
+                    payload["model"] = _routed_fast_model
+                    payload["messages"] = _micro["messages"]
+                    messages = _micro["messages"]
+                    if "tools" in _micro:
+                        payload["tools"] = _micro["tools"]
+                    if _offload.get("tier") == 0 and _offload.get("base_url"):
+                        upstream_url = _endpoint_for(str(_offload["base_url"]), "openai")
+                        provider = "local"
+                    self._log(
+                        f"Micro-Context Offload (Tier {_offload['tier']}): {_routed_from_model} -> {_routed_fast_model} "
+                        f"({_offload['full_tokens']} -> ~{_offload['micro_tokens']} tok, "
+                        f"-{int(_offload['savings_ratio'] * 100)}% cost, gear {_autopilot_gear})"
+                    )
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                 _routed_from_model = None
                 _routed_fast_model = None
+                _offload_orig_state = None
 
         # 5. Epoch-Aware Context Governor (runs BEFORE cache normalization so breakpoints stay valid)
         pre_governor_msg_count = len(messages) if isinstance(messages, list) else 0
@@ -1503,6 +1567,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 session_id=proxy_session_id,
                 model=str(payload.get("model") or ""),
                 append_only=True,
+                gear=_autopilot_gear,
             )
             payload["messages"] = messages
             if gov_stats.get("throttled"):
@@ -1605,9 +1670,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
         # 5.6 Deterministic Wire Tool-Schema Compression (KV-cache safe)
+        _mux_allowed_names = None
         if isinstance(payload.get("tools"), list) and payload["tools"] and not is_quota_exceeded:
             try:
-                from tokensafe.proxy_pkg.tool_compressor import compress_wire_tools
+                from tokensafe.proxy_pkg.tool_compressor import compress_wire_tools, multiplex_wire_tools
                 payload["tools"], wire_tool_stats = compress_wire_tools(
                     payload["tools"], session_id=proxy_session_id
                 )
@@ -1616,9 +1682,17 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         f"Wire tool compressor: {wire_tool_stats['pool']} -> {wire_tool_stats['kept']} tools, "
                         f"~{wire_tool_stats['saved_tokens']} schema tokens lighter."
                     )
+                if not payload.get("stream") and len(payload["tools"]) > 15:
+                    _muxed_tools, _mux_meta = multiplex_wire_tools(payload["tools"])
+                    if _mux_meta.get("applied"):
+                        payload["tools"] = _muxed_tools
+                        _mux_allowed_names = set(_mux_meta.get("cold_names") or [])
+                        self._log(
+                            f"Wire tool multiplexer: collapsed {len(_mux_allowed_names)} cold tools "
+                            f"(~{_mux_meta['saved_tokens']} schema tokens lighter)."
+                        )
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
-
         # 6. Prompt Cache Prefix & Tool Normalization (multi-breakpoint + deterministic ordering)
         if not is_quota_exceeded:
             _upstream_host = (urllib.parse.urlsplit(upstream_url).hostname or "").lower()
@@ -1747,17 +1821,29 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 resp = _open_upstream_with_retry(
                     req, req_timeout, on_retry=self._upstream_retry_note
                 )
-            except urllib.error.HTTPError as _route_err:
-                if _routed_from_model and _routed_fast_model and _route_err.code in (400, 403, 404, 422, 429):
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as _route_err:
+                _err_code = getattr(_route_err, "code", None)
+                _can_fallback = bool(
+                    _routed_from_model
+                    and _routed_fast_model
+                    and (_err_code is None or _err_code in (400, 403, 404, 422, 429, 500, 502, 503))
+                )
+                if _can_fallback:
                     try:
                         from tokensafe.proxy_pkg.governor import blacklist_fast_model
                         blacklist_fast_model(str(key_fp or ""), _routed_fast_model)
-                    except Exception:
-                        pass
-                    self._log(f"Model tier routing fallback: {_routed_fast_model} HTTP {_route_err.code} -> retrying {_routed_from_model}")
-                    payload["model"] = _routed_from_model
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+                    self._log(f"Micro-offload fallback: {_routed_fast_model} ({_err_code or type(_route_err).__name__}) -> retrying {_routed_from_model}")
+                    if _offload_orig_state is not None:
+                        upstream_url, provider, orig_payload = _offload_orig_state
+                        payload = dict(orig_payload)
+                        messages = list(payload.get("messages") or [])
+                    else:
+                        payload["model"] = _routed_from_model
                     _routed_from_model = None
                     _routed_fast_model = None
+                    _offload_orig_state = None
                     req = urllib.request.Request(
                         upstream_url,
                         data=json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
@@ -1908,13 +1994,14 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 if _prev_ts and (_now_ts - _prev_ts) > 240.0 and sse_cached == 0 and sse_input >= 20000:
                                     _SESSION_TTL_1H[cache_state_key] = True
                                 _SESSION_LAST_TS[cache_state_key] = _now_ts
-                                _SESSION_CACHE_WARM[cache_state_key] = bool(sse_cached > 0)
-                                if sse_cached > 0:
-                                    _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
-                                else:
-                                    _FROZEN_FROM.pop(frozen_state_key, None)
-                                if sse_input >= 50000 and sse_cached == 0:
-                                    _COLD_CACHE_PENDING[cache_state_key] = True
+                                if not _routed_fast_model:
+                                    _SESSION_CACHE_WARM[cache_state_key] = bool(sse_cached > 0)
+                                    if sse_cached > 0:
+                                        _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
+                                    else:
+                                        _FROZEN_FROM.pop(frozen_state_key, None)
+                                    if sse_input >= 50000 and sse_cached == 0:
+                                        _COLD_CACHE_PENDING[cache_state_key] = True
                                 _bound_cache_state()
                             if m_cached or sse_input > 0:
                                 fget("_record_cache_obs", _record_cache_obs)(
@@ -1932,6 +2019,20 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                     _record_proxy_usage_audit(proxy_session_id, active_model, provider, sse_input, sse_cached, sse_out)
                                 except Exception:
                                     pass
+                                try:
+                                    from tokensafe.quota_autopilot import record_turn as _qa_record_turn
+                                    _fresh_sse = sse_input if sse_uncached else max(0, sse_input - sse_cached)
+                                    _qa_record_turn(
+                                        provider, active_model,
+                                        fresh_input=_fresh_sse,
+                                        cache_read=sse_cached,
+                                        cache_write=int(m_cw.group(1)) if m_cw else 0,
+                                        output_tokens=sse_out,
+                                        account_fp=str(key_fp or "default"),
+                                        ttl_1h=bool(_ttl_1h),
+                                    )
+                                except Exception as _ts_exc:
+                                    _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     except Exception as _ts_exc:
                         _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     self._note_access(resp.status)
@@ -1992,6 +2093,14 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                     _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                         except Exception as _ts_exc:
                             _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+                    if _mux_allowed_names:
+                        try:
+                            from tokensafe.proxy_pkg.tool_compressor import demultiplex_tool_calls
+                            _raw_mux = json.loads(resp_data.decode("utf-8"))
+                            if demultiplex_tool_calls(_raw_mux, allowed_names=_mux_allowed_names) > 0:
+                                resp_data = json.dumps(_raw_mux, ensure_ascii=False).encode("utf-8")
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     self.send_header("Content-Length", str(len(resp_data)))
                     self.end_headers()
                     self.wfile.write(resp_data)
@@ -2017,13 +2126,14 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             if _prev_ts and (_now_ts - _prev_ts) > 240.0 and int(cached or 0) == 0 and in_tok_obs >= 20000:
                                 _SESSION_TTL_1H[cache_state_key] = True
                             _SESSION_LAST_TS[cache_state_key] = _now_ts
-                            _SESSION_CACHE_WARM[cache_state_key] = bool(int(cached or 0) > 0)
-                            if int(cached or 0) > 0:
-                                _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
-                            else:
-                                _FROZEN_FROM.pop(frozen_state_key, None)
-                            if in_tok_obs >= 50000 and int(cached or 0) == 0:
-                                _COLD_CACHE_PENDING[cache_state_key] = True
+                            if not _routed_fast_model:
+                                _SESSION_CACHE_WARM[cache_state_key] = bool(int(cached or 0) > 0)
+                                if int(cached or 0) > 0:
+                                    _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
+                                else:
+                                    _FROZEN_FROM.pop(frozen_state_key, None)
+                                if in_tok_obs >= 50000 and int(cached or 0) == 0:
+                                    _COLD_CACHE_PENDING[cache_state_key] = True
                             _bound_cache_state()
                         fget("_record_cache_obs", _record_cache_obs)(
                             proxy_tracker, provider, mutation_kinds,
@@ -2040,6 +2150,21 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             _record_proxy_usage_audit(proxy_session_id, active_model, provider, in_tok_obs, int(cached or 0), out_tok_obs)
                         except Exception:
                             pass
+                        try:
+                            from tokensafe.quota_autopilot import record_turn as _qa_record_turn
+                            _is_unc = ("input_tokens" in usage and "prompt_tokens" not in usage)
+                            _fresh_ns = in_tok_obs if _is_unc else max(0, in_tok_obs - int(cached or 0))
+                            _qa_record_turn(
+                                provider, active_model,
+                                fresh_input=_fresh_ns,
+                                cache_read=int(cached or 0),
+                                cache_write=int(usage.get("cache_creation_input_tokens") or 0),
+                                output_tokens=out_tok_obs,
+                                account_fp=str(key_fp or "default"),
+                                ttl_1h=bool(_ttl_1h),
+                            )
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                         if cached:
                             BROADCASTER.publish("cache_stats", {"provider": provider, "cached_tokens": int(cached)})
                         # Prune-miss telemetry: model called a tool outside the
@@ -2076,7 +2201,20 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as e:
             with e:
                 err_body = e.read()
+                err_headers = dict(e.headers.items()) if e.headers else {}
                 ctype = e.headers.get("Content-Type", "application/json") if e.headers else "application/json"
+            if e.code == 429 or b"1308" in err_body or b"1310" in err_body or b"1302" in err_body:
+                try:
+                    from tokensafe.quota_autopilot import record_rate_limit_signal as _qa_rl
+                    _qa_rl(
+                        provider, active_model,
+                        status_code=int(e.code),
+                        headers=err_headers,
+                        body_text=err_body.decode("utf-8", errors="replace")[:2000],
+                        account_fp=str(key_fp or "default"),
+                    )
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('proxy_pkg.server', _ts_exc)
             # Permanent diagnostics: upstream rejections were previously forwarded
             # to the client without any server-side trace, making incidents like
             # z.ai 1214 undiagnosable from proxy.log alone.

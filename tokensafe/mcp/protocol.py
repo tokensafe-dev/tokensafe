@@ -314,13 +314,20 @@ from tokensafe.mcp.schemas import (
 )
 
 def _tool_profile() -> str:
-    """`""` (default), `lean`, `compact`, or `full`. TOKENSAFE_TOOL_PROFILE is an alias (`ultra-lean` maps to `lean`)."""
+    """`""` (default), `lean`, `compact`, or `full`. Env overrides config.json (`mcp_profile`)."""
     raw = (
         fget("os", os).environ.get("TOKENSAFE_MCP_PROFILE") or fget("os", os).environ.get("TOKENSAFE_TOOL_PROFILE") or ""
     ).strip().lower()
+    if not raw:
+        try:
+            from tokensafe.config_store import read_config
+            raw = str(read_config().get("mcp_profile") or "").strip().lower()
+        except Exception as _ts_exc:
+            _ts_record_swallowed("mcp.protocol", _ts_exc)
+            raw = ""
     if raw == "ultra-lean":
         return "lean"
-    if raw == "legacy":
+    if raw in ("legacy", "default"):
         return ""
     return raw
 
@@ -661,7 +668,12 @@ def _prepare_dispatch(name: str, args: dict):
     # `view`, `session_context`, `run_helper`).
     if name == "ops":
         action = str(args.get("action") or "help").strip().lower()
-        name = "session_context" if action in _OPS_SESSION_ACTIONS else "run_helper"
+        if action in ("review", "gatekeeper", "review_gatekeeper"):
+            name = "review_gatekeeper"
+        elif action in _OPS_SESSION_ACTIONS:
+            name = "session_context"
+        else:
+            name = "run_helper"
         args = dict(args)
         if "path" in args and "file_path" not in args:
             args["file_path"] = args["path"]

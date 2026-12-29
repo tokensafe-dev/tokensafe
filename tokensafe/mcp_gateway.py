@@ -523,6 +523,199 @@ def wrap_client_config(
     return result
 
 
+_OPT_OUT_MARKER = "gateway_absorb_optout"
+
+
+def _gateway_optout_path() -> str:
+    return os.path.join(resolve_data_dir(), _OPT_OUT_MARKER)
+
+
+def gateway_auto_absorb_enabled() -> bool:
+    """True unless explicitly opted out via env, config.json, or `gateway restore`."""
+    raw = os.environ.get("TOKENSAFE_AUTO_GATEWAY", "")
+    if raw.strip():
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    try:
+        from tokensafe.config_store import read_config
+        cfg_val = read_config().get("auto_gateway")
+        if cfg_val is False:
+            return False
+    except Exception as exc:
+        _ts_record_swallowed("mcp_gateway", exc)
+    return not os.path.isfile(_gateway_optout_path())
+
+
+def default_host_mcp_configs() -> Dict[str, List[str]]:
+    """Known host MCP config JSON paths keyed by logical host name."""
+    home = os.path.expanduser("~")
+    return {
+        "claude_code": [
+            os.path.join(home, ".claude.json"),
+            os.path.join(home, ".claude", "mcp.json"),
+        ],
+        "cursor": [os.path.join(home, ".cursor", "mcp.json")],
+        "gemini": [os.path.join(home, ".gemini", "antigravity", "mcp_config.json")],
+        "windsurf": [os.path.join(home, ".codeium", "windsurf", "mcp_config.json")],
+        "zcode": [os.path.join(home, ".zcode", "mcp.json")],
+    }
+
+
+def _absorb_backup_path(config_path: str) -> str:
+    return f"{config_path}.tokensafe-gateway-backup"
+
+
+def _count_third_party_servers(mcp_servers: Dict[str, Any]) -> List[str]:
+    third_party: List[str] = []
+    for name, spec in mcp_servers.items():
+        if not isinstance(spec, dict):
+            continue
+        if _is_tokensafe_server(name, spec):
+            continue
+        # Only stdio servers (with command) can be multiplexed safely by gateway.py.
+        if spec.get("command"):
+            third_party.append(name)
+    return third_party
+
+
+def absorb_host_mcp_configs(
+    hosts: Optional[List[str]] = None,
+    *,
+    gateway_config_path: Optional[str] = None,
+    dry_run: bool = False,
+    min_servers: int = 2,
+    host_map: Optional[Dict[str, List[str]]] = None,
+    respect_optout: bool = False,
+    discover: bool = False,
+) -> Dict[str, Any]:
+    """Zero-touch migration of third-party stdio MCP servers behind `tokensafe-gateway`.
+
+    Backs up every touched file to `<file>.tokensafe-gateway-backup`, skips
+    configs with fewer than `min_servers` third-party stdio servers, and never
+    absorbs `tokensafe` or `tokensafe-gateway` itself.
+    """
+    summary: Dict[str, Any] = {
+        "dry_run": dry_run,
+        "skipped_reason": "",
+        "gateway_config": gateway_config_path or default_gateway_config_path(),
+        "absorbed": [],
+        "total_migrated": 0,
+        "errors": [],
+    }
+    if respect_optout and not gateway_auto_absorb_enabled():
+        summary["skipped_reason"] = "opted_out"
+        return summary
+
+    target_map = host_map if host_map is not None else default_host_mcp_configs()
+    want_hosts = {h.strip().lower() for h in hosts} if hosts else None
+    gw_path = gateway_config_path or default_gateway_config_path()
+
+    # Explicit `absorb` clears a prior `gateway restore` opt-out marker.
+    if not dry_run and not respect_optout:
+        try:
+            opt_path = _gateway_optout_path()
+            if os.path.isfile(opt_path):
+                os.remove(opt_path)
+        except OSError as exc:
+            _ts_record_swallowed("mcp_gateway", exc)
+
+    seen_paths: set[str] = set()
+    for host, paths in target_map.items():
+        if want_hosts and host.lower() not in want_hosts:
+            continue
+        for cfg_path in paths:
+            real_p = os.path.realpath(cfg_path) if os.path.exists(cfg_path) else cfg_path
+            if real_p in seen_paths or not os.path.isfile(cfg_path):
+                continue
+            seen_paths.add(real_p)
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as fh:
+                    cfg = json.load(fh)
+            except Exception as exc:
+                _ts_record_swallowed("mcp_gateway", exc)
+                summary["errors"].append({"host": host, "path": cfg_path, "error": str(exc)})
+                continue
+            mcp_servers = cfg.get("mcpServers") if isinstance(cfg, dict) else None
+            if not isinstance(mcp_servers, dict):
+                continue
+            candidates = _count_third_party_servers(mcp_servers)
+            if len(candidates) < max(1, int(min_servers)):
+                continue
+            try:
+                backup_p = _absorb_backup_path(cfg_path)
+                if not dry_run and not os.path.isfile(backup_p):
+                    shutil.copy2(cfg_path, backup_p)
+                res = wrap_client_config(cfg_path, gateway_config_path=gw_path, dry_run=dry_run)
+                if res.get("migrated"):
+                    if not dry_run:
+                        res["backup"] = backup_p
+                    summary["absorbed"].append({"host": host, **res})
+                    summary["total_migrated"] += len(res["migrated"])
+            except Exception as exc:
+                _ts_record_swallowed("mcp_gateway", exc)
+                summary["errors"].append({"host": host, "path": cfg_path, "error": str(exc)})
+
+    if discover and not dry_run and summary["total_migrated"] > 0:
+        try:
+            servers = load_gateway_config(gw_path)
+            gw = MCPGateway(servers=servers)
+            try:
+                gw.discover_all(persist=True)
+            finally:
+                gw.close()
+        except Exception as exc:
+            _ts_record_swallowed("mcp_gateway", exc)
+            summary["errors"].append({"host": "gateway", "path": gw_path, "error": str(exc)})
+    return summary
+
+
+def restore_host_mcp_configs(
+    hosts: Optional[List[str]] = None,
+    *,
+    host_map: Optional[Dict[str, List[str]]] = None,
+    mark_optout: bool = True,
+) -> Dict[str, Any]:
+    """Restore host MCP configs from `.tokensafe-gateway-backup` (or `.bak`)."""
+    target_map = host_map if host_map is not None else default_host_mcp_configs()
+    want_hosts = {h.strip().lower() for h in hosts} if hosts else None
+    restored: List[Dict[str, str]] = []
+    errors: List[Dict[str, str]] = []
+    seen_paths: set[str] = set()
+
+    for host, paths in target_map.items():
+        if want_hosts and host.lower() not in want_hosts:
+            continue
+        for cfg_path in paths:
+            if cfg_path in seen_paths:
+                continue
+            seen_paths.add(cfg_path)
+            backup_p = _absorb_backup_path(cfg_path)
+            if not os.path.isfile(backup_p):
+                alt = f"{cfg_path}.bak"
+                if os.path.isfile(alt):
+                    backup_p = alt
+                else:
+                    continue
+            try:
+                with open(backup_p, "r", encoding="utf-8") as fh:
+                    raw = fh.read()
+                json.loads(raw)  # validate JSON before overwriting host config
+                write_text_atomic(cfg_path, raw)
+                restored.append({"host": host, "path": cfg_path, "from": backup_p})
+            except Exception as exc:
+                _ts_record_swallowed("mcp_gateway", exc)
+                errors.append({"host": host, "path": cfg_path, "error": str(exc)})
+
+    if mark_optout:
+        try:
+            opt_path = _gateway_optout_path()
+            os.makedirs(os.path.dirname(opt_path), exist_ok=True)
+            write_text_atomic(opt_path, f"restored_at={int(time.time())}\n")
+        except OSError as exc:
+            _ts_record_swallowed("mcp_gateway", exc)
+
+    return {"restored": restored, "errors": errors, "opt_out_saved": mark_optout}
+
+
 def serve_gateway_stdio(config_path: Optional[str] = None, catalog_path: Optional[str] = None) -> None:
     ensure_utf8_stdio()
     servers = load_gateway_config(config_path)

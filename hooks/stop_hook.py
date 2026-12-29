@@ -176,6 +176,14 @@ def main():
                     except Exception:
                         pass
                     try:
+                        _tp = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+                        _cwd = str(payload.get("cwd") or "")
+                        if _tp and os.path.isfile(_tp):
+                            from tokensafe.session_handoff import compile_resume_capsule
+                            compile_resume_capsule(_tp, _cwd, session_id=conversation_id, agent="antigravity")
+                    except Exception:
+                        pass
+                    try:
                         tracker.run_maintenance(tracker.db_path)
                     except Exception:
                         pass
