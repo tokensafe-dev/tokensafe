@@ -411,9 +411,7 @@ class SecretRedactor:
                 continue
             val = payload[key]
             if isinstance(val, str):
-                if len(val) > 100_000:
-                    continue
-                cleaned, count, types = cls.redact_text(val)
+                cleaned, count, types = cls._redact_string(val)
                 if count > 0:
                     payload[key] = cleaned
                     total += count

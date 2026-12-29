@@ -168,6 +168,93 @@ class TestV6Sprint4(unittest.TestCase):
         self.assertEqual(tool_compressor.demultiplex_tool_calls(resp_a, allowed_names=set(meta_a["cold_names"])), 1)
         self.assertEqual(resp_a["content"][0]["name"], "mcp__srv__tool_5")
 
+    def test_wire_tool_multiplexer_edge_cases(self):
+        def mk_oai(name, desc="desc "):
+            return {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": desc,
+                    "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+                },
+            }
+
+        tools_many = [mk_oai(f"mcp__srv__t_{i}", f"Detailed tool {i} " * 8) for i in range(65)]
+        # Disabled via env var
+        with patch.dict(os.environ, {"TOKENSAFE_WIRE_TOOL_MULTIPLEX": "0"}):
+            out_off, meta_off = tool_compressor.multiplex_wire_tools(tools_many)
+            self.assertFalse(meta_off["applied"])
+            self.assertIs(out_off, tools_many)
+
+        # Fewer than 4 cold tools (all others built-in/hot/non-dict)
+        mostly_hot = (
+            ["not-a-dict", {"type": "web_search_20250305", "name": "web_search"}]
+            + [mk_oai(f"hot_{i}") for i in range(20)]
+            + [mk_oai("cold_1"), mk_oai("cold_2")]
+        )
+        out_hot, meta_hot = tool_compressor.multiplex_wire_tools(
+            mostly_hot, hot_names={f"hot_{i}" for i in range(20)}, threshold=10,
+        )
+        self.assertFalse(meta_hot["applied"])
+        self.assertIs(out_hot, mostly_hot)
+
+        # >60 cold tools + non-dict + built-in tool + trailing cache_control preserved
+        mixed = ["skip-me", {"type": "web_search_20250305", "name": "web_search"}] + list(tools_many)
+        mixed[-1] = {**mixed[-1], "cache_control": {"type": "ephemeral"}}
+        out_mix, meta_mix = tool_compressor.multiplex_wire_tools(mixed)
+        self.assertTrue(meta_mix["applied"])
+        self.assertEqual(len(meta_mix["cold_names"]), 65)
+        self.assertEqual(out_mix[-1].get("cache_control"), {"type": "ephemeral"})
+        self.assertEqual(out_mix[0], {"type": "web_search_20250305", "name": "web_search"})
+
+        # Tiny descriptions where mux does not save >=10% tokens returns original tools
+        tiny_tools = [mk_oai(f"hot_{i}", "x" * 20) for i in range(14)] + [mk_oai(f"t{i}", "") for i in range(4)]
+        out_tiny, meta_tiny = tool_compressor.multiplex_wire_tools(
+            tiny_tools, hot_names={f"hot_{i}" for i in range(14)}, threshold=10,
+        )
+        self.assertFalse(meta_tiny["applied"])
+        self.assertIs(out_tiny, tiny_tools)
+
+        # demultiplex_tool_calls edge cases
+        self.assertEqual(tool_compressor.demultiplex_tool_calls("not-a-dict", {"x"}), 0)
+        self.assertEqual(tool_compressor.demultiplex_tool_calls({}, None), 0)
+        resp_oai = {
+            "choices": [
+                "not-a-dict",
+                {"message": "not-a-dict"},
+                {
+                    "message": {
+                        "tool_calls": [
+                            "not-a-dict",
+                            {"function": {"name": "other_tool", "arguments": "{}"}},
+                            {"function": {"name": "ts_tool_invoke", "arguments": "{bad-json"}},
+                            {"function": {"name": "ts_tool_invoke", "arguments": "[1, 2]"}},
+                            {"function": {"name": "ts_tool_invoke", "arguments": json.dumps({"name": "forbidden", "arguments": {}})}},
+                            {"function": {"name": "ts_tool_invoke", "arguments": json.dumps({"name": "ok_a", "arguments": '{"k": 1}'})}},
+                            {"function": {"name": "ts_tool_invoke", "arguments": json.dumps({"name": "ok_b", "arguments": "bad"})}},
+                        ]
+                    }
+                },
+            ],
+            "content": [
+                {"type": "tool_use", "name": "ts_tool_invoke", "input": "not-a-dict"},
+                {"type": "tool_use", "name": "ts_tool_invoke", "input": {"name": "forbidden", "arguments": {}}},
+                {"type": "tool_use", "name": "ts_tool_invoke", "input": {"name": "ok_a", "arguments": '{"x": 2}'}},
+                {"type": "tool_use", "name": "ts_tool_invoke", "input": {"name": "ok_b", "arguments": "bad"}},
+            ],
+        }
+        unwrapped = tool_compressor.demultiplex_tool_calls(resp_oai, {"ok_a", "ok_b"})
+        self.assertEqual(unwrapped, 4)
+        tcs = resp_oai["choices"][2]["message"]["tool_calls"]
+        self.assertEqual(tcs[5]["function"]["name"], "ok_a")
+        self.assertEqual(json.loads(tcs[5]["function"]["arguments"]), {"k": 1})
+        self.assertEqual(tcs[6]["function"]["name"], "ok_b")
+        self.assertEqual(json.loads(tcs[6]["function"]["arguments"]), {})
+        self.assertEqual(resp_oai["content"][2]["name"], "ok_a")
+        self.assertEqual(resp_oai["content"][2]["input"], {"x": 2})
+        self.assertEqual(resp_oai["content"][3]["name"], "ok_b")
+        self.assertEqual(resp_oai["content"][3]["input"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

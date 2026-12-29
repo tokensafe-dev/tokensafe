@@ -127,7 +127,7 @@ def _locked_state():
             entries = {
                 k: v
                 for k, v in (data.get("entries") or {}).items()
-                if isinstance(v, dict) and now - float(v.get("ts") or 0) <= TTL_SECONDS
+                if isinstance(v, dict) and TTL_SECONDS > 0 and now - float(v.get("ts") or 0) < TTL_SECONDS
             }
             if len(entries) > MAX_ENTRIES:
                 newest = sorted(entries.items(), key=lambda kv: float(kv[1].get("ts") or 0))
@@ -166,7 +166,7 @@ def lookup(key: Optional[str]) -> Optional[Dict[str, Any]]:
         if not isinstance(entry, dict):
             return None
         age = time.time() - float(entry.get("ts") or 0)
-        if age > TTL_SECONDS:
+        if TTL_SECONDS <= 0 or age >= TTL_SECONDS:
             return None
         return {
             "age_seconds": int(max(0, age)),
@@ -301,7 +301,7 @@ def lookup_semantic(
         if not isinstance(cmd_entry, dict):
             return None
         age = time.time() - float(cmd_entry.get("ts") or 0)
-        if age > TTL_SECONDS:
+        if TTL_SECONDS <= 0 or age >= TTL_SECONDS:
             return None
         return {
             "age_seconds": int(max(0, age)),

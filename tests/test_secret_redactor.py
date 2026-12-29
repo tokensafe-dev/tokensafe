@@ -255,6 +255,141 @@ MIIEowIBAAKCAQEA0Y2X9w8s7d6f5g4h3j2k1l0m9n8b7v6c5x4z3a2s1d0f
             _, c, _ = SecretRedactor.redact_text(safe)
             self.assertEqual(c, 0, safe)
 
+    def test_detect_secret_types_and_empty_inputs(self):
+        self.assertEqual(SecretRedactor.detect_secret_types(""), [])
+        self.assertEqual(SecretRedactor.detect_secret_types(None), [])
+        self.assertEqual(SecretRedactor.redact_text(""), ("", 0, []))
+        self.assertEqual(SecretRedactor.redact_text(None), (None, 0, []))
+        fake_stripe = "sk_live_" + "0" * 28
+        fake_aws = "AKIA" + "0" * 16
+        detected = SecretRedactor.detect_secret_types(f"{fake_stripe} {fake_aws}")
+        self.assertIn("stripe_secret", detected)
+        self.assertIn("aws_access_key", detected)
+
+    def test_redact_string_large_chunked_and_base64_skip(self):
+        fake_stripe = "sk_live_" + "2" * 28
+        fake_aws = "AKIA" + "1" * 16
+        # Multi-line >100 KB: newline boundary splitting + duplicate type merge
+        big_multiline = (
+            f"early {fake_stripe}\n"
+            + ("log line entry\n" * 7000)
+            + f"late {fake_stripe} and {fake_aws}\n"
+        )
+        self.assertGreater(len(big_multiline), 100_000)
+        cleaned, count, types = SecretRedactor._redact_string(big_multiline)
+        self.assertEqual(count, 3)
+        self.assertEqual(types.count("stripe_secret"), 1)
+        self.assertIn("aws_access_key", types)
+        self.assertNotIn(fake_stripe, cleaned)
+        self.assertNotIn(fake_aws, cleaned)
+
+        # Single-line >100 KB with spaces (no newlines)
+        big_oneline = ("word " * 25_000) + f" key={fake_stripe}"
+        self.assertGreater(len(big_oneline), 100_000)
+        cleaned_ol, count_ol, types_ol = SecretRedactor._redact_string(big_oneline)
+        self.assertEqual(count_ol, 1)
+        self.assertEqual(types_ol, ["stripe_secret"])
+        self.assertNotIn(fake_stripe, cleaned_ol)
+
+        # Clean >100 KB non-base64 text returns unchanged with 0 count
+        clean_big = "hello world\n" * 10_000
+        self.assertGreater(len(clean_big), 100_000)
+        cleaned_c, count_c, types_c = SecretRedactor._redact_string(clean_big)
+        self.assertEqual(cleaned_c, clean_big)
+        self.assertEqual(count_c, 0)
+        self.assertEqual(types_c, [])
+
+        # Very long single-line base64/binary blob skips fast
+        blob = "A" * 120_000
+        cleaned_b, count_b, types_b = SecretRedactor._redact_string(blob)
+        self.assertEqual(cleaned_b, blob)
+        self.assertEqual(count_b, 0)
+        self.assertEqual(types_b, [])
+
+    def test_redact_value_edge_cases_and_payload_report(self):
+        import json
+        fake_stripe = "sk_live_" + "3" * 28
+        pg_url = "postgres://" + "u:mysecretpwd@db:5432/app"
+
+        # Depth cap, direct string detection, and primitive input
+        self.assertEqual(SecretRedactor._redact_value(fake_stripe, depth=13), 0)
+        det = []
+        self.assertEqual(SecretRedactor._redact_value(fake_stripe, detected=det), 1)
+        self.assertIn("stripe_secret", det)
+        self.assertEqual(SecretRedactor._redact_value(123), 0)
+
+        # List of strings mutated in place
+        str_list = [f"prefix {fake_stripe}", "clean"]
+        self.assertEqual(SecretRedactor._redact_value(str_list), 1)
+        self.assertNotIn(fake_stripe, str_list[0])
+        self.assertEqual(str_list[1], "clean")
+
+        # Media dicts & b64_json skip binary carriers; non-media dict redacts url/data
+        media_img = {"type": "image_url", "image_url": fake_stripe, "data": fake_stripe}
+        self.assertEqual(SecretRedactor._redact_value(media_img), 0)
+        self.assertEqual(media_img["image_url"], fake_stripe)
+        media_b64 = {"type": "base64", "media_type": "image/png", "data": fake_stripe}
+        self.assertEqual(SecretRedactor._redact_value(media_b64), 0)
+        b64_carrier = {"b64_json": fake_stripe}
+        self.assertEqual(SecretRedactor._redact_value(b64_carrier), 0)
+        non_media = {"url": pg_url, "data": fake_stripe}
+        self.assertEqual(SecretRedactor._redact_value(non_media), 2)
+        self.assertNotIn("mysecretpwd", non_media["url"])
+        self.assertNotIn(fake_stripe, non_media["data"])
+
+        # JSON arguments: redacted when dirty, untouched when clean, fallback on invalid JSON
+        dirty_args = {"arguments": json.dumps({"cmd": f"export KEY={fake_stripe}"})}
+        self.assertEqual(SecretRedactor._redact_value(dirty_args), 1)
+        self.assertNotIn(fake_stripe, dirty_args["arguments"])
+        self.assertIn("cmd", json.loads(dirty_args["arguments"]))
+        clean_args_raw = json.dumps({"cmd": "ls"})
+        clean_args = {"arguments": clean_args_raw}
+        self.assertEqual(SecretRedactor._redact_value(clean_args), 0)
+        self.assertEqual(clean_args["arguments"], clean_args_raw)
+        bad_json_args = {"arguments": "{not valid json " + fake_stripe}
+        self.assertEqual(SecretRedactor._redact_value(bad_json_args), 1)
+        self.assertNotIn(fake_stripe, bad_json_args["arguments"])
+
+        # redact_payload_report: non-dict, >100 KB top-level string, short string, nested list
+        self.assertEqual(SecretRedactor.redact_payload_report("not-a-dict"), (0, []))
+        big_sys = ("sys line\n" * 12_000) + f"secret={fake_stripe}\n"
+        payload = {
+            "system": big_sys,
+            "instructions": f"use {pg_url}",
+            "messages": [{"role": "user", "content": [f"msg {fake_stripe}"]}],
+        }
+        count, types = SecretRedactor.redact_payload_report(payload)
+        self.assertEqual(count, 3)
+        self.assertIn("stripe_secret", types)
+        self.assertIn("db_connection_url", types)
+        self.assertNotIn(fake_stripe, payload["system"])
+        self.assertNotIn("mysecretpwd", payload["instructions"])
+        self.assertNotIn(fake_stripe, payload["messages"][0]["content"][0])
+
+    def test_check_secret_fallback_edge_cases(self):
+        self.assertEqual(SecretRedactor.check_secret_fallback(""), (False, None))
+        self.assertEqual(SecretRedactor.check_secret_fallback(None), (False, None))
+
+        pem_header = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        self.assertTrue(SecretRedactor.check_secret_fallback(pem_header, file_path="src/app.py")[0])
+        self.assertFalse(SecretRedactor.check_secret_fallback(pem_header, file_path="tests/test_app.py")[0])
+
+        # Docs skip public env prefix check
+        doc_env = "NEXT_PUBLIC_" + "STRIPE_SECRET_KEY" + ' = "x"'
+        self.assertFalse(
+            SecretRedactor.check_secret_fallback(doc_env, file_path="README.md")[0]
+        )
+
+        # Raw 64-hex private key assignment in non-test source
+        hex_val = "a1b2c3d4" * 8
+        is_bad, reason = SecretRedactor.check_secret_fallback(f'PRIVATE_KEY = "{hex_val}"', file_path="src/key.py")
+        self.assertTrue(is_bad)
+        self.assertIn("hexadecimal", reason)
+
+        self.assertTrue(SecretRedactor._is_safe_placeholder(""))
+        self.assertTrue(SecretRedactor._is_safe_placeholder("   "))
+        self.assertTrue(SecretRedactor._is_safe_placeholder("000000000000"))
+
 
 if __name__ == "__main__":
     unittest.main()

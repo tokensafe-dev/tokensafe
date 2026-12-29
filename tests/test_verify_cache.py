@@ -59,6 +59,23 @@ class TestVerifyCacheUnit(unittest.TestCase):
         with patch.object(verify_cache, "TTL_SECONDS", 0):
             self.assertIsNone(verify_cache.lookup(key))
 
+    def test_zero_ttl_expires_even_with_identical_clock_tick(self):
+        t0 = 1_700_000_000.0
+        key = verify_cache.key_for(self.base, ["t"], [{"path": "a.py", "version": "h"}])
+        with patch.object(verify_cache.time, "time", return_value=t0):
+            verify_cache.store(key, 1.0, real_base=self.base, argv=["t"])
+            with patch.object(verify_cache, "TTL_SECONDS", 0):
+                self.assertIsNone(verify_cache.lookup(key))
+                self.assertIsNone(
+                    verify_cache.lookup_semantic(self.base, ["t"], [("a.py", "x = 1", "x = 1  # comment")])
+                )
+        with patch.object(verify_cache, "TTL_SECONDS", 60):
+            with patch.object(verify_cache.time, "time", return_value=t0 + 60.0):
+                self.assertIsNone(verify_cache.lookup(key))
+                self.assertIsNone(
+                    verify_cache.lookup_semantic(self.base, ["t"], [("a.py", "x = 1", "x = 1  # comment")])
+                )
+
     def test_opt_out_disables_lookup_and_store(self):
         key = verify_cache.key_for(self.base, ["t"], [{"path": "a.py", "version": "h"}])
         verify_cache.store(key, 1.0)
