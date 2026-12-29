@@ -89,7 +89,8 @@ def _history_fold_min_pct() -> float:
             with open(os.path.join(resolve_data_dir(), "config.json"), "r", encoding="utf-8") as f:
                 cfg = json.load(f)
             if isinstance(cfg, dict):
-                raw = str(cfg.get("history_fold_min_pct") or "").strip()
+                _hf = cfg.get("history_fold_min_pct")
+                raw = "" if _hf is None else str(_hf).strip()
         except Exception:
             raw = ""
     try:

@@ -93,16 +93,23 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
             return {}
     escalated = band == "critical" and cur_pct >= 150.0
     if host_agent == "antigravity" and not _proxy_active():
+        compact_note = (
+            f" Optional: session_context(action='compact', transcript_path='{transcript_path}') "
+            "builds a resumable digest and resets read deltas, but does not evict host history."
+            if transcript_path
+            else " Note: session_context(action='compact') only builds a digest/resets read deltas "
+            "and does not evict host history."
+        )
         if escalated:
             action = (
                 "URGENT: context exceeded 150% of the fold budget. Stop growing this window — "
-                "run /compact (or session_context(action='compact')) NOW or delegate the next "
-                "subtask to a subagent before editing more files."
+                "ask the user to run /compact or delegate the next subtask to a subagent before "
+                "editing more files." + compact_note
             )
         else:
             action = (
-                "Context is large; consider running /compact (or session_context(action='compact')) "
-                "or delegating independent subtasks to a subagent before continuing."
+                "Context is large; consider /compact or delegating independent subtasks to a "
+                "subagent before continuing." + compact_note
             )
     elif transcript_path:
         prefix = "URGENT: " if escalated else ""

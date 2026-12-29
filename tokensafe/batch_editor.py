@@ -1749,7 +1749,14 @@ def _execute_batch_edits_impl(
             })
             continue
         if not isinstance(hunks, list) or not hunks:
-            failed_files.append({"path": rel_path, "error": "Must specify either 'create' string or non-empty 'hunks' array."})
+            failed_files.append({
+                "path": rel_path,
+                "error": (
+                    "Must specify either 'create' string or non-empty 'hunks' array. "
+                    "Example: {\"path\": \"" + rel_path + "\", \"hunks\": [{\"start_line\": 1, \"end_line\": 1, "
+                    "\"replacement\": [\"...\"]}]} (or pass replacement_file for multi-line/regex edits)."
+                ),
+            })
             continue
 
         prior_prepared = prepared_files.get(abs_path)

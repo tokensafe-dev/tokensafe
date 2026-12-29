@@ -12,8 +12,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional
+
+_WS_LOCK = threading.Lock()
 
 from tokensafe.atomic_io import write_text_atomic
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
@@ -47,13 +50,20 @@ def _load(path: str) -> Dict[str, Any]:
     return {"files": {}}
 
 
+def _as_float(val: Any) -> float:
+    try:
+        return float(val or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _prune(files: Dict[str, Any], now: float) -> Dict[str, Any]:
     live = {
         k: v for k, v in files.items()
-        if isinstance(v, dict) and (now - float(v.get("ts") or 0.0)) < TTL_S
+        if isinstance(v, dict) and (now - _as_float(v.get("ts"))) < TTL_S
     }
     if len(live) > MAX_ENTRIES:
-        ordered = sorted(live.items(), key=lambda kv: float(kv[1].get("ts") or 0.0), reverse=True)
+        ordered = sorted(live.items(), key=lambda kv: _as_float(kv[1].get("ts")), reverse=True)
         live = dict(ordered[:MAX_ENTRIES])
     return live
 
@@ -67,10 +77,18 @@ def _rel_key(abs_path: str, root: str) -> str:
         return real_p.replace("\\", "/")
 
 
-def file_sha256(abs_path: str) -> str:
+def file_sha256(abs_path: str, max_bytes: int = 1024 * 1024) -> str:
     try:
+        if os.path.getsize(abs_path) > max_bytes:
+            return ""
+        h = hashlib.sha256()
         with open(abs_path, "rb") as fh:
-            return hashlib.sha256(fh.read()).hexdigest()[:16]
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()[:16]
     except OSError:
         return ""
 
@@ -93,19 +111,27 @@ def publish_fact(
     bp = _bus_path(root)
     now = time.time()
     try:
-        data = _load(bp)
-        files = _prune(data["files"], now)
-        files[rel] = {
-            "sha": cur_sha,
-            "session_id": str(session_id or ""),
-            "ts": now,
-            "digest": " ".join(str(digest).split())[:600],
-            "symbols": [str(s) for s in (symbols or [])[:12]],
-        }
-        data["files"] = files
+        from tokensafe.bounded_flock import lock_file, unlock_file
         os.makedirs(os.path.dirname(bp) or ".", exist_ok=True)
-        write_text_atomic(bp, json.dumps(data, ensure_ascii=False), fsync=False)
-        return True
+        with _WS_LOCK, open(bp + ".lock", "a+b") as _lf:
+            _lk = lock_file(_lf, 1.0)
+            if not _lk:
+                return False
+            try:
+                data = _load(bp)
+                files = _prune(data["files"], now)
+                files[rel] = {
+                    "sha": cur_sha,
+                    "session_id": str(session_id or ""),
+                    "ts": now,
+                    "digest": " ".join(str(digest).split())[:600],
+                    "symbols": [str(s) for s in (symbols or [])[:12]],
+                }
+                data["files"] = files
+                write_text_atomic(bp, json.dumps(data, ensure_ascii=False), fsync=False)
+                return True
+            finally:
+                unlock_file(_lf, _lk)
     except Exception as exc:
         _ts_record_swallowed("shared_workset", exc)
         return False
@@ -129,12 +155,12 @@ def lookup_sibling_fact(
     entry = data.get("files", {}).get(rel)
     if not isinstance(entry, dict):
         return None
-    if (time.time() - float(entry.get("ts") or 0.0)) >= TTL_S:
+    if (time.time() - _as_float(entry.get("ts"))) >= TTL_S:
         return None
     if entry.get("sha") != cur_sha:
         return None
-    # Only return sibling digest (same session uses delta_read instead).
-    if session_id and entry.get("session_id") == session_id:
+    # Require explicit non-empty session_id so empty callers never self-hit.
+    if not session_id or entry.get("session_id") == session_id:
         return None
     return {
         "rel_path": rel,

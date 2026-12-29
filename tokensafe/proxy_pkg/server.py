@@ -1183,7 +1183,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     model=active_model,
                     provider=provider,
                     cache_warm=session_cache_warm,
+                    force_fold=cold_restart,
                     frozen_from=stage_frozen_from,
+                    session_id=proxy_session_id,
                 )
                 payload["messages"] = messages
                 if _epoch_meta.get("applied"):
@@ -1554,15 +1556,27 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     probe_local=_probe_slm,
                 )
                 if _offload and _offload.get("tier") in (0, 1):
-                    _offload_orig_state = (upstream_url, provider, dict(payload))
+                    import copy as _copy
+                    _offload_orig_state = (upstream_url, provider, _copy.deepcopy(payload))
                     _routed_from_model = str(payload.get("model") or "")
                     _routed_fast_model = str(_offload["model"])
                     _micro = build_micro_context(payload, messages, target_model=_routed_fast_model)
                     payload["model"] = _routed_fast_model
                     payload["messages"] = _micro["messages"]
                     messages = _micro["messages"]
+                    if "max_tokens" in _micro:
+                        payload["max_tokens"] = _micro["max_tokens"]
                     if "tools" in _micro:
                         payload["tools"] = _micro["tools"]
+                        _kept_names = {_tool_name(t) for t in _micro["tools"] if isinstance(t, dict)}
+                        _tc = payload.get("tool_choice")
+                        if isinstance(_tc, dict):
+                            _tc_name = _tc.get("name") or ((_tc.get("function") or {}).get("name") if isinstance(_tc.get("function"), dict) else None)
+                            if _tc_name and _tc_name not in _kept_names:
+                                payload.pop("tool_choice", None)
+                    else:
+                        payload.pop("tools", None)
+                        payload.pop("tool_choice", None)
                     if _offload.get("tier") == 0 and _offload.get("base_url"):
                         upstream_url = _endpoint_for(str(_offload["base_url"]), "openai")
                         provider = "local"
@@ -1780,7 +1794,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         fget("_ensure_stream_usage", _ensure_stream_usage)(payload, provider)
 
         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
-        if provider == "anthropic":
+        if provider == "local":
+            _slm_key = os.environ.get("TOKENSAFE_LOCAL_SLM_API_KEY", "").strip()
+            if _slm_key:
+                headers["Authorization"] = f"Bearer {_slm_key}"
+        elif provider == "anthropic":
             headers.update(_anthropic_upstream_headers(self.headers, auth_header, resolved_key))
         elif auth_header:
             headers["Authorization"] = auth_header
@@ -1855,8 +1873,24 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     self._log(f"Micro-offload fallback: {_routed_fast_model} ({_err_code or type(_route_err).__name__}) -> retrying {_routed_from_model}")
                     if _offload_orig_state is not None:
                         upstream_url, provider, orig_payload = _offload_orig_state
-                        payload = dict(orig_payload)
+                        import copy as _copy
+                        payload = _copy.deepcopy(orig_payload)
                         messages = list(payload.get("messages") or [])
+                        _mux_allowed_names = None
+                        if provider == "anthropic":
+                            payload = _translate_openai_payload_to_anthropic(payload)
+                        else:
+                            _strip_anthropic_side_channels(payload)
+                        fget("_ensure_stream_usage", _ensure_stream_usage)(payload, provider)
+                        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
+                        if provider == "anthropic":
+                            headers.update(_anthropic_upstream_headers(self.headers, auth_header, resolved_key))
+                        elif auth_header:
+                            headers["Authorization"] = auth_header
+                        elif incoming_key:
+                            headers["Authorization"] = f"Bearer {incoming_key}"
+                        elif resolved_key:
+                            headers["Authorization"] = f"Bearer {resolved_key}"
                     else:
                         payload["model"] = _routed_from_model
                     _routed_from_model = None
@@ -2022,9 +2056,17 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             sse_out = int(m_out.group(1)) if m_out else 0
                             from tokensafe.proxy_pkg.governor import _SESSION_LAST_TS, _SESSION_TTL_1H
                             _now_ts = time.time()
+                            _sse_host = (urllib.parse.urlsplit(upstream_url).hostname or "").lower()
+                            _sse_ttl_mode = os.environ.get("TOKENSAFE_CACHE_TTL", "auto").strip().lower()
                             with _CACHE_STATE_LOCK:
                                 _prev_ts = _SESSION_LAST_TS.get(cache_state_key)
-                                if _prev_ts and (_now_ts - _prev_ts) > 240.0 and sse_cached == 0 and sse_input >= 20000:
+                                if (
+                                    provider == "anthropic"
+                                    and _sse_host == "api.anthropic.com"
+                                    and _sse_ttl_mode == "auto"
+                                    and _prev_ts and (_now_ts - _prev_ts) > 240.0
+                                    and sse_cached == 0 and sse_input >= 20000
+                                ):
                                     _SESSION_TTL_1H[cache_state_key] = True
                                 _SESSION_LAST_TS[cache_state_key] = _now_ts
                                 if not _routed_fast_model:
@@ -2056,13 +2098,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                     from tokensafe.quota_autopilot import record_turn as _qa_record_turn
                                     _fresh_sse = sse_input if sse_uncached else max(0, sse_input - sse_cached)
                                     _qa_record_turn(
-                                        provider, active_model,
+                                        provider, _routed_fast_model or active_model,
                                         fresh_input=_fresh_sse,
                                         cache_read=sse_cached,
                                         cache_write=int(m_cw.group(1)) if m_cw else 0,
                                         output_tokens=sse_out,
                                         account_fp=str(key_fp or "default"),
-                                        ttl_1h=bool(_ttl_1h),
+                                        ttl_1h=bool(_ttl_1h and provider == "anthropic"),
                                     )
                                 except Exception as _ts_exc:
                                     _ts_record_swallowed('proxy_pkg.server', _ts_exc)
@@ -2087,6 +2129,16 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 _translate_openai_json_to_anthropic(raw_json, str(payload.get("model") or "")),
                                 ensure_ascii=False,
                             ).encode("utf-8")
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+                    if _mux_allowed_names:
+                        # Unwrap ts_tool_invoke BEFORE wire_guard & Responses translation so
+                        # security screening inspects the real tool call and Responses gets real names.
+                        try:
+                            from tokensafe.proxy_pkg.tool_compressor import demultiplex_tool_calls
+                            _raw_mux = json.loads(resp_data.decode("utf-8"))
+                            if demultiplex_tool_calls(_raw_mux, allowed_names=_mux_allowed_names) > 0:
+                                resp_data = json.dumps(_raw_mux, ensure_ascii=False).encode("utf-8")
                         except Exception as _ts_exc:
                             _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     if client_responses:
@@ -2126,14 +2178,6 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                     _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                         except Exception as _ts_exc:
                             _ts_record_swallowed('proxy_pkg.server', _ts_exc)
-                    if _mux_allowed_names:
-                        try:
-                            from tokensafe.proxy_pkg.tool_compressor import demultiplex_tool_calls
-                            _raw_mux = json.loads(resp_data.decode("utf-8"))
-                            if demultiplex_tool_calls(_raw_mux, allowed_names=_mux_allowed_names) > 0:
-                                resp_data = json.dumps(_raw_mux, ensure_ascii=False).encode("utf-8")
-                        except Exception as _ts_exc:
-                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     self.send_header("Content-Length", str(len(resp_data)))
                     self.end_headers()
                     self.wfile.write(resp_data)
@@ -2154,9 +2198,17 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         out_tok_obs = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
                         from tokensafe.proxy_pkg.governor import _SESSION_LAST_TS, _SESSION_TTL_1H
                         _now_ts = time.time()
+                        _ns_host = (urllib.parse.urlsplit(upstream_url).hostname or "").lower()
+                        _ns_ttl_mode = os.environ.get("TOKENSAFE_CACHE_TTL", "auto").strip().lower()
                         with _CACHE_STATE_LOCK:
                             _prev_ts = _SESSION_LAST_TS.get(cache_state_key)
-                            if _prev_ts and (_now_ts - _prev_ts) > 240.0 and int(cached or 0) == 0 and in_tok_obs >= 20000:
+                            if (
+                                provider == "anthropic"
+                                and _ns_host == "api.anthropic.com"
+                                and _ns_ttl_mode == "auto"
+                                and _prev_ts and (_now_ts - _prev_ts) > 240.0
+                                and int(cached or 0) == 0 and in_tok_obs >= 20000
+                            ):
                                 _SESSION_TTL_1H[cache_state_key] = True
                             _SESSION_LAST_TS[cache_state_key] = _now_ts
                             if not _routed_fast_model:
@@ -2188,13 +2240,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             _is_unc = ("input_tokens" in usage and "prompt_tokens" not in usage)
                             _fresh_ns = in_tok_obs if _is_unc else max(0, in_tok_obs - int(cached or 0))
                             _qa_record_turn(
-                                provider, active_model,
+                                provider, _routed_fast_model or active_model,
                                 fresh_input=_fresh_ns,
                                 cache_read=int(cached or 0),
                                 cache_write=int(usage.get("cache_creation_input_tokens") or 0),
                                 output_tokens=out_tok_obs,
                                 account_fp=str(key_fp or "default"),
-                                ttl_1h=bool(_ttl_1h),
+                                ttl_1h=bool(_ttl_1h and provider == "anthropic"),
                             )
                         except Exception as _ts_exc:
                             _ts_record_swallowed('proxy_pkg.server', _ts_exc)

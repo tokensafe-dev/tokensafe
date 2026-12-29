@@ -78,11 +78,12 @@ def outline_python_class(
                 out.extend(lines[s_ln - 1 : e_ln])
             else:
                 sig_line = lines[s_ln - 1].rstrip()
-                # Handle multi-line signature cleanly up to '):'
-                if ":" not in sig_line:
-                    for j in range(s_ln, min(e_ln, s_ln + 6)):
+                # Track paren balance so type-annotation colons inside `def f(x: int,`
+                # do not stop collection early.
+                if not (sig_line.rstrip().endswith(":") and sig_line.count("(") <= sig_line.count(")")):
+                    for j in range(s_ln, min(e_ln, s_ln + 8)):
                         sig_line += " " + lines[j].strip()
-                        if "):" in sig_line or sig_line.rstrip().endswith(":"):
+                        if sig_line.rstrip().endswith(":") and sig_line.count("(") <= sig_line.count(")"):
                             break
                 out.append(f"    {sig_line.strip()}  # [L{s_ln}-L{e_ln}, {e_ln - s_ln + 1} lines]")
         elif isinstance(stmt, (ast.AnnAssign, ast.Assign)):

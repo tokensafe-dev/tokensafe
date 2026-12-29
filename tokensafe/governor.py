@@ -68,9 +68,16 @@ class ContextGovernor:
                 "current_tokens": initial_tokens,
             }
         sys_offset = 1 if messages[0].get("role") in ("system", "developer") else 0
-        raw_cut = max(sys_offset + 1, len(messages) - max(2, int(keep_recent)))
-        while raw_cut > sys_offset + 1 and cls._starts_with_tool_result(messages[raw_cut]):
+        raw_cut = max(sys_offset, len(messages) - max(2, int(keep_recent)))
+        while raw_cut > sys_offset and cls._starts_with_tool_result(messages[raw_cut]):
             raw_cut -= 1
+        if raw_cut <= sys_offset or cls._starts_with_tool_result(messages[raw_cut]):
+            return messages, {
+                "applied": False,
+                "saved_tokens": 0,
+                "initial_tokens": initial_tokens,
+                "current_tokens": initial_tokens,
+            }
         max_budget = cls.resolve_epoch_limit(model=model, gear=gear)
         consolidated = cls._consolidate_middle_turns(
             [dict(m) for m in messages],
@@ -608,11 +615,12 @@ class ContextGovernor:
     _EPOCHS: "Dict[str, Dict[str, Any]]" = {}
     _EPOCHS_MAX = 32
     _EPOCHS_LOADED = False
+    _EPOCHS_LOCK = __import__("threading").Lock()
 
     @staticmethod
     def _epochs_path() -> str:
         try:
-            from tokensafe.config import resolve_data_dir
+            from tokensafe.paths import resolve_data_dir
 
             base = resolve_data_dir()
         except Exception:
@@ -639,12 +647,12 @@ class ContextGovernor:
     @classmethod
     def _persist_epochs(cls) -> None:
         try:
+            from tokensafe.atomic_io import write_text_atomic
+            with cls._EPOCHS_LOCK:
+                snapshot = dict(cls._EPOCHS)
             path = cls._epochs_path()
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(cls._EPOCHS, fh, ensure_ascii=False)
-            os.replace(tmp, path)
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            write_text_atomic(path, json.dumps(snapshot, ensure_ascii=False), fsync=False)
         except Exception:
             return
 

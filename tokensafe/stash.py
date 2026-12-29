@@ -94,7 +94,8 @@ def stash_block(content: str, source: str = "tool") -> Tuple[str, str]:
                 "content": content,
             }
             tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            _fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(_fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
             os.replace(tmp_path, path)
 

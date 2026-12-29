@@ -76,6 +76,14 @@ def _read_git_head(root: str) -> str:
     cur = os.path.realpath(os.path.abspath(root))
     for _ in range(5):
         git_dir = os.path.join(cur, ".git")
+        if os.path.isfile(git_dir):
+            try:
+                with open(git_dir, "r", encoding="utf-8", errors="replace") as gf:
+                    ptr = gf.readline().strip()
+                if ptr.startswith("gitdir:"):
+                    git_dir = os.path.abspath(os.path.join(cur, ptr.split(":", 1)[1].strip()))
+            except OSError:
+                return ""
         head_file = os.path.join(git_dir, "HEAD")
         if os.path.isfile(head_file):
             try:
@@ -760,7 +768,11 @@ def build_subagent_capsule(root: str, session_id: str = "", max_tokens: int = 60
             latest = (hdata.get("handoffs") or [None])[0]
             if isinstance(latest, dict):
                 capsule["edited_files"] = list(latest.get("files_edited") or [])[:8]
-                capsule["open_errors"] = [_clip(e, 140) for e in (latest.get("open_todos") or latest.get("errors") or [])[:3]]
+                _raw_errs = latest.get("open_todos") or latest.get("errors") or []
+                capsule["open_errors"] = [
+                    _clip(e.get("text") if isinstance(e, dict) else e, 140)
+                    for e in _raw_errs[:3]
+                ]
         except Exception:
             pass
     try:
@@ -770,7 +782,8 @@ def build_subagent_capsule(root: str, session_id: str = "", max_tokens: int = 60
         for path, meta in fs.items():
             if not isinstance(meta, dict):
                 continue
-            if norm_root and not str(path).startswith(norm_root):
+            _nr_prefix = norm_root.rstrip(os.sep) + os.sep if norm_root else ""
+            if _nr_prefix and not (str(path) == norm_root or str(path).startswith(_nr_prefix)):
                 continue
             items.append((float(meta.get("ts") or 0), os.path.relpath(path, norm_root) if norm_root else path, str(meta.get("sha") or "")[:12]))
         items.sort(reverse=True)
@@ -786,6 +799,8 @@ def build_subagent_capsule(root: str, session_id: str = "", max_tokens: int = 60
             capsule["decisions"].pop()
         elif capsule["open_errors"]:
             capsule["open_errors"].pop()
+        elif len(capsule["edited_files"]) > 1:
+            capsule["edited_files"].pop()
         else:
             break
     return capsule

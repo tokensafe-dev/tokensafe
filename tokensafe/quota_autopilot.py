@@ -231,7 +231,7 @@ def compute_wqu(
     )
     if norm_p == "zai":
         is_peak = is_zai_peak_hour() if peak is None else bool(peak)
-        raw *= 2.0 if is_peak else 0.5
+        raw *= 1.0 if is_peak else 0.5
     return round(raw, 2)
 
 
@@ -262,9 +262,10 @@ def _prune_events(events: List[Any], now: float) -> List[List[Any]]:
                 wqu = float(ev[1])
             except (TypeError, ValueError):
                 continue
-            if ts >= cutoff and wqu >= 0:
+            if cutoff <= ts <= now + 60.0 and wqu >= 0:
                 kept.append([ts, wqu])
     if len(kept) > MAX_EVENTS_PER_BUCKET:
+        kept.sort(key=lambda e: e[0])
         kept = kept[-MAX_EVENTS_PER_BUCKET:]
     return kept
 
@@ -283,7 +284,7 @@ def _with_state_lock(write: bool, fn: Any) -> Any:
     try:
         state = _load_state(path)
         res = fn(state)
-        if write:
+        if write and lk:
             try:
                 write_text_atomic(path, json.dumps(state, ensure_ascii=False), fsync=False)
             except Exception as exc:
@@ -333,7 +334,8 @@ def record_turn(
 
     _with_state_lock(True, _mutate)
     with _MEM_LOCK:
-        _CACHED_DECISION.pop(bkey, None)
+        for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p")]:
+            _CACHED_DECISION.pop(_k, None)
     return wqu
 
 
@@ -373,7 +375,13 @@ def record_rate_limit_signal(
         or "week" in (body_text or "").lower()
         or "7d" in (body_text or "").lower()
     )
-    is_5h = not is_weekly or "5h" in (body_text or "").lower() or "1308" in (body_text or "")
+    _body_low = (body_text or "").lower()
+    is_5h = (
+        "5h" in _body_low
+        or "5-hour" in _body_low
+        or "1308" in _body_low
+        or (not is_weekly and retry_after is not None and retry_after >= 300.0)
+    )
 
     def _mutate(state: Dict[str, Any]) -> Dict[str, Any]:
         bucket = state["buckets"].setdefault(bkey, {"events": []})
@@ -413,7 +421,8 @@ def record_rate_limit_signal(
 
     res = _with_state_lock(True, _mutate)
     with _MEM_LOCK:
-        _CACHED_DECISION.pop(bkey, None)
+        for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p")]:
+            _CACHED_DECISION.pop(_k, None)
     return res
 
 
@@ -456,7 +465,8 @@ def set_budget(
 
     res = _with_state_lock(True, _mutate)
     with _MEM_LOCK:
-        _CACHED_DECISION.pop(bkey, None)
+        for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p")]:
+            _CACHED_DECISION.pop(_k, None)
     return {"bucket": bkey, "override": res}
 
 
@@ -505,9 +515,10 @@ def evaluate_autopilot(
     norm_p = normalize_provider(provider, model)
     bkey = _bucket_key(norm_p, account_fp)
     ts = float(now if now is not None else time.time())
+    _ck = f"{bkey}:p{max(1, int(parallel_sessions or 1))}"
     if use_cache and now is None:
         with _MEM_LOCK:
-            cached = _CACHED_DECISION.get(bkey)
+            cached = _CACHED_DECISION.get(_ck)
             if cached and (ts - cached[0]) < _DECISION_CACHE_TTL_S:
                 return cached[1]
 
@@ -542,8 +553,9 @@ def evaluate_autopilot(
         plan = infer_plan(norm_p, model)
     preset_5h, preset_7d = PLAN_PRESETS.get(plan, PLAN_PRESETS["custom"])
     calibrated = bool(bucket.get("calibrated_5h_wqu") or bucket.get("calibrated_7d_wqu"))
-    b5 = float(ov.get("budget_5h_wqu") or bucket.get("calibrated_5h_wqu") or preset_5h)
-    b7 = float(ov.get("budget_7d_wqu") or bucket.get("calibrated_7d_wqu") or preset_7d)
+    _has_explicit_plan = bool(ov.get("plan") and ov.get("plan") in PLAN_PRESETS and ov.get("plan") != "auto")
+    b5 = float(ov.get("budget_5h_wqu") or (preset_5h if _has_explicit_plan else (bucket.get("calibrated_5h_wqu") or preset_5h)))
+    b7 = float(ov.get("budget_7d_wqu") or (preset_7d if _has_explicit_plan else (bucket.get("calibrated_7d_wqu") or preset_7d)))
     b5 = max(1.0, b5)
     b7 = max(1.0, b7)
 
@@ -583,7 +595,8 @@ def evaluate_autopilot(
     else:
         gear = 0
 
-    peak_active = norm_p == "zai" and is_zai_peak_hour()
+    import datetime as _dt
+    peak_active = norm_p == "zai" and is_zai_peak_hour(_dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc))
     if peak_active and u5 >= 0.35 and gear < 3:
         gear += 1
 
@@ -621,7 +634,9 @@ def evaluate_autopilot(
     )
     if use_cache and now is None:
         with _MEM_LOCK:
-            _CACHED_DECISION[bkey] = (ts, decision)
+            if len(_CACHED_DECISION) >= 256:
+                _CACHED_DECISION.clear()
+            _CACHED_DECISION[_ck] = (ts, decision)
     return decision
 
 

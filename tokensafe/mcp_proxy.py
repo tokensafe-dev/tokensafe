@@ -46,8 +46,18 @@ COMPACT_PROFILE_TOOLS = frozenset({
 
 def _looks_like_tokensafe(cmd: List[str]) -> bool:
     """Only our own server may have its tools/list filtered."""
-    joined = " ".join(str(part) for part in cmd).lower()
-    return "tokensafe" in joined or "mcp_server.py" in joined
+    parts = [str(p).lower().replace("\\", "/") for p in cmd if str(p).strip()]
+    if not parts:
+        return False
+    exe = os.path.basename(parts[0])
+    if exe in ("tokensafe", "tokensafe.exe", "tokensafe-mcp", "tokensafe-mcp.exe"):
+        return True
+    for idx, p in enumerate(parts):
+        if p.endswith("/tokensafe/mcp_server.py") or p == "mcp_server.py" and idx == 1:
+            return True
+        if p == "-m" and idx + 1 < len(parts) and parts[idx + 1] in ("tokensafe", "tokensafe.mcp_server"):
+            return True
+    return False
 
 
 def _filter_tools_list(tools: List[Any], profile: str) -> List[Any]:
@@ -332,7 +342,18 @@ def run_proxy(target_cmd: List[str]):
     except Exception as _ts_exc:
         _ts_record_swallowed('mcp_proxy', _ts_exc)
     finally:
-        proc.wait()
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
         sys.exit(proc.returncode or 0)
 
 

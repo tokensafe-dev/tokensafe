@@ -728,6 +728,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     _af_abs = [p if os.path.isabs(p) else os.path.join(cwd or "", p) for p in _af_paths]
                     if _af_abs:
                         res["autofix"] = run_safe_autofix(_af_abs, cwd=cwd or "")
+                        _af_fixed = set(res["autofix"].get("fixed") or [])
                 except Exception as _ts_exc:
                     _ts_record_swallowed("mcp.edit_tools", _ts_exc)
             # A write invalidates the windows it touched; the conservative
@@ -751,7 +752,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 _path = str(_info.get("path") or "")
                 if _path:
                     _abs_path = fget("os", os).path.join(cwd, _path)
-                    fget("_invalidate_read_windows", _invalidate_read_windows)(_abs_path, _ranges)
+                    _af_touched = bool(res.get("autofix") and os.path.basename(_abs_path) in (res["autofix"].get("fixed") or ()))
+                    fget("_invalidate_read_windows", _invalidate_read_windows)(_abs_path, [] if _af_touched else _ranges)
                     # Our own write is the newest "seen" state: without this the
                     # next native Edit on the same file asks "changed on disk"
                     # even though the model itself just wrote it (PostToolUse
@@ -771,12 +773,18 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         if _st.st_size <= 128 * 1024:
                             with open(_abs_path, "r", encoding="utf-8", errors="replace") as _fh:
                                 _new_text = _fh.read()
+                            import hashlib as _hl
+                            _post_sha = (
+                                _hl.sha256(_new_text.encode("utf-8", errors="replace")).hexdigest()[:12]
+                                if _af_touched
+                                else str(_info.get("version") or "")
+                            )
                             _store_baseline(
                                 fget("_delivered_session_id", _delivered_session_id)(),
                                 _abs_path,
                                 _new_text,
                                 mtime_ns=_st.st_mtime_ns,
-                                sha256=str(_info.get("version") or ""),
+                                sha256=_post_sha,
                                 tracker=fget("_get_safe_tracker", _get_safe_tracker)(),
                             )
                     except Exception as _ts_exc:

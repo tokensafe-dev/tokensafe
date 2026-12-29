@@ -12,7 +12,7 @@ from tokensafe.stash import stash_block
 from tokensafe.tokenizer import count_tokens
 
 _TF_HEADER_RE = re.compile(r"Terraform will perform the following actions:|Plan:\s+\d+\s+to add", re.MULTILINE)
-_TF_RES_RE = re.compile(r"^\s*#\s+(\S+)\s+will be\s+(.+)$", re.MULTILINE)
+_TF_RES_RE = re.compile(r"^\s*#\s+(\S+)\s+(?:will be|must be|has changed)\s*(.*)$", re.MULTILINE)
 _TF_PLAN_RE = re.compile(r"Plan:\s+\d+\s+to add,\s+\d+\s+to change,\s+\d+\s+to destroy\.?")
 _SQL_BORDER_RE = re.compile(r"^\s*[|+][-+|]+[|+]\s*$", re.MULTILINE)
 _K8S_RE = re.compile(r"(?m)^(?:apiVersion:\s+\S+|kind:\s+(?:Deployment|Pod|Service|ConfigMap|StatefulSet|Ingress))\s*$")
@@ -54,18 +54,25 @@ class StructuredDataReducer:
     def reduce_terraform_plan(cls, text: str) -> Tuple[str, bool]:
         if not _TF_HEADER_RE.search(text[:4000]):
             return text, False
+        if re.search(r"(?m)^(?:│\s*)?Error:", text):
+            return text, False
         resources = _TF_RES_RE.findall(text)
         plan_m = _TF_PLAN_RE.search(text)
         if not resources and not plan_m:
             return text, False
+        # Prioritize destructive/replacement actions so they are never hidden past cap.
+        resources_sorted = sorted(
+            resources,
+            key=lambda r: 0 if any(k in r[1].lower() for k in ("destroy", "replace")) else 1,
+        )
         _h, marker = stash_block(text, source="terraform_plan")
         out_lines = ["[Terraform Plan Digest]"]
         if plan_m:
             out_lines.append(plan_m.group(0))
-        for res_name, action in resources[:30]:
-            out_lines.append(f"  • {res_name}: {action}")
-        if len(resources) > 30:
-            out_lines.append(f"  ... (+{len(resources) - 30} more resource(s))")
+        for res_name, action in resources_sorted[:30]:
+            out_lines.append(f"  • {res_name}: {action or 'changed'}")
+        if len(resources_sorted) > 30:
+            out_lines.append(f"  ... (+{len(resources_sorted) - 30} more resource(s))")
         out_lines.append(marker)
         out = "\n".join(out_lines)
         return (out, True) if count_tokens(out) < count_tokens(text) * 0.75 else (text, False)
@@ -92,13 +99,21 @@ class StructuredDataReducer:
                 digests.append("  • " + " ".join(parts))
         if not digests:
             return text, False
+        if re.search(r"(?i)\b(?:CrashLoopBackOff|ImagePullBackOff|ErrImagePull|OOMKilled|Failed|Error:)\b", text):
+            return text, False
         _h, marker = stash_block(text, source="k8s_yaml")
-        out = "\n".join([f"[K8s Manifest Digest: {len(digests)} resource(s)]"] + digests[:40] + [marker])
+        tail_more = [f"  ... (+{len(digests) - 40} more resource(s))"] if len(digests) > 40 else []
+        out = "\n".join([f"[K8s Manifest Digest: {len(digests)} resource(s)]"] + digests[:40] + tail_more + [marker])
         return (out, True) if count_tokens(out) < count_tokens(text) * 0.65 else (text, False)
 
     @classmethod
     def reduce_graphql_sdl(cls, text: str) -> Tuple[str, bool]:
         if len(text) < 2000:
+            return text, False
+        # Guard against misclassifying TypeScript/Java/C#/Go/Swift source files as GraphQL SDL.
+        if re.search(r"(?m)^\s*(?:import\s+|export\s+|package\s+|using\s+|class\s+|def\s+|func\s+|function\s+|const\s+|let\s+|var\s+)", text[:4000]):
+            return text, False
+        if not re.search(r"(?m)^\s*(?:type\s+(?:Query|Mutation|Subscription)\b|scalar\s+[A-Z]|schema\s*\{|directive\s+@|input\s+[A-Z])", text):
             return text, False
         matches = list(_GQL_RE.finditer(text))
         if len(matches) < 5:

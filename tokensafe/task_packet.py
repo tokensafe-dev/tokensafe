@@ -23,9 +23,11 @@ def _extract_task_keywords(task: str) -> List[str]:
     }
     toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", task or "")
     out: List[str] = []
+    seen: set[str] = set()
     for t in toks:
         tl = t.lower()
-        if tl not in stop and tl not in out:
+        if tl not in stop and tl not in seen:
+            seen.add(tl)
             out.append(t)
         if len(out) >= 6:
             break
@@ -71,7 +73,10 @@ def compile_task_packet(
         try:
             proc = subprocess.run(
                 ["git", "-C", root, "log", "-n", "2", "--oneline", "--", *files[:3]],
-                capture_output=True, text=True, timeout=1.5,
+                check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+                timeout=1.5,
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 sections.append("// Recent git:\n" + proc.stdout.strip()[:300])
@@ -84,12 +89,14 @@ def compile_task_packet(
         sections.append(body)
 
     text = "\n\n".join(sections)
+    _trimmed = False
     if count_tokens(text) > max_tokens:
         ratio = max_tokens / max(1, count_tokens(text))
         cut = max(400, int(len(text) * ratio * 0.92))
         from tokensafe.stash import stash_block
         _, marker = stash_block(text, source="task_packet")
         text = text[:cut].rstrip() + f"\n... [trimmed to {max_tokens} tok budget]\n{marker}"
+        _trimmed = True
 
     return {
         "found": bool(res.get("found")),
@@ -98,5 +105,5 @@ def compile_task_packet(
         "symbols": list(res.get("symbols") or []),
         "text": text,
         "tokens": count_tokens(text),
-        "delivered_windows": list(res.get("delivered_windows") or []),
+        "delivered_windows": [] if _trimmed else list(res.get("delivered_windows") or []),
     }

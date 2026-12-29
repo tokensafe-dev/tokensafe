@@ -32,7 +32,8 @@ def run_safe_autofix(edited_paths: List[str], *, cwd: str = "") -> Dict[str, Lis
     if py_files and shutil.which("ruff"):
         try:
             proc = subprocess.run(
-                ["ruff", "check", "--fix", "--select", "I,F401", "--quiet", *py_files],
+                ["ruff", "check", "--fix", "--select", "I,F401", "--quiet", "--", *py_files],
+                check=False,
                 cwd=cwd or None,
                 capture_output=True,
                 text=True,
@@ -48,7 +49,8 @@ def run_safe_autofix(edited_paths: List[str], *, cwd: str = "") -> Dict[str, Lis
     if go_files and shutil.which("gofmt"):
         try:
             proc = subprocess.run(
-                ["gofmt", "-w", *go_files],
+                ["gofmt", "-w", "--", *go_files],
+                check=False,
                 cwd=cwd or None,
                 capture_output=True,
                 text=True,
@@ -56,6 +58,8 @@ def run_safe_autofix(edited_paths: List[str], *, cwd: str = "") -> Dict[str, Lis
             )
             if proc.returncode == 0:
                 fixed.extend(os.path.basename(p) for p in go_files)
+            else:
+                skipped.extend(os.path.basename(p) for p in go_files)
         except Exception:
             skipped.extend(os.path.basename(p) for p in go_files)
 

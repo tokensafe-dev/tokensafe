@@ -79,13 +79,11 @@ def _image_read_policy(path: str, session_id: str = "") -> tuple:
         os.makedirs(os.path.dirname(state_path), exist_ok=True)
         lock_path = state_path + ".lock"
         with ExitStack() as stack:
-            try:
-                import fcntl  # type: ignore
-
-                lock_fh = stack.enter_context(open(lock_path, "a+", encoding="utf-8"))
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-            except ImportError:
-                pass
+            from tokensafe.bounded_flock import lock_file as _lf_lock, unlock_file as _lf_unlock
+            lock_fh = stack.enter_context(open(lock_path, "a+b"))
+            _lk = _lf_lock(lock_fh, 2.0)
+            if _lk:
+                stack.callback(_lf_unlock, lock_fh, _lk)
             state = _read_image_reads_state(state_path)
             key = f"{session_id}::{os.path.realpath(path)}"
             count = int(state.get(key) or 0)

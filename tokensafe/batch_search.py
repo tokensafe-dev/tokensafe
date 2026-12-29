@@ -614,7 +614,8 @@ def _rg_group_key(query_dict: Any, cwd: str) -> Optional[Tuple[Any, ...]]:
     if (
         (not path_filter or str(path_filter) in ("", "."))
         and q_scope not in ("", "all", "code", "config", "ext", "subfolder")
-        and "*" not in q_scope and "?" not in q_scope and not q_scope.startswith(".")
+        and "*" not in q_scope and "?" not in q_scope
+        and (q_scope in (".", "./") or "/" in q_scope or "\\" in q_scope or not q_scope.startswith("."))
         and f".{q_scope}" not in CODE_EXTENSIONS
         and os.path.isdir(os.path.normpath(os.path.join(cwd, raw_scope)))
     ):
@@ -944,7 +945,8 @@ def _execute_single_query(
     if (
         (not path_filter or str(path_filter) in ("", "."))
         and scope not in ("", "all", "code", "config", "ext", "subfolder")
-        and "*" not in scope and "?" not in scope and not scope.startswith(".")
+        and "*" not in scope and "?" not in scope
+        and (scope in (".", "./") or "/" in scope or "\\" in scope or not scope.startswith("."))
         and f".{scope}" not in CODE_EXTENSIONS
         and os.path.isdir(os.path.normpath(os.path.join(cwd, str(query_dict.get("scope") or ""))))
     ):

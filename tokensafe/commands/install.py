@@ -24,12 +24,7 @@ def _run_config_command(args: List[str]) -> None:
 
     if sub in ("show", "list"):
         raw, overrides = config_store.effective_config()
-        effective = {
-            "mcp_enforcement": str(raw.get("mcp_enforcement") or ""),
-            "verify_default": str(raw.get("verify_default") or ""),
-            "history_fold_min_pct": str(raw.get("history_fold_min_pct") or ""),
-            "telemetry_disabled": raw.get("telemetry_disabled"),
-        }
+        effective = {k: raw.get(k) for k in config_store.CONFIG_KEYS}
         if as_json:
             print(json.dumps({
                 "path": config_store.config_path(),

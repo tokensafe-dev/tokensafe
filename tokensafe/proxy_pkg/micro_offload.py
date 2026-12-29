@@ -65,15 +65,54 @@ def local_slm_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _slm_opener():
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+_SLM_OPENER = _slm_opener()
+
+
+def _validate_slm_base_url(raw: str) -> str:
+    raw = str(raw or "").strip()
+    if not raw:
+        return ""
+    import ipaddress
+    import urllib.parse
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return ""
+    host = parsed.hostname.lower().strip("[]")
+    allow_remote = os.environ.get("TOKENSAFE_ALLOW_REMOTE_SLM", "").strip().lower() in ("1", "true", "yes", "on")
+    if not allow_remote:
+        is_loop = host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
+        if not is_loop:
+            try:
+                is_loop = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_loop = False
+        if not is_loop:
+            return ""
+    path = parsed.path.rstrip("/")
+    for suffix in ("/chat/completions", "/completions", "/models"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
+    if not path:
+        path = "/v1"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", "")).rstrip("/")
+
+
 def _configured_local_slm_url() -> str:
     env_url = os.environ.get("TOKENSAFE_LOCAL_SLM_URL", "").strip()
     if env_url:
-        return env_url.rstrip("/")
+        return _validate_slm_base_url(env_url)
     try:
         from tokensafe.config_store import read_config
         cfg_url = str(read_config().get("local_slm_url") or "").strip()
         if cfg_url:
-            return cfg_url.rstrip("/")
+            return _validate_slm_base_url(cfg_url)
     except Exception as exc:
         _ts_record_swallowed("proxy_pkg.micro_offload", exc)
     return ""
@@ -122,8 +161,7 @@ def discover_local_slm(*, force: bool = False) -> Optional[Dict[str, str]]:
     candidates: List[Tuple[str, str]] = []
     explicit = _configured_local_slm_url()
     if explicit:
-        base = explicit if explicit.endswith("/v1") else f"{explicit}/v1"
-        candidates.append(("custom", base))
+        candidates.append(("custom", explicit))
     candidates.extend(LOCAL_SLM_ENDPOINTS)
 
     found: Optional[Dict[str, str]] = None
@@ -131,7 +169,7 @@ def discover_local_slm(*, force: bool = False) -> Optional[Dict[str, str]]:
         url = f"{base_url}/models"
         try:
             req = urllib.request.Request(url, headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=_PROBE_TIMEOUT_S) as resp:
+            with _SLM_OPENER.open(req, timeout=_PROBE_TIMEOUT_S) as resp:
                 if getattr(resp, "status", 200) != 200:
                     continue
                 body = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -203,15 +241,15 @@ def classify_offload_eligibility(
     is_sec = bool(_SECURITY_CRITICAL_RE.search(user_txt))
     readonly_tools = _only_readonly_tools(payload.get("tools"))
 
-    # Reserve Shield (Gear 3): preserve final 10% frontier quota for everything non-security.
-    if eff_gear >= 3 and not is_sec:
-        return {"eligible": True, "reason": "reserve_shield", "tier_pref": "local_first"}
-    # Never offload errors/security/deep architecture in Gear 0..2.
-    if has_err:
-        return {"eligible": False, "reason": "tool_error"}
+    # Never offload security-critical turns or active tool errors to tiny micro-context.
     if is_sec:
         return {"eligible": False, "reason": "security_critical"}
-    if is_deep and eff_gear < 2:
+    if has_err:
+        return {"eligible": False, "reason": "tool_error"}
+    # Reserve Shield (Gear 3): preserve final 10% frontier quota for everything non-security/non-error.
+    if eff_gear >= 3:
+        return {"eligible": True, "reason": "reserve_shield", "tier_pref": "local_first"}
+    if is_deep:
         return {"eligible": False, "reason": "deep_reasoning"}
     # Gear 2 (Endurance): offload clean tool continuations & short routine turns.
     if eff_gear >= 2 and (last_role == "tool" or readonly_tools or len(user_txt) < 500):
@@ -295,15 +333,32 @@ def build_micro_context(
         ledger_lines.append("User goal: " + user_goal)
     micro_msgs: List[Dict[str, Any]] = [{"role": "system", "content": "\n".join(ledger_lines)}]
 
-    # Keep trailing 1-3 messages preserving tool_call -> tool pairing.
-    tail = [dict(m) for m in messages[-3:] if isinstance(m, dict) and m.get("role") != "system"]
-    if not tail and messages:
-        tail = [dict(messages[-1])]
+    # Keep trailing messages while preserving complete assistant(tool_calls) -> tool siblings.
+    non_sys = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
+    cut = max(0, len(non_sys) - 3)
+    while cut > 0 and non_sys[cut].get("role") == "tool":
+        cut -= 1
+    tail = [dict(m) for m in non_sys[cut:]]
+    # Drop any still-orphaned leading tool messages (no preceding assistant tool_calls).
+    while tail and tail[0].get("role") == "tool":
+        tail.pop(0)
+    if not tail and non_sys:
+        tail = [dict(non_sys[-1])]
     per_msg_budget = max(400, (max_tokens - 600) // max(1, len(tail)))
     for m in tail:
-        txt = _text_of_message(m)
-        if txt:
-            m["content"] = _clip_to_tokens(txt, per_msg_budget)
+        content = m.get("content")
+        if isinstance(content, str):
+            m["content"] = _clip_to_tokens(content, per_msg_budget)
+        elif isinstance(content, list):
+            new_blocks = []
+            for blk in content:
+                if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                    nb = dict(blk)
+                    nb["text"] = _clip_to_tokens(blk["text"], per_msg_budget)
+                    new_blocks.append(nb)
+                else:
+                    new_blocks.append(blk)
+            m["content"] = new_blocks
         micro_msgs.append(m)
 
     micro_payload: Dict[str, Any] = {
@@ -414,7 +469,7 @@ def call_local_slm_chat(
     timeout_s: float = 8.0,
 ) -> Optional[str]:
     """Send a compact chat completion request to a local OpenAI-compatible SLM."""
-    base_url = str(slm.get("base_url") or "").rstrip("/")
+    base_url = _validate_slm_base_url(str(slm.get("base_url") or ""))
     model = str(slm.get("model") or "")
     if not base_url or not model:
         return None
@@ -432,7 +487,7 @@ def call_local_slm_chat(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with _SLM_OPENER.open(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict):

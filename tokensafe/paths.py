@@ -128,13 +128,13 @@ def _migrate_into(target: str) -> None:
                                 dst_conn.close()
                                 src_conn.close()
                             os.replace(tmp_file, dst_file)
+                            continue
                         except Exception:
                             if os.path.exists(tmp_file):
                                 try:
                                     os.unlink(tmp_file)
                                 except OSError:
                                     pass
-                        continue
                     shutil.copy2(src_file, tmp_file)
                     os.replace(tmp_file, dst_file)
         with open(sentinel, "w", encoding="utf-8") as f:

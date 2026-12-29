@@ -76,7 +76,8 @@ class TestV6Sprint3(unittest.TestCase):
             # Full overlap [1..100] -> pointer hit!
             ptr = delta_read.subtract_covered_ranges("s1", p, full, 1, 100)
             self.assertEqual(ptr["kind"], "full_pointer")
-            # Post-edit small change -> compact unified delta!
+            # Post-edit small change -> compact unified delta (requires full prior coverage)!
+            delta_read.record_delivered_slice("s1", p, full, 1, len(lines))
             mod_lines = list(lines)
             mod_lines[50] = "line_51 = 9999"
             mod_full = "\n".join(mod_lines)

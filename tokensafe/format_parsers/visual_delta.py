@@ -97,12 +97,22 @@ def compute_visual_delta(
     # Optional Pillow pixel-exact diff + bounding-box crop.
     try:
         from PIL import Image, ImageChops  # type: ignore[import-not-found]
-        im_prev = Image.open(io.BytesIO(prev_bytes)).convert("RGB")
-        im_cur = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        with Image.open(io.BytesIO(prev_bytes)) as raw_prev, Image.open(io.BytesIO(image_bytes)) as raw_cur:
+            if (
+                getattr(raw_prev, "n_frames", 1) > 1
+                or getattr(raw_cur, "n_frames", 1) > 1
+                or raw_prev.mode in ("RGBA", "LA", "PA")
+                or raw_cur.mode in ("RGBA", "LA", "PA")
+            ):
+                raise ImportError("skip animated/alpha visual delta")
+            im_prev = raw_prev.convert("RGB")
+            im_cur = raw_cur.convert("RGB")
         if im_prev.size == im_cur.size and im_cur.size[0] > 0 and im_cur.size[1] > 0:
             diff = ImageChops.difference(im_prev, im_cur)
-            # Threshold subtle compression noise (<10) via point lookup.
-            mask = diff.convert("L").point(lambda v: 255 if v > 10 else 0)
+            # Check all RGB channels (luminance misses pure-blue edits).
+            r_b, g_b, b_b = diff.split()
+            ch_max = ImageChops.lighter(ImageChops.lighter(r_b, g_b), b_b)
+            mask = ch_max.point(lambda v: 255 if v > 10 else 0)
             bbox = mask.getbbox()
             if bbox is None:
                 return {

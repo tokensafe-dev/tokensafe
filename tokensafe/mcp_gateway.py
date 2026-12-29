@@ -205,7 +205,7 @@ class _ChildMCPClient:
             env=env,
             cwd=cwd,
         )
-        out_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        out_q: "queue.Queue[Optional[str]]" = queue.Queue(maxsize=1024)
         self._proc = proc
         self._stdout_q = out_q
         self._initialized = False
@@ -267,7 +267,7 @@ class _ChildMCPClient:
                 msg = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(msg, dict) and msg.get("id") == target_id:
+            if isinstance(msg, dict) and type(msg.get("id")) is int and msg.get("id") == target_id:
                 return msg
 
     def request(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -286,7 +286,11 @@ class _ChildMCPClient:
                         "clientInfo": {"name": "tokensafe-gateway", "version": "1.0.0"},
                     },
                 })
-                self._recv_id_locked(init_id)
+                init_resp = self._recv_id_locked(init_id)
+                if isinstance(init_resp, dict) and "error" in init_resp:
+                    err = init_resp["error"]
+                    emsg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RuntimeError(f"MCP child '{self.name}' initialize failed: {emsg}")
                 self._send_locked({"jsonrpc": "2.0", "method": "notifications/initialized"})
                 self._initialized = True
 
@@ -366,20 +370,7 @@ class MCPGateway:
         result = resp.get("result")
         if not isinstance(result, dict):
             return {"content": [{"type": "text", "text": str(result)}]}
-        content = result.get("content")
-        if isinstance(content, list):
-            compacted_blocks = []
-            for blk in content:
-                if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
-                    ftext, _did = fold_tool_text(blk["text"], tool_name=f"{server}__{tool}")
-                    nb = dict(blk)
-                    nb["text"] = ftext
-                    compacted_blocks.append(nb)
-                else:
-                    compacted_blocks.append(blk)
-            out = dict(result)
-            out["content"] = compacted_blocks
-            return out
+        # Folding happens once in MCPMultiplexer.call_tool (avoid double-folding stash anchors).
         return result
 
     def handle_jsonrpc(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -416,7 +407,10 @@ class MCPGateway:
             if tname == "mcp_discover":
                 q = str(args.get("query") or "")
                 srv = args.get("server")
-                lim = int(args.get("limit") or 5)
+                try:
+                    lim = int(args.get("limit") or 5)
+                except (TypeError, ValueError):
+                    lim = 5
                 found = self.mux.discover(q, server=srv, limit=lim)
                 return {
                     "jsonrpc": "2.0",
@@ -464,9 +458,14 @@ def _is_tokensafe_server(name: str, spec: Dict[str, Any]) -> bool:
     if name.lower() in _SKIP_SERVER_NAMES:
         return True
     cmd = str(spec.get("command") or "").lower()
-    args = " ".join(str(a) for a in (spec.get("args") or [])).lower()
-    if "tokensafe" in cmd and ("mcp" in args or "gateway" in args or "tokensafe-mcp" in cmd):
+    args_list = [str(a).lower() for a in (spec.get("args") or [])]
+    args = " ".join(args_list)
+    if "tokensafe-mcp" in cmd or ("tokensafe" in cmd and ("mcp" in args or "gateway" in args)):
         return True
+    if "-m" in args_list:
+        idx = args_list.index("-m")
+        if idx + 1 < len(args_list) and args_list[idx + 1] in ("tokensafe", "tokensafe.mcp_server", "tokensafe.mcp_gateway"):
+            return True
     return False
 
 
@@ -513,10 +512,15 @@ def wrap_client_config(
     }
     if not dry_run and migrated:
         backup_path = f"{config_path}.bak"
-        shutil.copy2(config_path, backup_path)
-        result["backup"] = backup_path
-        os.makedirs(os.path.dirname(gw_path), exist_ok=True)
-        write_text_atomic(gw_path, json.dumps({"servers": new_gw_servers}, ensure_ascii=False, indent=2))
+        if not os.path.islink(backup_path) and not os.path.isfile(backup_path):
+            shutil.copy2(config_path, backup_path)
+        result["backup"] = backup_path if os.path.isfile(backup_path) else ""
+        os.makedirs(os.path.dirname(gw_path) or ".", exist_ok=True)
+        _gw_tmp = f"{gw_path}.tmp.{os.getpid()}"
+        _gw_fd = os.open(_gw_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(_gw_fd, "w", encoding="utf-8") as _gw_fh:
+            _gw_fh.write(json.dumps({"servers": new_gw_servers}, ensure_ascii=False, indent=2))
+        os.replace(_gw_tmp, gw_path)
         new_cfg = dict(cfg)
         new_cfg["mcpServers"] = kept
         write_text_atomic(config_path, json.dumps(new_cfg, ensure_ascii=False, indent=2))
@@ -685,9 +689,10 @@ def restore_host_mcp_configs(
         if want_hosts and host.lower() not in want_hosts:
             continue
         for cfg_path in paths:
-            if cfg_path in seen_paths:
+            _real_cfg = os.path.realpath(cfg_path)
+            if _real_cfg in seen_paths:
                 continue
-            seen_paths.add(cfg_path)
+            seen_paths.add(_real_cfg)
             backup_p = _absorb_backup_path(cfg_path)
             if not os.path.isfile(backup_p):
                 alt = f"{cfg_path}.bak"

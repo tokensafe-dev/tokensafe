@@ -22,7 +22,6 @@ FULL_RULE_FINGERPRINT = "Zero Hardcoded Fallbacks"
 FULL_RULE_FINGERPRINTS = (
     "Zero Hardcoded Fallbacks",
     "TOKENSAFE GRAPH-FIRST PROTOCOL",
-    "no hardcoded fallbacks",
 )
 
 _AGENT_RULE_FILES = {

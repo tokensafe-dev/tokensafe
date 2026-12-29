@@ -334,6 +334,11 @@ def multiplex_wire_tools(
     for t in tools:
         if not isinstance(t, dict):
             continue
+        t_type = t.get("type")
+        if t_type not in (None, "function", "custom"):
+            # Built-in/server-side tools (e.g. web_search_20250305) must never be multiplexed.
+            kept.append(t)
+            continue
         tname = _tool_name(t)
         if not tname or tname in hot:
             kept.append(t)
@@ -409,9 +414,12 @@ def multiplex_wire_tools(
             },
         ]
 
+    # Preserve trailing cache_control breakpoint if the last original tool held one.
+    if tools and isinstance(tools[-1], dict) and "cache_control" in tools[-1] and meta_tools:
+        meta_tools[-1] = {**meta_tools[-1], "cache_control": tools[-1]["cache_control"]}
     candidate = kept + meta_tools
-    orig_tok = count_tokens(json.dumps(tools, sort_keys=True, ensure_ascii=False))
-    new_tok = count_tokens(json.dumps(candidate, sort_keys=True, ensure_ascii=False))
+    orig_tok = count_tokens(json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+    new_tok = count_tokens(json.dumps(candidate, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
     if new_tok >= orig_tok * 0.90:
         return tools, meta
 
@@ -433,8 +441,10 @@ def demultiplex_tool_calls(resp_json: Dict[str, Any], allowed_names: Optional[se
     """
     if not isinstance(resp_json, dict):
         return 0
+    if allowed_names is None:
+        return 0
     unwrapped = 0
-    allowed = set(allowed_names) if allowed_names is not None else None
+    allowed = set(allowed_names)
 
     # OpenAI chat completion shape: choices[].message.tool_calls[]
     for choice in resp_json.get("choices") or []:
@@ -457,8 +467,14 @@ def demultiplex_tool_calls(resp_json: Dict[str, Any], allowed_names: Optional[se
             if not isinstance(parsed, dict):
                 continue
             real_name = str(parsed.get("name") or "").strip()
-            real_args = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else {}
-            if not real_name or (allowed is not None and real_name not in allowed):
+            _raw_ra = parsed.get("arguments")
+            if isinstance(_raw_ra, str):
+                try:
+                    _raw_ra = json.loads(_raw_ra)
+                except ValueError:
+                    _raw_ra = {}
+            real_args = _raw_ra if isinstance(_raw_ra, dict) else {}
+            if not real_name or real_name not in allowed:
                 continue
             fn["name"] = real_name
             fn["arguments"] = json.dumps(real_args, ensure_ascii=False)
@@ -472,8 +488,14 @@ def demultiplex_tool_calls(resp_json: Dict[str, Any], allowed_names: Optional[se
         if not isinstance(inp, dict):
             continue
         real_name = str(inp.get("name") or "").strip()
-        real_args = inp.get("arguments") if isinstance(inp.get("arguments"), dict) else {}
-        if not real_name or (allowed is not None and real_name not in allowed):
+        _raw_ra = inp.get("arguments")
+        if isinstance(_raw_ra, str):
+            try:
+                _raw_ra = json.loads(_raw_ra)
+            except ValueError:
+                _raw_ra = {}
+        real_args = _raw_ra if isinstance(_raw_ra, dict) else {}
+        if not real_name or real_name not in allowed:
             continue
         blk["name"] = real_name
         blk["input"] = real_args

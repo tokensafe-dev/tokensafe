@@ -1420,29 +1420,44 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
     _force_full = bool(_args.get("force_full", False))
     _raw_p = str(_args.get("path") or "").strip()
     _raw_sym = str(_args.get("symbol") or _args.get("sym") or "").strip()
-    _root_pre = str(_args.get("root") or _args.get("cwd") or fget("_workspace_root", _workspace_root)() or "")
+    _active_ws = str(fget("_workspace_root", _workspace_root)() or "")
+    _root_pre = str(_args.get("root") or _args.get("cwd") or _active_ws or "")
     _abs_pre = (_raw_p if os.path.isabs(_raw_p) else os.path.join(_root_pre, _raw_p)) if (_raw_p and _root_pre) else ""
     _sid = str(fget("_mcp_session_id", _mcp_session_id)())
+    _is_partial_args = bool(
+        _raw_sym
+        or _args.get("endpoint")
+        or _args.get("start_line") is not None
+        or _args.get("end_line") is not None
+        or _args.get("keys")
+        or _args.get("dep_mode")
+        or _args.get("targets")
+    )
+    _pre_safe = False
+    if _abs_pre and os.path.isfile(_abs_pre):
+        try:
+            _allowed_pre = [r for r in (_active_ws, *known_roots()) if r]
+            _blocked_pre = _blocked_sensitive_read_path(_abs_pre, allowed_roots=_allowed_pre)
+            _pre_safe = (not _blocked_pre) and (os.path.getsize(_abs_pre) <= 262144)
+        except OSError:
+            _pre_safe = False
 
     # 1. Post-Edit Semantic Delta for whole-file re-reads (explicit start_line/end_line
     #    stays on `_handle_smart_read_file_core`'s battle-tested `_slice_coverage` paging/dedupe).
-    if _abs_pre and os.path.isfile(_abs_pre) and not _force_full and not _raw_sym and not _args.get("endpoint"):
+    if _pre_safe and not _force_full and not _is_partial_args:
         try:
-            _sl = _args.get("start_line")
-            _el = _args.get("end_line")
-            if _sl is None and _el is None:
-                with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
-                    _full_src = _fh.read()
-                from tokensafe import delta_read as _dr
-                _pdiff = _dr.compute_post_edit_delta(_sid, _abs_pre, _full_src)
-                if _pdiff:
-                    _dr.record_delivered_slice(_sid, _abs_pre, _full_src, 1, max(1, len(_full_src.splitlines())))
-                    return {"content": [{"type": "text", "text": _pdiff["text"]}]}
+            with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
+                _full_src = _fh.read()
+            from tokensafe import delta_read as _dr
+            _pdiff = _dr.compute_post_edit_delta(_sid, _abs_pre, _full_src)
+            if _pdiff:
+                _dr.record_delivered_slice(_sid, _abs_pre, _full_src, 1, max(1, len(_full_src.splitlines())))
+                return {"content": [{"type": "text", "text": _pdiff["text"]}]}
         except Exception as _ts_exc:
             _ts_record_swallowed("mcp.read_tools", _ts_exc)
 
     # 1.5 Cross-Agent Shared Working-Set Bus (sibling/subagent hit at identical SHA)
-    if _abs_pre and os.path.isfile(_abs_pre) and not _force_full and not _raw_sym and not _args.get("endpoint") and not _args.get("start_line"):
+    if _pre_safe and not _force_full and not _is_partial_args:
         try:
             from tokensafe import shared_workset as _sw
             _sib = _sw.lookup_sibling_fact(_root_pre, _abs_pre, session_id=_sid)
@@ -1452,7 +1467,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
             _ts_record_swallowed("mcp.read_tools", _ts_exc)
 
     # 2. Intra-Symbol L1 Class Outline for giant classes/structs/impls (>120 lines)
-    if _abs_pre and os.path.isfile(_abs_pre) and _raw_sym and "." not in _raw_sym and not _force_full and not _args.get("endpoint"):
+    if _pre_safe and _raw_sym and "." not in _raw_sym and not _force_full and not _args.get("endpoint"):
         try:
             from tokensafe.intra_symbol import outline_class_symbol
             with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
@@ -1479,21 +1494,31 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
     result = _handle_smart_read_file_core(name, args, tracker, quota, is_quota_exceeded)
 
     # Record delivered lines into delta_read snapshot cache for subsequent calls.
-    if _abs_pre and os.path.isfile(_abs_pre) and isinstance(result, dict) and not result.get("isError"):
+    if _pre_safe and isinstance(result, dict) and not result.get("isError"):
         try:
-            _sl = int(_args.get("start_line") or 1)
-            with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
-                _full_src = _fh.read()
-            _total_ln = max(1, len(_full_src.splitlines()))
-            _el = min(_total_ln, int(_args.get("end_line") or _total_ln))
-            if not _raw_sym:
+            _txt_pub = ""
+            if isinstance(result.get("content"), list) and result["content"]:
+                _txt_pub = str(result["content"][0].get("text") or "")
+            _is_folded_or_skel = (
+                not _txt_pub
+                or "[TOCP" in _txt_pub[:200]
+                or "[TokenSafe folded:" in _txt_pub
+                or "[TokenSafe: lines " in _txt_pub
+                or "Skeleton" in _txt_pub[:120]
+                or _txt_pub.startswith("// [TS:")
+            )
+            if not _raw_sym and not _is_folded_or_skel:
+                _sl = int(_args.get("start_line") if _args.get("start_line") is not None else 1)
+                with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
+                    _full_src = _fh.read()
+                _total_ln = max(1, len(_full_src.splitlines()))
+                _raw_el = _args.get("end_line")
+                _el = min(_total_ln, int(_raw_el) if _raw_el is not None else _total_ln)
                 from tokensafe import delta_read as _dr
                 _dr.record_delivered_slice(_sid, _abs_pre, _full_src, _sl, _el)
-            if _root_pre and isinstance(result.get("content"), list) and result["content"]:
+            if _root_pre and not _is_partial_args and not _is_folded_or_skel and len(_txt_pub) > 80:
                 from tokensafe import shared_workset as _sw
-                _txt_pub = str(result["content"][0].get("text") or "")
-                if _txt_pub and not _txt_pub.startswith("// [TS:") and len(_txt_pub) > 80:
-                    _sw.publish_fact(_root_pre, _abs_pre, session_id=_sid, digest=_txt_pub[:380])
+                _sw.publish_fact(_root_pre, _abs_pre, session_id=_sid, digest=_txt_pub[:380])
         except Exception as _ts_exc:
             _ts_record_swallowed("mcp.read_tools", _ts_exc)
     try:
@@ -2500,6 +2525,12 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
     # root (possibly another repo) and then the process cwd (`/` for a
     # GUI-spawned server), answering "File(s) not found: /pkg/x.py".
     explicit_root = args.get("root") or args.get("cwd")
+    if explicit_root:
+        _er = str(explicit_root).strip()
+        if not fget("os", os).path.isabs(_er) and active_ws and fget("os", os).path.isdir(fget("os", os).path.join(active_ws, _er)):
+            explicit_root = fget("os", os).path.abspath(fget("os", os).path.join(active_ws, _er))
+        elif not fget("os", os).path.isabs(_er):
+            explicit_root = None
     bundle_bases = [explicit_root, active_ws]
     by_file: Dict[str, List[str]] = {}
     unresolved: List[str] = []

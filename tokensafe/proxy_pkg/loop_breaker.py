@@ -219,19 +219,21 @@ def detect_and_nudge_loop(
             stats.update({"nudged": True, "kind": "repeated_error", "count": 3, "tool": ""})
             return messages, stats
 
-    # Check 3: Semantic edit-fail loop (3 edits to the same file with repeated errors)
+    # Check 3: Semantic edit-fail loop (3 recent edits to the same normalized file with real errors)
+    _edit_names = {"edit", "edit_file", "write", "write_file", "apply_edits", "patch", "str_replace", "str_replace_editor"}
     edit_targets: List[str] = []
-    for _idx, tname, targs in all_calls:
-        if any(m in (tname or "").lower() for m in ("edit", "write", "apply_edits", "patch")):
+    for _idx, tname, targs in all_calls[-6:]:
+        tn_low = (tname or "").lower().split("__")[-1].split(":")[-1]
+        if tn_low in _edit_names:
             if isinstance(targs, dict):
                 p = targs.get("path") or targs.get("file_path") or ""
                 if not p and isinstance(targs.get("edits"), list) and targs["edits"] and isinstance(targs["edits"][0], dict):
                     p = targs["edits"][0].get("path") or ""
                 if p:
-                    edit_targets.append(str(p))
-    if len(edit_targets) >= 3 and len(set(edit_targets[-3:])) == 1 and len(tool_items) >= 2:
-        err_sigs = [_error_signature_text(txt, is_error=is_err) for txt, is_err in tool_items[-2:]]
-        if err_sigs[0] and err_sigs[0] == err_sigs[1]:
+                    edit_targets.append(os.path.normcase(os.path.normpath(str(p))))
+    if len(edit_targets) >= 3 and len(set(edit_targets[-3:])) == 1 and len(tool_items) >= 3:
+        err_sigs = [s for s in (_error_signature_text(txt, is_error=is_err) for txt, is_err in tool_items[-3:]) if s]
+        if len(err_sigs) >= 2 and err_sigs[-1] and err_sigs[-2] == err_sigs[-1]:
             stuck_file = os.path.basename(edit_targets[-1])
             note = (
                 f"{LOOP_MARKER} semantic edit-fail loop on `{stuck_file}` (3× edits, same error) — "

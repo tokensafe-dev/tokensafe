@@ -35,7 +35,7 @@ class TestV6Sprint2(unittest.TestCase):
         self.assertGreater(w_gpt, 0)
         self.assertGreater(w_gem, 0)
         self.assertGreater(w_ds, 0)
-        self.assertAlmostEqual(w_zai_peak, w_zai_off * 4.0, places=1)
+        self.assertAlmostEqual(w_zai_peak, w_zai_off * 2.0, places=1)
         self.assertEqual(w_local, 0.0)
 
     def test_gear_transitions_and_self_calibration(self):

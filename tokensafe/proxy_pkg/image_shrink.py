@@ -68,13 +68,9 @@ def _shrink_data_uri(uri: str, max_edge: int) -> Optional[Dict[str, Any]]:
         return None
     if not raw:
         return None
-    try:
-        from tokensafe.format_parsers.visual_delta import compute_visual_delta
-        _vd = compute_visual_delta(raw, session_id=str(os.environ.get("TOKENSAFE_SESSION_ID") or "proxy"))
-        if _vd.get("cropped") and _vd.get("bytes"):
-            raw = _vd["bytes"]
-    except Exception as _ts_exc:
-        _ts_record_swallowed("proxy_pkg.image_shrink", _ts_exc)
+    # Note: do NOT run stateful visual_delta across replayed history messages here —
+    # mutating prior turns' images poisons cross-session caches, drops bbox notes,
+    # and breaks KV-cache prefixes.
     res = optimize_bytes(raw, max_edge=max_edge, mime=mime)
     if not (res.get("was_downscaled") or res.get("converted")):
         if not is_vision_mime(mime):

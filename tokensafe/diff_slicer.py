@@ -7,6 +7,8 @@ Optimizes git diff outputs and code diff streams before ingestion into agent con
 - Saves 40% to 80% tokens on large git operations
 """
 
+import os
+import os
 import re
 from typing import Tuple, List, Dict, Any, Optional
 from tokensafe.tokenizer import count_tokens
@@ -39,8 +41,11 @@ class DiffSlicer:
 
     @classmethod
     def _is_generated_file(cls, path: str, body_lines: List[str]) -> bool:
-        lp = path.lower()
-        if any(pat in lp for pat in cls.GENERATED_DIFF_PATTERNS):
+        lp = path.lower().replace("\\", "/")
+        if any(
+            (lp.endswith(pat) if pat.startswith((".", "_pb2")) else pat in lp)
+            for pat in cls.GENERATED_DIFF_PATTERNS
+        ):
             return True
         if lp.startswith(("dist/", "build/")):
             return True
@@ -55,17 +60,19 @@ class DiffSlicer:
 
     @staticmethod
     def _is_formatting_or_import_reorder_hunk(hunk_lines: List[str]) -> bool:
-        dels = [ln[1:].strip() for ln in hunk_lines if ln.startswith("-") and not ln.startswith("---")]
-        adds = [ln[1:].strip() for ln in hunk_lines if ln.startswith("+") and not ln.startswith("+++")]
+        dels = [ln[1:] for ln in hunk_lines if ln.startswith("-") and not ln.startswith("---")]
+        adds = [ln[1:] for ln in hunk_lines if ln.startswith("+") and not ln.startswith("+++")]
         if not dels and not adds:
             return False
         if len(dels) + len(adds) < 4:
             return False
-        dels_ne = [d for d in dels if d]
-        adds_ne = [a for a in adds if a]
-        if dels_ne and sorted(dels_ne) == sorted(adds_ne):
-            return True
-        return False
+        dels_ne = [d.rstrip() for d in dels if d.strip()]
+        adds_ne = [a.rstrip() for a in adds if a.strip()]
+        if not dels_ne or sorted(dels_ne) != sorted(adds_ne):
+            return False
+        # Only collapse when every changed line is an import statement (never reorder logic!).
+        _imp_prefixes = ("import ", "from ", "use ", "#include ", "using ", "require(")
+        return all(ln.lstrip().startswith(_imp_prefixes) for ln in dels_ne)
 
     @classmethod
     def _parse_file_blocks(cls, raw_diff: str) -> List[Dict[str, Any]]:
@@ -98,8 +105,10 @@ class DiffSlicer:
                 if sym and sym not in symbols:
                     symbols.append(sym[:48])
 
-        is_ignored = any(pat in path for pat in cls.IGNORED_DIFF_PATTERNS) or path.endswith(
-            (".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".svg")
+        _base = os.path.basename(path).lower()
+        is_ignored = (
+            _base in cls.IGNORED_DIFF_PATTERNS
+            or path.lower().endswith((".min.js", ".min.css", ".bundle.js", ".lock", ".lockb", ".sum", ".map", ".png", ".jpg", ".svg"))
         )
         if is_ignored:
             return f"[Diff Slicer: Omitted diff for lockfile/binary asset '{path}']", adds, dels, symbols

@@ -108,9 +108,21 @@ def _msg_tokens(msg: Any) -> int:
     elif isinstance(content, list):
         for blk in content:
             if isinstance(blk, dict):
-                txt = blk.get("text") or blk.get("thinking") or ""
-                if isinstance(txt, str):
-                    total += count_tokens(txt)
+                btype = blk.get("type")
+                if btype == "tool_use":
+                    total += count_tokens(str(blk.get("name") or "") + str(blk.get("input") or ""))
+                elif btype == "tool_result":
+                    sub = blk.get("content")
+                    if isinstance(sub, str):
+                        total += count_tokens(sub)
+                    elif isinstance(sub, list):
+                        for sb in sub:
+                            if isinstance(sb, dict) and isinstance(sb.get("text"), str):
+                                total += count_tokens(sb["text"])
+                else:
+                    txt = blk.get("text") or blk.get("thinking") or ""
+                    if isinstance(txt, str):
+                        total += count_tokens(txt)
     for tc in msg.get("tool_calls") or []:
         if isinstance(tc, dict):
             fn = tc.get("function") or {}
@@ -228,6 +240,7 @@ def plan_epoch_rollover(
     keep_recent: int = 4,
     remaining_turns: Optional[int] = None,
     force_fold: bool = False,
+    session_id: str = "proxy_session",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Coordinated KV-Cache Epoch Rollover (Layer 2 Proxy, v5.25).
 
@@ -248,22 +261,26 @@ def plan_epoch_rollover(
     earliest_idx: Optional[int] = None
     breakdown: Dict[str, int] = {}
 
-    # Dry-run all folding stages with force_fold=True so individual ROI gates
-    # don't veto a piece of a jointly profitable epoch rollover.
+    # Dry-run all folding stages with record_metrics=False/record=False so deferred
+    # rollovers NEVER fabricate measured savings events in SQLite.
     try:
         from tokensafe.result_ledger import collapse_superseded_reads, fold_tool_results, fold_user_images
-        work, s_sup = collapse_superseded_reads(work, frozen_from=frozen_from, keep_recent=keep_recent, record_metrics=False)
+        work, s_sup = collapse_superseded_reads(
+            work, frozen_from=frozen_from, keep_recent=keep_recent, record_metrics=False, session_id=session_id
+        )
         if s_sup.get("saved_tokens"):
             total_saved += int(s_sup["saved_tokens"])
             breakdown["superseded_reads"] = int(s_sup.get("collapsed") or 0)
         work, s_led = fold_tool_results(
-            work, model=model, provider=provider, cache_warm=False, force_fold=True, frozen_from=frozen_from
+            work, model=model, provider=provider, cache_warm=False, force_fold=True,
+            frozen_from=frozen_from, record_metrics=False, session_id=session_id,
         )
         if s_led.get("saved_tokens"):
             total_saved += int(s_led["saved_tokens"])
             breakdown["tool_ledger"] = int(s_led.get("folded") or 0)
         work, s_img = fold_user_images(
-            work, model=model, provider=provider, cache_warm=False, force_fold=True, frozen_from=frozen_from
+            work, model=model, provider=provider, cache_warm=False, force_fold=True,
+            frozen_from=frozen_from, record_metrics=False, session_id=session_id,
         )
         if s_img.get("saved_tokens"):
             total_saved += int(s_img["saved_tokens"])
@@ -274,7 +291,8 @@ def plan_epoch_rollover(
     try:
         from tokensafe.thinking_fold import fold_aged_thinking
         work, s_thk = fold_aged_thinking(
-            work, model=model, provider=provider, cache_warm=False, force_fold=True, frozen_from=frozen_from
+            work, model=model, provider=provider, cache_warm=False, force_fold=True,
+            frozen_from=frozen_from, record=False, session_id=session_id,
         )
         if s_thk.get("saved_tokens"):
             total_saved += int(s_thk["saved_tokens"])
@@ -1253,14 +1271,23 @@ def get_burn_warnings(
             seen = prev_codes.get(key) or {}
             same = bool(seen.get("msg")) and seen.get("msg") == entry.get("msg")
             entry["repeats"] = int(seen.get("repeats") or 0) + 1 if same else 0
-    state.update(pending)
+    if not unchanged:
+        state.update(pending)
+        if cooldown_seconds > 0:
+            state[banner_key] = {"ts": now, "hash": banner_hash}
     if not unchanged and cooldown_seconds > 0:
-        state[banner_key] = {"ts": now, "hash": banner_hash}
-    if cooldown_seconds > 0:
         try:
-            os.makedirs(os.path.dirname(state_path), exist_ok=True)
-            with open(state_path, "w", encoding="utf-8") as f:
-                json.dump(state, f)
+            from tokensafe.atomic_io import write_text_atomic
+            from tokensafe.bounded_flock import lock_file, unlock_file
+            os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
+            with open(state_path + ".lock", "a+b") as _lf:
+                _lk = lock_file(_lf, 1.0)
+                try:
+                    if _lk:
+                        write_text_atomic(state_path, json.dumps(state), fsync=False)
+                finally:
+                    if _lk:
+                        unlock_file(_lf, _lk)
         except Exception as _ts_exc:
             _ts_record_swallowed('burn_monitor', _ts_exc)
     return None if unchanged else banner

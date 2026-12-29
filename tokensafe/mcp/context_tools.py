@@ -576,6 +576,15 @@ def handle_context_budget(name: str, args: dict, tracker: Any, quota: dict, is_q
 
 def handle_compact_conversation(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     transcript_path = args.get("transcript_path", "")
+    if not transcript_path:
+        _conv_id = fget("_HOST_CONVERSATION", _HOST_CONVERSATION).get()[0]
+        if _conv_id:
+            try:
+                from tokensafe.transcript_recall import lookup_session
+                _info = lookup_session(_conv_id) or {}
+                transcript_path = str(_info.get("path") or "")
+            except Exception:
+                transcript_path = ""
     try:
         invocation_num = max(3, int(args.get("invocation_num", 3) or 3))
     except (TypeError, ValueError):

@@ -121,12 +121,14 @@ def validate_config_updates(body: Dict[str, Any]) -> Dict[str, Any]:
             raw_budget = body.get(budget_key)
             budget_text = str(raw_budget if raw_budget is not None else "").strip()
             if budget_text:
+                import math as _math
                 try:
-                    budget_val = int(float(budget_text))
+                    _bf = float(budget_text)
                 except (TypeError, ValueError):
                     raise ValueError(f"{budget_key} must be a non-negative integer (or empty)")
-                if budget_val < 0:
+                if not _math.isfinite(_bf) or not _bf.is_integer() or _bf < 0:
                     raise ValueError(f"{budget_key} must be a non-negative integer (or empty)")
+                budget_val = int(_bf)
                 updates[budget_key] = budget_val
             else:
                 updates[budget_key] = None
@@ -152,8 +154,23 @@ def validate_config_updates(body: Dict[str, Any]) -> Dict[str, Any]:
                 updates[bool_key] = None
     if "local_slm_url" in body:
         url_val = str(body.get("local_slm_url") or "").strip()
-        if url_val and not (url_val.startswith("http://") or url_val.startswith("https://")):
-            raise ValueError("local_slm_url must start with http:// or https:// (or empty)")
+        if url_val:
+            import ipaddress as _ip
+            import urllib.parse as _up
+            _p = _up.urlsplit(url_val)
+            if _p.scheme.lower() not in ("http", "https") or not _p.hostname:
+                raise ValueError("local_slm_url must start with http:// or https:// (or empty)")
+            _allow_remote = os.environ.get("TOKENSAFE_ALLOW_REMOTE_SLM", "").strip().lower() in ("1", "true", "yes", "on")
+            if not _allow_remote:
+                _h = _p.hostname.lower().strip("[]")
+                _is_loop = _h in ("localhost", "127.0.0.1", "::1") or _h.endswith(".localhost")
+                if not _is_loop:
+                    try:
+                        _is_loop = _ip.ip_address(_h).is_loopback
+                    except ValueError:
+                        _is_loop = False
+                if not _is_loop:
+                    raise ValueError("local_slm_url must point to loopback (set TOKENSAFE_ALLOW_REMOTE_SLM=1 for remote)")
         updates["local_slm_url"] = url_val or None
     return updates
 
@@ -171,11 +188,8 @@ def parse_value(key: str, text: str) -> Any:
 
 
 def _write_document(path: str, document: Dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(document, handle, indent=1)
-    os.replace(tmp, path)
+    from tokensafe.atomic_io import write_text_atomic
+    write_text_atomic(path, json.dumps(document, indent=1), fsync=False)
 
 
 def _prune_history() -> None:

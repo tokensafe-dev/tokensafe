@@ -177,10 +177,10 @@ def main():
                         pass
                     try:
                         _tp = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
-                        _cwd = str(payload.get("cwd") or "")
+                        _ws_cap = str(workspace or payload.get("cwd") or "")
                         if _tp and os.path.isfile(_tp):
                             from tokensafe.session_handoff import compile_resume_capsule
-                            compile_resume_capsule(_tp, _cwd, session_id=conversation_id, agent="antigravity")
+                            compile_resume_capsule(_tp, _ws_cap, session_id=conversation_id, agent="antigravity")
                     except Exception:
                         pass
                     try:

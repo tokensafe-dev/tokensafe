@@ -187,11 +187,14 @@ def main() -> int:
             print(f"  {count:4}  {name}")
         return 0
 
-    # fork keeps the already-imported modules warm and avoids re-running the
-    # discovery import in every child (macOS default is spawn). The parent runs
-    # the SERIAL_MODULES afterwards, so it needs a scratch home of its own too.
+    # On Linux, fork keeps already-imported modules warm and avoids re-running
+    # discovery imports in every child. On macOS Python 3.13 + cryptography/Rust
+    # threads, fork pre-exec can SIGSEGV ("multi-threaded process forked"); use
+    # spawn on win32/darwin unless TOKENSAFE_TEST_MP_START overrides it.
     _init_worker()
-    ctx = multiprocessing.get_context("fork" if sys.platform != "win32" else "spawn")
+    _default_start = "spawn" if sys.platform in ("win32", "darwin") else "fork"
+    _start_method = os.environ.get("TOKENSAFE_TEST_MP_START", "").strip() or _default_start
+    ctx = multiprocessing.get_context(_start_method)
     started = time.monotonic()
     suite_failures, suite_errors, skipped, ran = [], [], 0, 0
     slowest = []

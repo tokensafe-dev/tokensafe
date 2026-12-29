@@ -602,9 +602,11 @@ def handle_team_cloud(command: str, args: List[str], cli: Any) -> None:
     if sub == "opt-out":
         TeamCloudPolicy.set_opt_out(True)
         print("\033[32m✔ Team Cloud opted out on this device\033[0m")
+        return
     elif sub in ("opt-in", "enable", "on"):
         TeamCloudPolicy.set_opt_out(False)
         print("\033[32m✔ Team Cloud opted in on this device\033[0m")
+        return
     elif sub == "refresh":
         TeamCloudPolicy.get(force=True)
         sub = "status"

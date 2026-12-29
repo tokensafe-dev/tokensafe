@@ -299,6 +299,7 @@ def main():
             agent="antigravity",
             session_id=str(payload.get("conversationId") or ""),
             transcript_path=str(payload.get("transcriptPath") or ""),
+            source=str(payload.get("source") or ""),
         )
         if burn_warn:
             inject_steps.append(_rendered_step(burn_warn))

@@ -1842,10 +1842,15 @@ class CommandSanitizer:
         s = (cmd or "").strip()
         if not s or "tokensafe wrap" in s or cls._is_non_posix_shell(s):
             return None
-        if any(tok in s for tok in (">", "|", "&&", "||", ";", "\n", "-it ", " -f ", "--follow")):
+        if any(tok in s for tok in (">", "|", "&&", "||", ";", "\n", "-it ")):
+            return None
+        if re.search(r"\s(?:-[a-zA-Z]*f[a-zA-Z]*|--follow(?:=\S+)?)(?:\s|$)", s):
             return None
         if not cls._AUTO_WRAP_NOISY_RE.match(s):
             return None
+        if re.match(r"^(?:psql|sqlite3)\b", s, re.IGNORECASE):
+            if not re.search(r"['\"]\s*(?:SELECT|EXPLAIN|PRAGMA|SHOW|WITH)\b", s, re.IGNORECASE):
+                return None
         if not cls._is_tokensafe_available():
             return None
         return f"tokensafe wrap {shlex.quote(s)}"
