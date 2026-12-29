@@ -73,8 +73,9 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     try:
         from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
         _qa = _qa_eval(provider="" if host_agent == "auto" else host_agent)
-        if _qa.enabled and _qa.gear >= 1:
-            gear_limit = min(limit or int(_qa.epoch_ceiling), int(_qa.epoch_ceiling))
+        if _qa.enabled and _qa.gear >= 1 and _qa.epoch_ceiling is not None:
+            _ceil = int(_qa.epoch_ceiling)
+            gear_limit = min(limit or _ceil, _ceil)
             if gear_limit > 0 and (limit <= 0 or gear_limit < limit):
                 limit = gear_limit
                 budget_pct = round(used * 100.0 / max(1, limit), 1)

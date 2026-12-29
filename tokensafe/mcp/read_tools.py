@@ -1499,6 +1499,13 @@ def _slice_comment_and_literal_lines(text: str, ext: str, n_lines: int) -> Optio
                 idx += 1
                 continue
             if ch == "'":
+                # Ignore C++ digit separators (1'000) and Rust lifetimes ('a).
+                if idx > 0 and text[idx - 1].isdigit() and nxt.isdigit():
+                    idx += 1
+                    continue
+                if ext == ".rs" and (nxt.isalpha() or nxt == "_") and (idx + 2 >= length or text[idx + 2] != "'"):
+                    idx += 1
+                    continue
                 state = "squote"
                 idx += 1
                 continue

@@ -36,6 +36,13 @@ _WS_LOCKS_GUARD = threading.Lock()
 _WS_LOCKS: "weakref.WeakValueDictionary[str, _WeakLock]" = weakref.WeakValueDictionary()
 
 
+def _safe_int(val: Any) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _ws_lock_for(path: str) -> _WeakLock:
     with _WS_LOCKS_GUARD:
         lk = _WS_LOCKS.get(path)
@@ -172,7 +179,7 @@ def publish_fact(
                         if isinstance(r, dict)
                         and r.get("sha") == cur_sha
                         and (now - _as_float(r.get("ts"))) < TTL_S
-                        and not (int(r.get("start") or 0) == sl and int(r.get("end") or 0) == el)
+                        and not (_safe_int(r.get("start")) == sl and _safe_int(r.get("end")) == el)
                     ]
                     ranges.append({
                         "start": sl,
@@ -266,9 +273,9 @@ def lookup_sibling_fact(
             r_sid = str(r.get("session_id") or "")
             if not r_sid or r_sid == session_id:
                 continue
-            r_sl = int(r.get("start") or 0)
-            r_el = int(r.get("end") or 0)
-            if r_sl <= sl and r_el >= el and r.get("digest"):
+            r_sl = _safe_int(r.get("start"))
+            r_el = _safe_int(r.get("end"))
+            if r_sl > 0 and r_sl <= sl and r_el >= el and r.get("digest"):
                 return {
                     "rel_path": rel,
                     "sha": cur_sha,

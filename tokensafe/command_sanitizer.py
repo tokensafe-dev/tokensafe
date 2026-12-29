@@ -1852,6 +1852,8 @@ class CommandSanitizer:
         sql = ""
         if tool == "psql":
             for i, tok in enumerate(argv[1:], start=1):
+                if tok in ("-f", "--file", "-o", "--output") or tok.startswith(("--file=", "--output=")):
+                    return False
                 if tok in ("-c", "--command") and i + 1 < len(argv):
                     sql = argv[i + 1]
                     break
@@ -1860,14 +1862,9 @@ class CommandSanitizer:
                     break
         elif tool == "sqlite3":
             positionals: List[str] = []
-            skip_next = False
             for tok in argv[1:]:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if tok in ("-cmd", ".open"):
-                    skip_next = True
-                    continue
+                if tok in ("-cmd", ".open") or tok.startswith(".") or tok.startswith("-cmd="):
+                    return False
                 if tok.startswith("-"):
                     continue
                 positionals.append(tok)
@@ -1888,6 +1885,10 @@ class CommandSanitizer:
                 cleaned = cleaned[end_c + 2:].strip()
             else:
                 break
+        if tool == "sqlite3" and cleaned.startswith("."):
+            return False
+        if tool == "psql" and re.search(r"\\[a-zA-Z!]", cleaned):
+            return False
         if not re.match(r"^(?:SELECT|EXPLAIN|PRAGMA|SHOW|WITH)\b", cleaned, re.IGNORECASE):
             return False
         if re.search(r";\s*\S", cleaned):

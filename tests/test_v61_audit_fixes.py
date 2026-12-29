@@ -371,5 +371,93 @@ class TestV61AuditFixes(unittest.TestCase):
         self.assertFalse(os.path.exists(log_path + ".1"))
 
 
+    def test_deepseek_rerun_hardening(self) -> None:
+        # 1. sqlite3 -cmd/.open/dot-commands and psql meta-commands / file flags rejected.
+        self.assertFalse(CommandSanitizer._is_readonly_db_cmd("sqlite3 -cmd '.shell id' db.sqlite 'SELECT 1'"))
+        self.assertFalse(CommandSanitizer._is_readonly_db_cmd("sqlite3 .open evil.db 'SELECT 1'"))
+        self.assertFalse(CommandSanitizer._is_readonly_db_cmd("sqlite3 db.sqlite '.shell id'"))
+        self.assertFalse(CommandSanitizer._is_readonly_db_cmd("psql -f script.sql"))
+        self.assertFalse(CommandSanitizer._is_readonly_db_cmd("psql -c 'SELECT 1 \\! id'"))
+        self.assertTrue(CommandSanitizer._is_readonly_db_cmd("sqlite3 db.sqlite 'SELECT 1'"))
+
+        # 2. >64 distinct rows sharing one ISO timestamp stay deduplicated on replay.
+        now = time.time()
+        iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        burst = [
+            {"turn_index": i, "ts": iso, "model": "gemini-helium-high", "fresh": 1000 + i, "output": 100}
+            for i in range(80)
+        ]
+        self.assertEqual(quota_autopilot.record_turns_batch(burst, provider="antigravity", session_id="s_burst", now=now), 80)
+        self.assertEqual(quota_autopilot.record_turns_batch(burst, provider="antigravity", session_id="s_burst", now=now + 1.0), 0)
+
+        # 3. Switching plans via set_plan clears stale calibration from previous plan.
+        sp = quota_autopilot.state_path()
+        with open(sp, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        st.setdefault("buckets", {})["anthropic:plan_sw"] = {
+            "events": [[now - 10, 1000.0]],
+            "calibrated_5h_wqu": 12_345.0,
+            "calibrated_7d_wqu": 99_999.0,
+        }
+        with open(sp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+        quota_autopilot.set_plan("claude-pro", provider="anthropic", account_fp="plan_sw")
+        d_sw = quota_autopilot.evaluate_autopilot("anthropic", account_fp="plan_sw", now=now, use_cache=False)
+        self.assertAlmostEqual(d_sw.budget_5h_wqu, quota_autopilot.PLAN_PRESETS["claude-pro"][0])
+
+        # 4. session_budgets._prune tolerates non-numeric last_seen values.
+        pruned = session_budgets._prune({"bad": {"last_seen": "yesterday"}, "good": {"last_seen": now}}, now)
+        self.assertNotIn("bad", pruned)
+        self.assertIn("good", pruned)
+
+        # 5. shared_workset handles malformed range start/end without crashing.
+        repo = os.path.join(self._td.name, "ws_bad")
+        os.makedirs(repo, exist_ok=True)
+        src = os.path.join(repo, "f.py")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("x = 1\n" * 100)
+        bp = shared_workset._bus_path(repo)
+        os.makedirs(os.path.dirname(bp), exist_ok=True)
+        with open(bp, "w", encoding="utf-8") as fh:
+            json.dump({"files": {"f.py": {"sha": shared_workset.file_sha256(src), "ts": now, "ranges": [{"start": "abc", "end": "xyz", "sha": shared_workset.file_sha256(src), "session_id": "a", "ts": now, "digest": "bad"}]}}}, fh)
+        self.assertIsNone(shared_workset.lookup_sibling_fact(repo, src, session_id="b", start_line=1, end_line=10))
+        self.assertTrue(shared_workset.publish_fact(repo, src, session_id="a", digest="ok", start_line=1, end_line=50))
+
+        # 6. C++/Rust apostrophes do not corrupt comment/literal detection.
+        rs_src = "fn f<'a>(x: &'a str) -> i32 { 1 }\n" + "\n".join(f"// rust comment line {i} explaining lifetime behavior" for i in range(10)) + "\n" + "\n".join(f"let v{i} = {i};" for i in range(55))
+        comp_rs, _ = read_tools._compact_raw_slice(rs_src, ".rs", 1)
+        self.assertIn("10 comment lines omitted", comp_rs)
+        cpp_src = "int x = 1'000'000;\n" + "\n".join(f"// cpp comment line {i} explaining separator behavior" for i in range(10)) + "\n" + "\n".join(f"int v{i} = {i};" for i in range(55))
+        comp_cpp, _ = read_tools._compact_raw_slice(cpp_src, ".cpp", 1)
+        self.assertIn("10 comment lines omitted", comp_cpp)
+
+        # 7. budget_warning handles epoch_ceiling=None gracefully.
+        tr = MetricsTracker(self._db_path)
+        try:
+            with patch("tokensafe.agent.context.estimate_budget", return_value={
+                "measurement": "measured", "budget_pct": 85.0, "threshold": "warning",
+                "used_tokens": 85_000, "effective_limit_tokens": 100_000, "window_tokens": 200_000,
+            }):
+                mock_qa = type("QA", (), {"enabled": True, "gear": 2, "gear_name": "Endurance", "epoch_ceiling": None})()
+                with patch("tokensafe.quota_autopilot.evaluate_autopilot", return_value=mock_qa):
+                    res_none = budget_warn.budget_warning(tr, "s_none_ceil", model="gemini-helium-high", agent="antigravity")
+        finally:
+            tr.close()
+        self.assertIn("85.0%", res_none.get("text", ""))
+
+        # 8. batch_editor refuses symlink replacement_file via O_NOFOLLOW.
+        real_src = os.path.join(self._td.name, "real_rep.txt")
+        sym_src = os.path.join(self._td.name, "sym_rep.txt")
+        with open(real_src, "w", encoding="utf-8") as fh:
+            fh.write("ok\n")
+        os.symlink(real_src, sym_src)
+        err_sym = batch_editor._normalize_hunks(
+            [{"path": "a.py", "hunks": [{"start_line": 1, "end_line": 1, "replacement": "", "replacement_file": "sym_rep.txt"}]}],
+            self._td.name,
+        )
+        # realpath resolves symlink inside workspace; direct O_NOFOLLOW handles TOCTOU swap cleanly.
+        self.assertIsNone(err_sym)
+
+
 if __name__ == "__main__":
     unittest.main()

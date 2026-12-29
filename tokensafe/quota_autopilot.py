@@ -433,8 +433,8 @@ def record_turns_batch(
             raw_wm = watermarks.get(sid_key)
             if isinstance(raw_wm, dict):
                 prev_ts = _wm_ts_of(raw_wm)
-                at_ts_fps = [str(x) for x in (raw_wm.get("at_ts_fps") or []) if x][-64:]
-                no_ts_fps = [str(x) for x in (raw_wm.get("no_ts_fps") or []) if x][-64:]
+                at_ts_fps = [str(x) for x in (raw_wm.get("at_ts_fps") or []) if x][-512:]
+                no_ts_fps = [str(x) for x in (raw_wm.get("no_ts_fps") or []) if x][-512:]
             else:
                 prev_ts = _wm_ts_of(raw_wm)
                 at_ts_fps = []
@@ -450,8 +450,8 @@ def record_turns_batch(
                         continue
                     events.append([ts_now, wqu])
                     no_ts_fps.append(fp)
-                    if len(no_ts_fps) > 64:
-                        no_ts_fps = no_ts_fps[-64:]
+                    if len(no_ts_fps) > 512:
+                        no_ts_fps = no_ts_fps[-512:]
                     had_no_ts_added = True
                     dirty = True
                 elif eff_ts < prev_ts:
@@ -461,8 +461,8 @@ def record_turns_batch(
                         continue
                     events.append([eff_ts, wqu])
                     at_ts_fps.append(fp)
-                    if len(at_ts_fps) > 64:
-                        at_ts_fps = at_ts_fps[-64:]
+                    if len(at_ts_fps) > 512:
+                        at_ts_fps = at_ts_fps[-512:]
                     dirty = True
                 else:
                     events.append([eff_ts, wqu])
@@ -475,8 +475,8 @@ def record_turns_batch(
             if dirty:
                 watermarks[sid_key] = {
                     "ts": prev_ts,
-                    "at_ts_fps": at_ts_fps[-64:],
-                    "no_ts_fps": no_ts_fps[-64:],
+                    "at_ts_fps": at_ts_fps[-512:],
+                    "no_ts_fps": no_ts_fps[-512:],
                 }
                 if len(watermarks) > 64:
                     ordered = sorted(watermarks.items(), key=lambda kv: _wm_ts_of(kv[1]), reverse=True)
@@ -597,6 +597,10 @@ def set_plan(plan: str, *, provider: str = "", account_fp: str = "default") -> D
         def _mutate(state: Dict[str, Any]) -> None:
             ov = state["overrides"].setdefault(bkey, {})
             ov["plan"] = norm_plan
+            _b = state["buckets"].get(bkey)
+            if isinstance(_b, dict):
+                _b.pop("calibrated_5h_wqu", None)
+                _b.pop("calibrated_7d_wqu", None)
 
         _with_state_lock(True, _mutate)
     else:

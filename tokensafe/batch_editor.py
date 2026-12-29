@@ -1413,11 +1413,18 @@ def _normalize_hunks(
                     return f"replacement_file '{file_path}' refuses sensitive credential file."
             try:
                 import stat as _stat
-                st_rep = os.stat(real_rep)
-                if not _stat.S_ISREG(st_rep.st_mode):
-                    return f"replacement_file '{file_path}' is not a regular file."
-                with open(real_rep, "r", encoding="utf-8", newline="") as handle:
-                    data = handle.read(MAX_REPLACEMENT_FILE_BYTES + 1)
+                _open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                _fd = os.open(real_rep, _open_flags)
+                try:
+                    st_rep = os.fstat(_fd)
+                    if not _stat.S_ISREG(st_rep.st_mode):
+                        return f"replacement_file '{file_path}' is not a regular file."
+                    with os.fdopen(_fd, "r", encoding="utf-8", newline="") as handle:
+                        _fd = -1
+                        data = handle.read(MAX_REPLACEMENT_FILE_BYTES + 1)
+                finally:
+                    if _fd >= 0:
+                        os.close(_fd)
             except (OSError, UnicodeDecodeError) as exc:
                 return f"replacement_file '{file_path}' is not readable: {exc}"
             if len(data) > MAX_REPLACEMENT_FILE_BYTES:

@@ -77,13 +77,20 @@ def _load_state(path: str) -> Dict[str, Any]:
         return {}
 
 
+def _safe_last_seen(val: Any) -> float:
+    try:
+        return float(val or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _prune(state: Dict[str, Any], now: float) -> Dict[str, Any]:
     fresh = {
         sid: row for sid, row in state.items()
-        if isinstance(row, dict) and now - float(row.get("last_seen") or 0) <= TTL_SECONDS
+        if isinstance(row, dict) and now - _safe_last_seen(row.get("last_seen")) <= TTL_SECONDS
     }
     if len(fresh) > MAX_SESSIONS:
-        ordered = sorted(fresh.items(), key=lambda kv: float(kv[1].get("last_seen") or 0))
+        ordered = sorted(fresh.items(), key=lambda kv: _safe_last_seen(kv[1].get("last_seen")))
         fresh = dict(ordered[-MAX_SESSIONS:])
     return fresh
 
