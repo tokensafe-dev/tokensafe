@@ -141,10 +141,17 @@ def main():
     # Rules dedup: the installed ~/.gemini/GEMINI.md already carries the
     # protocol for an Antigravity install; only the dynamic state follows.
     try:
-        from tokensafe.rule_marker import rule_block_current
-        _rules_installed = rule_block_current("gemini")
+        from tokensafe.rule_marker import rule_block_current, rule_block_major_current
+        _rules_installed = rule_block_current("gemini") or rule_block_major_current("gemini")
     except Exception:
         _rules_installed = False
+    _is_subagent = bool(payload.get("isSubagent") or payload.get("parentConversationId"))
+    if not _is_subagent and conversation_id:
+        try:
+            from tokensafe.session_budgets import classify_session as _classify_sess
+            _is_subagent = _classify_sess(conversation_id) == "subagent"
+        except Exception:
+            pass
     directives = session_header(explicit_root or workspace_root)
     if not _rules_installed:
         directives = f"{directives}\n{build_directives(**facts)}"
@@ -173,7 +180,7 @@ def main():
                     warm_async(explicit_root)
             except Exception:
                 pass
-            if declared_workspace or is_project_root(explicit_root):
+            if not _is_subagent and (declared_workspace or is_project_root(explicit_root)):
                 from tokensafe.graph_engine import GraphEngine
                 # Use the warm cache only: on a cold repo, warm_async() already builds
                 # the graph in the background, so running get_instance() synchronously
@@ -221,9 +228,10 @@ def main():
         pass
 
     try:
-        if workspace_paths:
+        if workspace_paths and not _is_subagent:
             from tokensafe.snapshot import build_workspace_snapshot
-            snapshot = build_workspace_snapshot(workspace_root, max_bytes=1400)
+            _snap_cap = 750 if _rules_installed else 1400
+            snapshot = build_workspace_snapshot(workspace_root, max_bytes=_snap_cap)
             if snapshot:
                 system_sections.append(snapshot)
     except Exception:

@@ -1328,12 +1328,41 @@ def _normalize_hunks(
     for edit in edits:
         if not isinstance(edit, dict):
             continue
+        if (not isinstance(edit.get("hunks"), list) or not edit.get("hunks")):
+            if isinstance(edit.get("replacements"), list) and edit.get("replacements"):
+                edit["hunks"] = edit.pop("replacements")
+            elif (
+                not edit.get("create")
+                and not edit.get("op")
+                and not edit.get("overwrite")
+                and (
+                    edit.get("target") is not None
+                    or edit.get("old") is not None
+                    or (edit.get("start_line") is not None and edit.get("end_line") is not None)
+                )
+                and (edit.get("replacement") is not None or edit.get("new") is not None)
+            ):
+                _lifted = {}
+                for _lk in ("target", "old", "old_text", "search", "replacement", "new", "new_text", "replace", "start_line", "end_line", "match_whitespace", "replace_all", "replacement_file"):
+                    if _lk in edit:
+                        _lifted[_lk] = edit.pop(_lk)
+                edit["hunks"] = [_lifted]
         hunks = edit.get("hunks")
         if not isinstance(hunks, list):
             continue
         for hunk in hunks:
             if not isinstance(hunk, dict):
                 continue
+            if "target" not in hunk:
+                for _tk in ("old", "old_text", "search"):
+                    if _tk in hunk:
+                        hunk["target"] = hunk.pop(_tk)
+                        break
+            if "replacement" not in hunk:
+                for _rk in ("new", "new_text", "replace"):
+                    if _rk in hunk:
+                        hunk["replacement"] = hunk.pop(_rk)
+                        break
             rel = str(edit.get("path") or "")
             file_spec = hunk.get("replacement_file")
             file_path = file_spec.strip() if isinstance(file_spec, str) else ""

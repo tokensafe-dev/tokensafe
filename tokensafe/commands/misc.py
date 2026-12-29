@@ -375,6 +375,20 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
             _out["conflicts"] = CompetitorAuditor.audit()
         except Exception:
             _out["conflicts"] = []
+        try:
+            from tokensafe.environment_auditor import EST_TOKENS_PER_SKILL as _ETPS
+            _skills_all = EnvironmentAuditor.list_skills(os.getcwd())
+            _active_skills = [s for s in _skills_all if not s.get("disabled")]
+            _out["skill_bloat"] = {
+                "active_count": len(_active_skills),
+                "total_count": len(_skills_all),
+                "est_tokens_per_turn": len(_active_skills) * _ETPS,
+                "threshold": 30,
+                "bloated": len(_active_skills) > 30,
+                "fix": "Disable unused skills via `tokensafe skills disable <name>` or archive unused SKILL.md directories." if len(_active_skills) > 30 else "",
+            }
+        except Exception:
+            _out["skill_bloat"] = {}
         print(json.dumps(_out, indent=2, ensure_ascii=False, default=str))
         return
 
@@ -470,6 +484,18 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
         print("\n\033[1m\033[36m\U0001f9f9 DUPLICATE MCP SERVERS \U0001f9f9\033[0m")
         print(_mcp_dups.format_duplicates(_dups))
         print()
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.misc', _ts_exc)
+    # Skill bloat check: >30 active SKILL.md files inflate every single turn.
+    try:
+        from tokensafe.environment_auditor import EST_TOKENS_PER_SKILL as _ETPS
+        _active_skills = [s for s in EnvironmentAuditor.list_skills(os.getcwd()) if not s.get("disabled")]
+        if len(_active_skills) > 30:
+            _sk_tok = len(_active_skills) * _ETPS
+            print("\n\033[1m\033[33m⚡ SKILL BLOAT ⚡\033[0m")
+            print(f"  \033[33m⚠\033[0m {len(_active_skills)} active skills (~{_sk_tok:,} tokens/turn system-prompt overhead; target <= 30)")
+            print("    Fix: disable unused skills with `tokensafe skills disable <name>` or archive unused SKILL.md directories.")
+            print()
     except Exception as _ts_exc:
         _ts_record_swallowed('commands.misc', _ts_exc)
     # Project .gitignore audit: warn when review.json/team.json are masked

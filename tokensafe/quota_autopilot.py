@@ -171,6 +171,8 @@ def normalize_provider(provider: str = "", model: str = "") -> str:
     m = (model or "").strip().lower()
     if p == "local" or m.startswith("local/"):
         return "local"
+    if p == "antigravity":
+        return "antigravity"
     if "glm" in m or "zai" in p or "z.ai" in p:
         return "zai"
     if p == "anthropic" or "claude" in m:
@@ -179,8 +181,6 @@ def normalize_provider(provider: str = "", model: str = "") -> str:
         return "deepseek"
     if p in ("gemini", "google") or "gemini" in m:
         return "gemini"
-    if p in ("antigravity",):
-        return "antigravity"
     if p in ("openai", "codex") or m.startswith(("gpt-", "o1", "o3", "o4", "codex")):
         return "openai"
     return p or "generic"
@@ -334,9 +334,111 @@ def record_turn(
 
     _with_state_lock(True, _mutate)
     with _MEM_LOCK:
-        for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p")]:
+        for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p") or k.startswith("auto:")]:
             _CACHED_DECISION.pop(_k, None)
     return wqu
+
+
+def _parse_iso_ts(raw: Any, fallback: float) -> float:
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = str(raw or "").strip()
+    if not s:
+        return fallback
+    try:
+        import datetime as _dt
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = _dt.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return float(dt.timestamp())
+    except (TypeError, ValueError):
+        return fallback
+
+
+def record_turns_batch(
+    rows: List[Mapping[str, Any]],
+    *,
+    provider: str = "",
+    session_id: str = "",
+    account_fp: str = "default",
+    now: Optional[float] = None,
+) -> int:
+    """Batch-ingest transcript turn rows into rolling WQU ledger (idempotent via watermark).
+
+    Acquires the state file lock once for the entire batch. Returns the number of
+    newly ingested turns with positive WQU.
+    """
+    if not autopilot_enabled() or not rows:
+        return 0
+    ts_now = float(now if now is not None else time.time())
+    cutoff = ts_now - WINDOW_7D_S
+    by_bucket: Dict[str, List[Tuple[float, float, str]]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        row_model = str(row.get("model") or "")
+        row_ts = _parse_iso_ts(row.get("ts"), ts_now)
+        if row_ts < cutoff or row_ts > ts_now + 60.0:
+            continue
+        wqu = compute_wqu(
+            int(row.get("fresh") or row.get("fresh_tokens") or 0),
+            int(row.get("cache_read") or row.get("cache_read_tokens") or 0),
+            int(row.get("cache_write") or row.get("cache_write_tokens") or 0),
+            int(row.get("output") or row.get("output_tokens") or 0),
+            model=row_model,
+            provider=provider,
+        )
+        if wqu <= 0:
+            continue
+        bkey = _bucket_key(normalize_provider(provider, row_model), account_fp)
+        by_bucket.setdefault(bkey, []).append((row_ts, wqu, row_model))
+    if not by_bucket:
+        return 0
+    sid_key = str(session_id or "default")[:96]
+    added_total = 0
+
+    def _mutate(state: Dict[str, Any]) -> int:
+        added = 0
+        for bkey, items in by_bucket.items():
+            bucket = state["buckets"].setdefault(bkey, {"events": []})
+            watermarks = bucket.get("transcript_watermarks")
+            if not isinstance(watermarks, dict):
+                watermarks = {}
+            try:
+                prev_wm = float(watermarks.get(sid_key) or 0.0)
+            except (TypeError, ValueError):
+                prev_wm = 0.0
+            new_wm = prev_wm
+            events = _prune_events(bucket.get("events") or [], ts_now)
+            last_model = str(bucket.get("last_model") or "")
+            for row_ts, wqu, row_model in sorted(items, key=lambda x: x[0]):
+                if row_ts <= prev_wm:
+                    continue
+                events.append([row_ts, wqu])
+                new_wm = max(new_wm, row_ts)
+                if row_model:
+                    last_model = row_model
+                added += 1
+            if new_wm > prev_wm:
+                watermarks[sid_key] = new_wm
+                if len(watermarks) > 64:
+                    ordered = sorted(watermarks.items(), key=lambda kv: float(kv[1] or 0.0), reverse=True)
+                    watermarks = dict(ordered[:64])
+                bucket["transcript_watermarks"] = watermarks
+            bucket["events"] = _prune_events(events, ts_now)
+            bucket["last_model"] = last_model
+            bucket["last_seen"] = max(float(bucket.get("last_seen") or 0.0), new_wm)
+        return added
+
+    added_total = int(_with_state_lock(True, _mutate) or 0)
+    if added_total > 0:
+        with _MEM_LOCK:
+            for bkey in by_bucket:
+                for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p") or k.startswith("auto:")]:
+                    _CACHED_DECISION.pop(_k, None)
+    return added_total
 
 
 def _parse_header_float(headers: Mapping[str, Any], *names: str) -> Optional[float]:
@@ -513,9 +615,11 @@ def evaluate_autopilot(
 ) -> AutopilotDecision:
     """Compute live Gear 0..3 policy from rolling 5h/7d WQU and burn-rate EWMA."""
     norm_p = normalize_provider(provider, model)
-    bkey = _bucket_key(norm_p, account_fp)
     ts = float(now if now is not None else time.time())
-    _ck = f"{bkey}:p{max(1, int(parallel_sessions or 1))}"
+    par = max(1, int(parallel_sessions or 1))
+    is_auto_bucket = (not (provider or "").strip() and not (model or "").strip() and (account_fp or "default") == "default")
+    bkey = _bucket_key(norm_p, account_fp)
+    _ck = f"auto:p{par}" if is_auto_bucket else f"{bkey}:p{par}"
     if use_cache and now is None:
         with _MEM_LOCK:
             cached = _CACHED_DECISION.get(_ck)
@@ -538,9 +642,39 @@ def evaluate_autopilot(
             offload_policy=pol["offload_policy"],
             max_parallel_subagents=pol["max_parallel_subagents"],
             handoff_threshold_tokens=pol["handoff_threshold_tokens"],
-            calibrated=False, peak_active=False, parallel_sessions=max(1, int(parallel_sessions)),
+            calibrated=False, peak_active=False, parallel_sessions=par,
             hud_line="Quota Autopilot: OFF",
         )
+
+    if is_auto_bucket:
+        def _active_buckets(state: Dict[str, Any]) -> List[Tuple[str, str]]:
+            cutoff_5h = ts - WINDOW_5H_S
+            found: List[Tuple[str, str]] = []
+            for k, b in (state.get("buckets") or {}).items():
+                if not isinstance(b, dict):
+                    continue
+                evs = _prune_events(b.get("events") or [], ts)
+                if any(t >= cutoff_5h for t, _w in evs):
+                    p_part, _, a_part = k.partition(":")
+                    found.append((p_part, a_part or "default"))
+            return found
+
+        active = _with_state_lock(False, _active_buckets) or []
+        if active:
+            best: Optional[AutopilotDecision] = None
+            for p_part, a_part in active:
+                cand = evaluate_autopilot(
+                    p_part, "", account_fp=a_part, parallel_sessions=par, now=ts, use_cache=False,
+                )
+                if best is None or (cand.gear, max(cand.util_5h, cand.util_7d)) > (best.gear, max(best.util_5h, best.util_7d)):
+                    best = cand
+            if best is not None:
+                if use_cache and now is None:
+                    with _MEM_LOCK:
+                        if len(_CACHED_DECISION) >= 256:
+                            _CACHED_DECISION.clear()
+                        _CACHED_DECISION[_ck] = (ts, best)
+                return best
 
     def _read(state: Dict[str, Any]) -> Tuple[List[List[Any]], Dict[str, Any], Dict[str, Any]]:
         bucket = state["buckets"].get(bkey) or {}

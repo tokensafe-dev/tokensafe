@@ -1829,28 +1829,48 @@ class CommandSanitizer:
         return _accept(compacted)
 
     _AUTO_WRAP_NOISY_RE = re.compile(
-        r"^(?:docker\s+(?:logs|compose\s+logs)|kubectl\s+(?:logs|describe|get\s+.*-o\s+yaml)|"
-        r"gh\s+(?:pr|run)\s+view|terraform\s+plan|psql\b.*-c\s+|sqlite3\b)",
+        r"^(?:docker\s+(?:logs|compose\s+logs|buildx?\s+build|compose\s+build)|"
+        r"kubectl\s+(?:logs|describe|get\s+.*-o\s+yaml)|"
+        r"gh\s+(?:pr|run)\s+(?:view|watch)|terraform\s+plan|"
+        r"(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:build|deploy|test)\b|"
+        r"(?:python3?|py)\s+scripts/test_(?:parallel|hygiene)\.py\b|"
+        r"(?:cargo\s+(?:build|test|clippy)|go\s+test)\b|"
+        r"psql\b.*-c\s+|sqlite3\b)",
         re.IGNORECASE,
     )
+    _CD_AND_PREFIX_RE = re.compile(r"^(cd\s+[^\n&|;]+?)\s*&&\s*(.+)$")
+
+    @classmethod
+    def _is_wrappable_single_cmd(cls, s: str) -> bool:
+        if not s or "tokensafe wrap" in s or "tokensafe tests" in s or cls._is_non_posix_shell(s):
+            return False
+        if any(tok in s for tok in (">", "|", "&&", "||", ";", "\n", "-it ")):
+            return False
+        if re.search(r"\s(?:-[a-zA-Z]*f[a-zA-Z]*|--follow(?:=\S+)?)(?:\s|$)", s):
+            return False
+        if not cls._AUTO_WRAP_NOISY_RE.match(s):
+            return False
+        if re.match(r"^(?:psql|sqlite3)\b", s, re.IGNORECASE):
+            if not re.search(r"['\"]\s*(?:SELECT|EXPLAIN|PRAGMA|SHOW|WITH)\b", s, re.IGNORECASE):
+                return False
+        return True
 
     @classmethod
     def auto_wrap_noisy_command(cls, cmd: str) -> Optional[str]:
-        """Auto-wrap noisy read-only CLI commands in `tokensafe wrap` (kill switch TOKENSAFE_AUTO_WRAP=0)."""
+        """Auto-wrap noisy read-only/build/test CLI commands in `tokensafe wrap` (kill switch TOKENSAFE_AUTO_WRAP=0)."""
         if os.environ.get("TOKENSAFE_AUTO_WRAP", "1").strip().lower() in ("0", "false", "no", "off"):
             return None
         s = (cmd or "").strip()
-        if not s or "tokensafe wrap" in s or cls._is_non_posix_shell(s):
+        if not s or "tokensafe wrap" in s or "tokensafe tests" in s or cls._is_non_posix_shell(s):
             return None
-        if any(tok in s for tok in (">", "|", "&&", "||", ";", "\n", "-it ")):
+        m_cd = cls._CD_AND_PREFIX_RE.match(s)
+        if m_cd:
+            cd_part, inner = m_cd.group(1).strip(), m_cd.group(2).strip()
+            if cls._is_wrappable_single_cmd(inner) and cls._is_tokensafe_available():
+                return f"{cd_part} && tokensafe wrap {shlex.quote(inner)}"
             return None
-        if re.search(r"\s(?:-[a-zA-Z]*f[a-zA-Z]*|--follow(?:=\S+)?)(?:\s|$)", s):
+        if not cls._is_wrappable_single_cmd(s):
             return None
-        if not cls._AUTO_WRAP_NOISY_RE.match(s):
-            return None
-        if re.match(r"^(?:psql|sqlite3)\b", s, re.IGNORECASE):
-            if not re.search(r"['\"]\s*(?:SELECT|EXPLAIN|PRAGMA|SHOW|WITH)\b", s, re.IGNORECASE):
-                return None
         if not cls._is_tokensafe_available():
             return None
         return f"tokensafe wrap {shlex.quote(s)}"

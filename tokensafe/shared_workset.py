@@ -24,6 +24,7 @@ from tokensafe.paths import resolve_data_dir
 
 TTL_S = 1800.0
 MAX_ENTRIES = 128
+MAX_RANGES_PER_FILE = 8
 
 
 def workset_enabled() -> bool:
@@ -101,6 +102,8 @@ def publish_fact(
     digest: str,
     sha: str = "",
     symbols: Optional[List[str]] = None,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
 ) -> bool:
     if not workset_enabled() or not root or not abs_path or not digest:
         return False
@@ -110,6 +113,8 @@ def publish_fact(
     rel = _rel_key(abs_path, root)
     bp = _bus_path(root)
     now = time.time()
+    clean_digest = " ".join(str(digest).split())[:600]
+    is_range = start_line is not None and end_line is not None
     try:
         from tokensafe.bounded_flock import lock_file, unlock_file
         os.makedirs(os.path.dirname(bp) or ".", exist_ok=True)
@@ -120,13 +125,61 @@ def publish_fact(
             try:
                 data = _load(bp)
                 files = _prune(data["files"], now)
-                files[rel] = {
-                    "sha": cur_sha,
-                    "session_id": str(session_id or ""),
-                    "ts": now,
-                    "digest": " ".join(str(digest).split())[:600],
-                    "symbols": [str(s) for s in (symbols or [])[:12]],
-                }
+                existing = files.get(rel)
+                if is_range:
+                    sl = max(1, int(start_line))
+                    el = max(sl, int(end_line))
+                    if isinstance(existing, dict) and existing.get("sha") == cur_sha:
+                        entry = dict(existing)
+                    else:
+                        entry = {
+                            "sha": cur_sha,
+                            "session_id": "",
+                            "ts": now,
+                            "digest": "",
+                            "symbols": [],
+                            "ranges": [],
+                        }
+                    entry["ts"] = now
+                    ranges = [
+                        r for r in (entry.get("ranges") or [])
+                        if isinstance(r, dict)
+                        and r.get("sha") == cur_sha
+                        and (now - _as_float(r.get("ts"))) < TTL_S
+                        and not (int(r.get("start") or 0) == sl and int(r.get("end") or 0) == el)
+                    ]
+                    ranges.append({
+                        "start": sl,
+                        "end": el,
+                        "sha": cur_sha,
+                        "session_id": str(session_id or ""),
+                        "ts": now,
+                        "digest": clean_digest[:450],
+                    })
+                    if len(ranges) > MAX_RANGES_PER_FILE:
+                        ranges.sort(key=lambda r: _as_float(r.get("ts")), reverse=True)
+                        ranges = ranges[:MAX_RANGES_PER_FILE]
+                    entry["ranges"] = ranges
+                    files[rel] = entry
+                else:
+                    prev_ranges = (
+                        [
+                            r for r in (existing.get("ranges") or [])
+                            if isinstance(r, dict) and r.get("sha") == cur_sha and (now - _as_float(r.get("ts"))) < TTL_S
+                        ]
+                        if isinstance(existing, dict) and existing.get("sha") == cur_sha
+                        else []
+                    )
+                    new_entry: Dict[str, Any] = {
+                        "sha": cur_sha,
+                        "session_id": str(session_id or ""),
+                        "ts": now,
+                        "digest": clean_digest,
+                        "symbols": [str(s) for s in (symbols or [])[:12]],
+                    }
+                    if prev_ranges:
+                        new_entry["ranges"] = prev_ranges[:MAX_RANGES_PER_FILE]
+                    files[rel] = new_entry
                 data["files"] = files
                 write_text_atomic(bp, json.dumps(data, ensure_ascii=False), fsync=False)
                 return True
@@ -143,9 +196,11 @@ def lookup_sibling_fact(
     *,
     session_id: str,
     sha: str = "",
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return a sibling session's Fact Digest when file SHA matches, else None."""
-    if not workset_enabled() or not root or not abs_path:
+    if not workset_enabled() or not root or not abs_path or not session_id:
         return None
     cur_sha = sha or file_sha256(abs_path)
     if not cur_sha:
@@ -155,20 +210,61 @@ def lookup_sibling_fact(
     entry = data.get("files", {}).get(rel)
     if not isinstance(entry, dict):
         return None
-    if (time.time() - _as_float(entry.get("ts"))) >= TTL_S:
+    now = time.time()
+    if (now - _as_float(entry.get("ts"))) >= TTL_S:
         return None
     if entry.get("sha") != cur_sha:
         return None
-    # Require explicit non-empty session_id so empty callers never self-hit.
-    if not session_id or entry.get("session_id") == session_id:
-        return None
-    return {
-        "rel_path": rel,
-        "sha": cur_sha,
-        "symbols": entry.get("symbols") or [],
-        "text": (
-            f"// [TokenSafe Shared Workset Hit: {rel} (sha:{cur_sha[:8]})]\n"
-            f"{entry.get('digest', '')}\n"
-            f"// Full read: smart_read_file(path='{rel}', force_full=true)"
-        ),
-    }
+    # Check whole-file sibling digest first.
+    if entry.get("digest") and entry.get("session_id") and entry.get("session_id") != session_id:
+        if start_line is None and end_line is None:
+            return {
+                "rel_path": rel,
+                "sha": cur_sha,
+                "symbols": entry.get("symbols") or [],
+                "text": (
+                    f"// [TokenSafe Shared Workset Hit: {rel} (sha:{cur_sha[:8]})]\n"
+                    f"{entry.get('digest', '')}\n"
+                    f"// Full read: smart_read_file(path='{rel}', force_full=true)"
+                ),
+            }
+    # Check covering ranged sibling digest.
+    if start_line is not None and end_line is not None:
+        sl = max(1, int(start_line))
+        el = max(sl, int(end_line))
+        for r in entry.get("ranges") or []:
+            if not isinstance(r, dict):
+                continue
+            if r.get("sha") != cur_sha or (now - _as_float(r.get("ts"))) >= TTL_S:
+                continue
+            r_sid = str(r.get("session_id") or "")
+            if not r_sid or r_sid == session_id:
+                continue
+            r_sl = int(r.get("start") or 0)
+            r_el = int(r.get("end") or 0)
+            if r_sl <= sl and r_el >= el and r.get("digest"):
+                return {
+                    "rel_path": rel,
+                    "sha": cur_sha,
+                    "start_line": r_sl,
+                    "end_line": r_el,
+                    "symbols": entry.get("symbols") or [],
+                    "text": (
+                        f"// [TokenSafe Shared Workset Hit: {rel}:{r_sl}-{r_el} (sha:{cur_sha[:8]})]\n"
+                        f"{r.get('digest', '')}\n"
+                        f"// Full slice: smart_read_file(path='{rel}', start_line={sl}, end_line={el}, force_full=true)"
+                    ),
+                }
+        # Whole-file sibling digest also covers any slice if present.
+        if entry.get("digest") and entry.get("session_id") and entry.get("session_id") != session_id:
+            return {
+                "rel_path": rel,
+                "sha": cur_sha,
+                "symbols": entry.get("symbols") or [],
+                "text": (
+                    f"// [TokenSafe Shared Workset Hit: {rel}:{sl}-{el} (sha:{cur_sha[:8]})]\n"
+                    f"{entry.get('digest', '')}\n"
+                    f"// Full slice: smart_read_file(path='{rel}', start_line={sl}, end_line={el}, force_full=true)"
+                ),
+            }
+    return None

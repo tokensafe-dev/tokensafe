@@ -537,6 +537,34 @@ class _MetricsAnalyticsMixin:
                 payload,
             )
 
+    def get_last_usage_turn(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Most recent measured usage_turns row for a session (Cold-Cache Guard)."""
+        if not session_id:
+            return None
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT id, turn_index, ts, agent, model, fresh_tokens, "
+                    "cache_read_tokens, cache_write_tokens, output_tokens "
+                    "FROM usage_turns WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": int(row[0] or 0),
+                "turn_index": int(row[1] or 0),
+                "ts": str(row[2] or ""),
+                "agent": str(row[3] or ""),
+                "model": str(row[4] or ""),
+                "fresh_tokens": int(row[5] or 0),
+                "cache_read_tokens": int(row[6] or 0),
+                "cache_write_tokens": int(row[7] or 0),
+                "output_tokens": int(row[8] or 0),
+            }
+        except Exception:
+            return None
+
     def clear_usage_turns(self, session_id: str) -> None:
         """Drops per-turn rows for a session whose transcript was rewritten."""
         try:
@@ -1417,9 +1445,9 @@ class _MetricsAnalyticsMixin:
                         " COALESCE(SUM(CASE WHEN event_type = 'TOOL_CALL' AND (details LIKE '%\"tool\": \"expand_ref\"%' OR details LIKE '%\"action\": \"expand\"%') THEN 1 ELSE 0 END), 0) AS expands,"
                         " COALESCE(SUM(CASE WHEN measurement = 'measured' THEN 1 ELSE 0 END), 0) AS measured_events"
                         " FROM events WHERE id > ? AND measurement <> 'invalid'"
-                        " AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','FOOTER_MISSING',"
+                        " AND event_type NOT IN ('BUDGET_NUDGE','BUDGET_WARNING','COLD_CACHE_WARNING','FOOTER_MISSING',"
                         "  'FOOTER_PRINTED','FOOTER_REMINDER','FOOTER_SERVED','NOTIFICATION_TURN','PRIOR_CONTEXT_INJECTED',"
-                        "  'APPLY_EDITS_NO_PATH','PROTOCOL_REMINDER','SUBAGENT_BUDGET_WARN','SUBAGENT_BUDGET_STOP','TURN_END','TURN_START','TURN_SUPERSEDED',"
+                        "  'APPLY_EDITS_NO_PATH','PROTOCOL_REMINDER','QUOTA_AUTOPILOT_NUDGE','SUBAGENT_BUDGET_WARN','SUBAGENT_BUDGET_STOP','SUBAGENT_GEAR_WARN','TURN_END','TURN_START','TURN_SUPERSEDED',"
                     "  'TURN_STEP','TURN_STEP_REMINDER')"
                         " AND NOT (event_type IN ('MCP_TOOL_USED','TOOL_CALL')"
                         "          AND details LIKE '%\"tool\": \"session_context\"%')"

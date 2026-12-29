@@ -488,6 +488,18 @@ def update_from_transcript(
         tracker.clear_usage_turns(session_id)
     if turn_rows:
         tracker.record_usage_turns(session_id, agent, turn_rows)
+        try:
+            _proxy_live = False
+            if (agent or "").strip().lower() in ("claude_code", "codex", "claude", "openai"):
+                import time as _time
+                from tokensafe.paths import resolve_data_dir
+                _pm = os.path.join(resolve_data_dir(), ".proxy_active")
+                _proxy_live = os.path.exists(_pm) and (_time.time() - os.path.getmtime(_pm) < 120.0)
+            if not _proxy_live:
+                from tokensafe.quota_autopilot import record_turns_batch as _qa_batch
+                _qa_batch(turn_rows, provider=agent, session_id=session_id)
+        except Exception as _ts_exc:
+            _ts_record_swallowed('usage_ledger', _ts_exc)
     if input_rows:
         tracker.record_turn_inputs(session_id, input_rows)
     return {

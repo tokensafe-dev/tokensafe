@@ -44,6 +44,9 @@ CODE_EXTS = {
     ".clj", ".r", ".jl", ".sql", ".sh", ".bash", ".zsh",
 }
 WIDE_READ_EXTS = CODE_EXTS | {".css", ".scss", ".sass", ".less"}
+DOC_DATA_EXTS = frozenset({".md", ".txt", ".log", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv"})
+LARGE_DOC_MIN_LINES = 250
+LARGE_DOC_MIN_BYTES = 16000
 
 # Modern MCP surface plus the legacy FULL_TOOLS names. Bare ambiguous host
 # names (list_dir, grep, glob) are deliberately excluded: a host's native
@@ -433,10 +436,19 @@ def _repeat_read_in_session(session_id: str, path: str) -> bool:
 
 def _max_bounded_lines() -> int:
     raw = os.environ.get("TOKENSAFE_MAX_BOUNDED_READ_LINES")
+    if raw not in (None, ""):
+        try:
+            return max(50, int(raw))
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_BOUNDED_LINES
     try:
-        return max(50, int(raw)) if raw not in (None, "") else DEFAULT_MAX_BOUNDED_LINES
-    except (TypeError, ValueError):
-        return DEFAULT_MAX_BOUNDED_LINES
+        from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+        _qa = _qa_eval()
+        if _qa.enabled and _qa.gear >= 1:
+            return {1: 150, 2: 100, 3: 80}.get(_qa.gear, DEFAULT_MAX_BOUNDED_LINES)
+    except Exception:
+        pass
+    return DEFAULT_MAX_BOUNDED_LINES
 
 
 def _extract_read_bounds(tool_input: Dict[str, Any]) -> Tuple[Optional[int], Optional[int], Optional[int]]:
@@ -494,20 +506,23 @@ def read_facts(tool_input: Dict[str, Any], cwd: str = "",
     if not path or not os.path.isfile(path):
         return None
     ext = os.path.splitext(path)[1].lower()
-    allowed_exts = WIDE_READ_EXTS if is_wide_range else CODE_EXTS
+    is_doc_data = ext in DOC_DATA_EXTS
+    allowed_exts = (WIDE_READ_EXTS | DOC_DATA_EXTS) if is_wide_range else (CODE_EXTS | DOC_DATA_EXTS)
     if ext not in allowed_exts:
         return None
     try:
         opts = _options(agent)
+        min_bytes = LARGE_DOC_MIN_BYTES if is_doc_data else opts["min_bytes"]
+        min_lines = LARGE_DOC_MIN_LINES if is_doc_data else opts["min_lines"]
         size = os.path.getsize(path)
         repeat_entry = _repeat_read_entry(session_id, path)
         repeat = repeat_entry is not None
-        if size < opts["min_bytes"]:
+        if size < min_bytes:
             if not (repeat and size >= REPEAT_READ_MIN_BYTES):
                 return None
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             lines = sum(1 for _ in f)
-        if lines < opts["min_lines"]:
+        if lines < min_lines:
             if not (repeat and lines >= REPEAT_READ_MIN_LINES):
                 return None
         return {
@@ -991,28 +1006,46 @@ def protocol_reminder(tracker: Optional[Any], session_id: str) -> str:
         remind = latest.get("PROTOCOL_REMINDER") or {}
         details = remind.get("details") if isinstance(remind.get("details"), dict) else {}
         reminded_id = int(details.get("bypass_id", 0) or 0)
+        try:
+            existing_guard_id = int(details.get("guard_id", 0) or 0)
+        except (TypeError, ValueError):
+            existing_guard_id = 0
         bypass_id = int(bypass.get("id", 0) or 0)
         if bypass_id <= reminded_id:
             return ""
+        def _rem_details(**extra: Any) -> Dict[str, Any]:
+            out: Dict[str, Any] = {"bypass_id": bypass_id}
+            if existing_guard_id > 0:
+                out["guard_id"] = existing_guard_id
+            out.update(extra)
+            return out
         b_details = bypass.get("details") if isinstance(bypass.get("details"), dict) else {}
         b_kind = str(b_details.get("kind") or "").strip().lower()
         # Clear stale reminders immediately once the agent already switched to
         # the matching TokenSafe MCP tool after the blocked/bypassed call.
         mcp_used = latest.get(_EVENT_MCP_USED) or {}
         mcp_used_id = int(mcp_used.get("id", 0) or 0)
+        is_edit_bypass = b_kind in ("edit", "write")
+        resolved = False
         if mcp_used_id > bypass_id:
             used_tool = str((mcp_used.get("details") or {}).get("tool") or "").strip().lower()
-            is_edit_bypass = b_kind in ("edit", "write")
             resolved = (used_tool in _EDIT_MCP_TOOLS) if is_edit_bypass else (used_tool in _READ_MCP_TOOLS)
-            if resolved:
-                tr.record_event(
-                    session_id=session_id,
-                    event_type="PROTOCOL_REMINDER",
-                    original_tokens=0,
-                    optimized_tokens=0,
-                    details={"bypass_id": bypass_id, "suppressed": "resolved_by_mcp"},
-                )
-                return ""
+        if not resolved and is_edit_bypass:
+            try:
+                _last_be = tr.get_last_event(session_id, "BATCH_EDIT") or {}
+                if int(_last_be.get("id") or 0) > bypass_id:
+                    resolved = True
+            except Exception:
+                pass
+        if resolved:
+            tr.record_event(
+                session_id=session_id,
+                event_type="PROTOCOL_REMINDER",
+                original_tokens=0,
+                optimized_tokens=0,
+                details=_rem_details(suppressed="resolved_by_mcp"),
+            )
+            return ""
         # Do not scold the agent for falling back to native read right after
         # TokenSafe itself degraded/failed in the same session window.
         degraded = latest.get(_EVENT_DEGRADED) or {}
@@ -1025,7 +1058,7 @@ def protocol_reminder(tracker: Optional[Any], session_id: str) -> str:
             event_type="PROTOCOL_REMINDER",
             original_tokens=0,
             optimized_tokens=0,
-            details={"bypass_id": bypass_id},
+            details=_rem_details(),
         )
         return _reminder_text_for(bypass)
     except Exception:

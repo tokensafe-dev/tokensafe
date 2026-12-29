@@ -113,7 +113,11 @@ def _fold_text_for_guard(
     # Quota Autopilot dynamic response cap under Gear 1..3 (zero-touch).
     try:
         from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
-        _qa = _qa_eval()
+        _host_fn = _s("_host_agent_hint")
+        _host_prov = str(_host_fn() or "").strip() if callable(_host_fn) else ""
+        _qa = _qa_eval(provider=_host_prov)
+        if _host_prov and _qa.enabled and _qa.gear == 0 and _qa.used_5h_wqu == 0.0:
+            _qa = _qa_eval()
         if _qa.enabled and _qa.gear >= 1:
             limit_bytes = min(limit_bytes, max(2048, int(_qa.mcp_response_budget_bytes)))
     except Exception as _ts_exc:

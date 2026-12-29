@@ -1415,6 +1415,71 @@ def _find_mapped_test_file(abs_path: str, root: str) -> str:
     return ""
 
 
+_COMPACT_SLICE_EXTS = frozenset({
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java",
+    ".c", ".cpp", ".cs", ".rb", ".php", ".swift", ".kt",
+})
+
+
+def _compact_raw_slice(text: str, ext: str, start_line: int) -> Tuple[str, bool]:
+    """Compact blank-line runs and long comment-only blocks in a RAW_SLICE.
+
+    Pure stdlib; never modifies code lines, strings, or indentation. Returns
+    (compacted_text, changed). Only returns changed=True when token count drops >= 10%.
+    """
+    if ext not in _COMPACT_SLICE_EXTS:
+        return text, False
+    lines = (text or "").splitlines()
+    if len(lines) < 60:
+        return text, False
+    comment_prefix = "#" if ext in (".py", ".rb") else "//"
+    out: List[str] = []
+    blank_run = 0
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        stripped = ln.strip()
+        if not stripped:
+            blank_run += 1
+            if blank_run <= 1:
+                out.append("")
+            i += 1
+            continue
+        blank_run = 0
+        if stripped.startswith(comment_prefix) and not stripped.startswith(("#!", "// [")):
+            j = i + 1
+            while j < len(lines):
+                sj = lines[j].strip()
+                if sj.startswith(comment_prefix) and not sj.startswith(("#!", "// [")):
+                    j += 1
+                else:
+                    break
+            if (j - i) >= 5:
+                a = start_line + i
+                b = start_line + j - 1
+                indent = ln[:len(ln) - len(ln.lstrip())]
+                out.append(f"{indent}{comment_prefix} ... [L{a}-L{b}: {j - i} comment lines omitted]")
+                i = j
+                continue
+        out.append(ln)
+        i += 1
+    candidate = "\n".join(out)
+    if len(candidate) >= len(text) * 0.90:
+        return text, False
+    raw_tok = fget("count_tokens", count_tokens)(text)
+    new_tok = fget("count_tokens", count_tokens)(candidate)
+    if new_tok >= raw_tok * 0.90:
+        return text, False
+    return candidate, True
+
+
+def _make_workset_digest(text: str) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("// [")]
+    defs = [ln for ln in lines if ln.startswith(("def ", "async def ", "class ", "export ", "function ", "func ", "struct ", "impl "))]
+    picked = (defs[:6] + lines[:4]) if defs else lines[:8]
+    return " | ".join(dict.fromkeys(picked))[:450]
+
+
 def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     _args = args if isinstance(args, dict) else {}
     _force_full = bool(_args.get("force_full", False))
@@ -1457,10 +1522,23 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
             _ts_record_swallowed("mcp.read_tools", _ts_exc)
 
     # 1.5 Cross-Agent Shared Working-Set Bus (sibling/subagent hit at identical SHA)
-    if _pre_safe and not _force_full and not _is_partial_args:
+    _can_workset_lookup = (
+        _pre_safe
+        and not _force_full
+        and not _raw_sym
+        and not _args.get("endpoint")
+        and not _args.get("keys")
+        and not _args.get("dep_mode")
+        and not _args.get("targets")
+    )
+    if _can_workset_lookup:
         try:
             from tokensafe import shared_workset as _sw
-            _sib = _sw.lookup_sibling_fact(_root_pre, _abs_pre, session_id=_sid)
+            _ws_sl = int(_args["start_line"]) if _args.get("start_line") is not None else None
+            _ws_el = int(_args["end_line"]) if _args.get("end_line") is not None else None
+            _sib = _sw.lookup_sibling_fact(
+                _root_pre, _abs_pre, session_id=_sid, start_line=_ws_sl, end_line=_ws_el,
+            )
             if _sib:
                 return {"content": [{"type": "text", "text": _sib["text"]}]}
         except Exception as _ts_exc:
@@ -1516,9 +1594,21 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
                 _el = min(_total_ln, int(_raw_el) if _raw_el is not None else _total_ln)
                 from tokensafe import delta_read as _dr
                 _dr.record_delivered_slice(_sid, _abs_pre, _full_src, _sl, _el)
-            if _root_pre and not _is_partial_args and not _is_folded_or_skel and len(_txt_pub) > 80:
+            if _root_pre and not _is_folded_or_skel and len(_txt_pub) > 80 and not _raw_sym:
                 from tokensafe import shared_workset as _sw
-                _sw.publish_fact(_root_pre, _abs_pre, session_id=_sid, digest=_txt_pub[:380])
+                if _is_partial_args:
+                    _rsl = _args.get("start_line")
+                    _rel = _args.get("end_line")
+                    if _rsl is not None and _rel is not None:
+                        _isl, _iel = int(_rsl), int(_rel)
+                        if (_iel - _isl + 1) >= 40:
+                            _sw.publish_fact(
+                                _root_pre, _abs_pre, session_id=_sid,
+                                digest=_make_workset_digest(_txt_pub),
+                                start_line=_isl, end_line=_iel,
+                            )
+                else:
+                    _sw.publish_fact(_root_pre, _abs_pre, session_id=_sid, digest=_make_workset_digest(_txt_pub))
         except Exception as _ts_exc:
             _ts_record_swallowed("mcp.read_tools", _ts_exc)
     try:
@@ -2217,9 +2307,25 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         continuation = ""
         if cut:
             continuation = fget("_slice_continuation", _slice_continuation)(cut, requested_last, range_hash)
+        _raw_orig_tok = fget("count_tokens", count_tokens)(page_text)
+        _slice_compacted = False
+        if not force_full and page_text:
+            _do_compact = fget("os", os).environ.get("TOKENSAFE_COMPACT_RAW_SLICE", "").strip() == "1"
+            if not _do_compact:
+                try:
+                    from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+                    _qa_s = _qa_eval()
+                    _do_compact = bool(_qa_s.enabled and _qa_s.gear >= 1)
+                except Exception:
+                    _do_compact = False
+            if _do_compact:
+                _ext_s = fget("os", os).path.splitext(path)[1].lower()
+                page_text, _slice_compacted = _compact_raw_slice(page_text, _ext_s, slice_first)
         delivered = (
             (prefetch_block or "")
-            + f"// [TOCP Raw Slice: lines {range_label} of {fget('os', os).path.basename(path)}]\n"
+            + f"// [TOCP Raw Slice: lines {range_label} of {fget('os', os).path.basename(path)}"
+            + (" · compacted" if _slice_compacted else "")
+            + "]\n"
             + page_text
             + continuation
         )
@@ -2228,7 +2334,9 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             continuation = fget("_slice_continuation", _slice_continuation)(cut, requested_last)
             delivered = (
                 (prefetch_block or "")
-                + f"// [TOCP Raw Slice: lines {range_label} of {fget('os', os).path.basename(path)}]\n"
+                + f"// [TOCP Raw Slice: lines {range_label} of {fget('os', os).path.basename(path)}"
+                + (" · compacted" if _slice_compacted else "")
+                + "]\n"
                 + page_text
                 + continuation
             )
@@ -2240,13 +2348,16 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         if _sym_tip:
             delivered += _sym_tip
         delivered_tokens = fget("count_tokens", count_tokens)(delivered)
+        _slice_orig_tok = max(delivered_tokens, _raw_orig_tok) if _slice_compacted else delivered_tokens
         tracker.record_event(
             session_id=fget("_mcp_session_id", _mcp_session_id)(),
             event_type="RAW_SLICE",
-            original_tokens=delivered_tokens,
+            original_tokens=_slice_orig_tok,
             optimized_tokens=delivered_tokens,
             details={"file": fget("os", os).path.basename(path), "lines": range_label,
-                     "symbol": sym_clean[:120], "counterfactual": "same_range",
+                     "symbol": sym_clean[:120],
+                     "counterfactual": "same_range",
+                     "compacted": _slice_compacted,
                      "paged": bool(cut)}
         )
         return {"content": [{"type": "text", "text": delivered}]}

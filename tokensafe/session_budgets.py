@@ -218,6 +218,40 @@ def evaluate(session_id: str, tokens_this_request: int = 0) -> Dict[str, Any]:
                 pass
 
 
+_SUBAGENT_GEAR_LIMITS = {
+    1: (60_000, 20),
+    2: (40_000, 12),
+    3: (25_000, 8),
+}
+
+
+def subagent_gear_advisory(
+    session_id: str,
+    *,
+    context_tokens: int = 0,
+    llm_turns: int = 0,
+    provider: str = "",
+) -> Optional[str]:
+    """Return a concise wrap-up advisory for subagents under Autopilot Gear >= 1."""
+    if classify_session(session_id) != "subagent":
+        return None
+    try:
+        from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+        _qa = _qa_eval(provider=provider)
+    except Exception:
+        return None
+    if not _qa.enabled or _qa.gear < 1:
+        return None
+    max_ctx, max_turns = _SUBAGENT_GEAR_LIMITS.get(_qa.gear, (60_000, 20))
+    if int(context_tokens or 0) < max_ctx and int(llm_turns or 0) < max_turns:
+        return None
+    ctx_k = int(context_tokens or 0) // 1000
+    return (
+        f"[TokenSafe Subagent Budget · Gear {_qa.gear} ({_qa.gear_name})]: "
+        f"~{ctx_k}k ctx / {int(llm_turns or 0)} turns — wrap up now and return a concise summary to parent."
+    )
+
+
 def _mark_warned(session_id: str) -> None:
     path = state_path()
     lock_handle = None

@@ -13,7 +13,7 @@ per (turn, band), so a turn cannot warn twice while growing past the next band.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 _EVENT = "BUDGET_WARNING"
 
@@ -67,6 +67,26 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     band = str(budget.get("threshold") or "")
     if budget.get("measurement") != "measured" or budget_pct is None:
         return {}
+    used = int(budget.get("used_tokens") or budget.get("used_estimated") or 0)
+    limit = int(budget.get("effective_limit_tokens") or budget.get("window_tokens") or 0)
+    autopilot_note = ""
+    try:
+        from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+        _qa = _qa_eval(provider="" if host_agent == "auto" else host_agent)
+        if _qa.enabled and _qa.gear >= 1:
+            gear_limit = min(limit or int(_qa.epoch_ceiling), int(_qa.epoch_ceiling))
+            if gear_limit > 0 and gear_limit < limit:
+                limit = gear_limit
+                budget_pct = round(used * 100.0 / max(1, limit), 1)
+                if budget_pct >= 95.0:
+                    band = "critical"
+                elif budget_pct >= 75.0:
+                    band = "warning"
+                else:
+                    band = "ok"
+                autopilot_note = f" [Autopilot Gear {_qa.gear}: {_qa.gear_name}]"
+    except Exception:
+        pass
     if band not in ("warning", "critical"):
         return {}
     try:
@@ -117,12 +137,10 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
                   f"transcript_path='{transcript_path}') now to fold past turns before continuing.")
     else:
         action = str(budget.get("recommendation") or "")
-    used = budget.get("used_tokens") or budget.get("used_estimated") or 0
-    limit = budget.get("effective_limit_tokens") or budget.get("window_tokens") or 0
     window = int(budget.get("window_tokens") or 0)
     lead = "🚨 **Context Budget (URGENT):**" if escalated else "🧠 **Context Budget:**"
     text = (
-        f"{lead} ~{budget_pct}% of the fold budget measured "
+        f"{lead}{autopilot_note} ~{budget_pct}% of the fold budget measured "
         f"({int(used):,}/{int(limit):,} tokens; window {window:,}). {action}"
     )
     try:
@@ -145,3 +163,136 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     except Exception:
         return {}
     return {"text": text, "band": band, "budget_pct": budget_pct}
+
+
+_COLD_EVENT = "COLD_CACHE_WARNING"
+
+
+def _parse_iso_epoch(raw: Any) -> float:
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        import datetime as _dt
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = _dt.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return float(dt.timestamp())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _norm_model_name(name: str) -> str:
+    return str(name or "").strip().lower()
+
+
+def cold_cache_warning(
+    tracker: Any,
+    session_id: str,
+    *,
+    model: str = "",
+    transcript_path: str = "",
+    agent: str = "auto",
+    workspace: str = "",
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Warn before a huge cold-cache spike (idle > TTL or model switch at large ctx).
+
+    Kill switch: TOKENSAFE_COLD_CACHE_GUARD=0.
+    Threshold: TOKENSAFE_COLD_CACHE_GUARD_TOKENS (default 100,000, lowered to Gear ceiling in Gear >= 1).
+    """
+    if os.environ.get("TOKENSAFE_COLD_CACHE_GUARD", "1").strip().lower() in ("0", "false", "no", "off"):
+        return {}
+    if tracker is None or not session_id:
+        return {}
+    get_turn = getattr(tracker, "get_last_usage_turn", None)
+    if not callable(get_turn):
+        return {}
+    row = get_turn(session_id)
+    if not isinstance(row, dict):
+        return {}
+    last_ctx = int(row.get("fresh_tokens") or 0) + int(row.get("cache_read_tokens") or 0)
+    last_model = str(row.get("model") or "").strip()
+    last_turn_id = int(row.get("id") or 0)
+    last_ts = _parse_iso_epoch(row.get("ts"))
+    raw_min = os.environ.get("TOKENSAFE_COLD_CACHE_GUARD_TOKENS", "").strip()
+    try:
+        min_ctx = max(10_000, int(raw_min)) if raw_min else 100_000
+    except (TypeError, ValueError):
+        min_ctx = 100_000
+    host_agent = (agent or "auto").strip().lower()
+    try:
+        from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+        _qa = _qa_eval(provider="" if host_agent == "auto" else host_agent)
+        if _qa.enabled and _qa.gear >= 1:
+            min_ctx = min(min_ctx, int(_qa.epoch_ceiling))
+    except Exception:
+        pass
+    if last_ctx < min_ctx:
+        return {}
+    import time as _time
+    now_ts = float(now if now is not None else _time.time())
+    ttl_s = 290.0
+    try:
+        from tokensafe.proxy_pkg.governor import provider_cache_ttl_seconds
+        ttl_s = float(provider_cache_ttl_seconds(host_agent, model or last_model))
+    except Exception:
+        pass
+    idle_s = max(0.0, now_ts - last_ts) if last_ts > 0 else 0.0
+    is_idle_cold = last_ts > 0 and idle_s >= ttl_s
+    eff_model = (model or "").strip()
+    is_model_switch = bool(eff_model and last_model and _norm_model_name(eff_model) != _norm_model_name(last_model))
+    if not is_idle_cold and not is_model_switch:
+        return {}
+    if is_model_switch and is_idle_cold:
+        reason = "model_switch_and_idle_ttl"
+        cause = f"switched model ({last_model} → {eff_model}) after {int(idle_s)}s idle (TTL ~{int(ttl_s)}s)"
+    elif is_model_switch:
+        reason = "model_switch"
+        cause = f"model changed ({last_model} → {eff_model})"
+    else:
+        reason = "idle_ttl"
+        cause = f"idle {int(idle_s)}s >= ~{int(ttl_s)}s cache TTL"
+    try:
+        already = tracker.get_last_event(session_id, _COLD_EVENT) or {}
+        prev_d = already.get("details") if isinstance(already, dict) else {}
+        if isinstance(prev_d, dict) and int(prev_d.get("last_turn_id") or -1) == last_turn_id and str(prev_d.get("reason") or "") == reason:
+            return {}
+    except Exception:
+        pass
+    capsule_saved = False
+    if transcript_path and os.path.isfile(transcript_path):
+        try:
+            from tokensafe.session_handoff import compile_resume_capsule
+            compile_resume_capsule(transcript_path, workspace or "", session_id=session_id, agent=host_agent)
+            capsule_saved = True
+        except Exception:
+            capsule_saved = False
+    cap_note = " (Resume Capsule saved)" if capsule_saved else ""
+    text = (
+        f"🧊 **Cold-Cache Guard:** context is ~{last_ctx:,} tokens and {cause} — "
+        f"continuing here will bill ~{last_ctx:,} fresh uncached tokens. "
+        f"Run /compact or open a new session{cap_note} before continuing."
+    )
+    try:
+        tracker.record_event(
+            session_id=session_id,
+            event_type=_COLD_EVENT,
+            original_tokens=0,
+            optimized_tokens=0,
+            details={
+                "last_turn_id": last_turn_id,
+                "last_ctx": last_ctx,
+                "idle_s": round(idle_s, 1),
+                "ttl_s": ttl_s,
+                "reason": reason,
+                "prev_model": last_model,
+                "model": eff_model or last_model,
+                "capsule_saved": capsule_saved,
+            },
+        )
+    except Exception:
+        return {}
+    return {"text": text, "reason": reason, "last_ctx": last_ctx, "idle_s": round(idle_s, 1)}
