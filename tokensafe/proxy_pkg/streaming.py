@@ -4,6 +4,7 @@ from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 import json
 import os
 import queue
+import secrets
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -58,8 +59,11 @@ class EventBroadcaster:
                 self._subscribers.remove(d)
                 try:
                     d.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
                     d.put_nowait(None)
-                except Exception:
+                except queue.Full:
                     pass
 
 
@@ -77,7 +81,7 @@ class _OpenAISSEToAnthropicTranslator:
         self._tool_open: Dict[int, int] = {}
         self._open_tool_blocks: Dict[int, int] = {}
         self._block_index = -1
-        self._msg_id = f"msg_{int(time.time() * 1000)}"
+        self._msg_id = f"msg_{int(time.time() * 1000)}_{secrets.token_hex(4)}"
         self._done = False
         self._finished = False
         self._usage_out = 0
@@ -225,7 +229,7 @@ class _AnthropicSSETranslator:
         self.model = model or "claude"
         self._buf = b""
         self._tool_blocks: Dict[int, Dict[str, Any]] = {}
-        self._chunk_id = f"chatcmpl-{int(time.time() * 1000)}"
+        self._chunk_id = f"chatcmpl-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
         self._done = False
         self._usage_in = 0
 
@@ -255,15 +259,23 @@ class _AnthropicSSETranslator:
                 return
             cls._global_model_state_ts = now
             cls._global_model_state_model = model
-        try:
-            from tokensafe.paths import resolve_data_dir
-            state_path = os.path.join(resolve_data_dir(), "proxy_state.json")
-            tmp = f"{state_path}.tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"model": str(model or "")[:64], "ts": now}, f)
-            os.replace(tmp, state_path)
-        except Exception as _ts_exc:
-            _ts_record_swallowed('proxy_pkg.streaming', _ts_exc)
+            tmp = ""
+            try:
+                from tokensafe.paths import resolve_data_dir
+                state_path = os.path.join(resolve_data_dir(), "proxy_state.json")
+                tmp = f"{state_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"model": str(model or "")[:64], "ts": now}, f)
+                os.replace(tmp, state_path)
+                tmp = ""
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.streaming', _ts_exc)
+            finally:
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
 
     def _handle_event(self, event: str, data: Dict[str, Any]) -> bytes:
         out = b""

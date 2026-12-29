@@ -361,7 +361,7 @@ class TestEvidenceAndCritic(unittest.TestCase):
         class _Resp:
             status = 200
 
-            def read(self):
+            def read(self, amt=None):
                 return json.dumps({"success": True, "result": "(AUDIT x [ ])"}).encode("utf-8")
 
             def __enter__(self):

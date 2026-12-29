@@ -184,6 +184,8 @@ class PromptCacheNormalizer:
         """
         _, meta_a = cls.normalize_messages(messages_a, tools=tools)
         _, meta_b = cls.normalize_messages(messages_b, tools=tools)
+        if not meta_a.get("prefix_hash") and not meta_b.get("prefix_hash") and not (meta_a.get("normalized_tools") or meta_b.get("normalized_tools")):
+            return False
         hash_a = meta_a.get("prefix_hash") or cls.compute_prefix_hash(json.dumps(meta_a.get("normalized_tools") or []))
         hash_b = meta_b.get("prefix_hash") or cls.compute_prefix_hash(json.dumps(meta_b.get("normalized_tools") or []))
         return hash_a == hash_b
@@ -303,7 +305,7 @@ class PromptCacheNormalizer:
                     last_static_idx = idx
             else:
                 seen_non_static = True
-                if idx < last_idx and role in ("user", "system"):
+                if idx < last_idx and role in ("user", "system", "assistant"):
                     if isinstance(content, str):
                         msg_copy["content"] = cls._strip_history_volatile(content)
                     elif isinstance(content, list):
@@ -370,6 +372,25 @@ class PromptCacheNormalizer:
         if provider == "anthropic":
             _enforce_monotonic_cache_ttl(norm_tools, normalized)
 
+        effective_ttl = "1h" if use_1h else "5m"
+        if provider == "anthropic" and breakpoints_injected > 0:
+            has_1h = any(
+                isinstance(item, dict) and isinstance(item.get("cache_control"), dict) and item["cache_control"].get("ttl") == "1h"
+                for item in (norm_tools or [])
+            )
+            if not has_1h:
+                for m in normalized:
+                    if not isinstance(m, dict):
+                        continue
+                    c = m.get("content")
+                    if isinstance(c, list) and any(
+                        isinstance(b, dict) and isinstance(b.get("cache_control"), dict) and b["cache_control"].get("ttl") == "1h"
+                        for b in c
+                    ):
+                        has_1h = True
+                        break
+            effective_ttl = "1h" if has_1h else "5m"
+
         meta: Dict[str, Any] = {
             "prefix_tokens": prefix_tokens,
             "prefix_hash": prefix_hash,
@@ -377,7 +398,7 @@ class PromptCacheNormalizer:
             "cache_control_injected": breakpoints_injected > 0,
             "breakpoints_injected": breakpoints_injected,
             "provider": provider,
-            "cache_ttl": "1h" if use_1h else "5m",
+            "cache_ttl": effective_ttl,
         }
         if prefix_hash:
             meta["prompt_cache_key"] = prefix_hash[:32]

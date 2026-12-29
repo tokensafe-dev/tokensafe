@@ -14,7 +14,7 @@ class _FakeHTTPResp:
         self.status = status
         self._raw = json.dumps(body).encode("utf-8")
 
-    def read(self):
+    def read(self, amt=None):
         return self._raw
 
     def __enter__(self):

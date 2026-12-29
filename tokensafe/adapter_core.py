@@ -14,6 +14,7 @@ Design rules (see METRICS.md):
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
+import stat
 import sys
 import re
 import json
@@ -183,7 +184,10 @@ def _sniff_transcript_model(transcript_path: str) -> str:
     if not path:
         return ""
     try:
-        mtime = os.path.getmtime(path)
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        mtime = st.st_mtime
     except OSError:
         return ""
     cached = _MODEL_TRANSCRIPT_CACHE.get(path)
@@ -405,7 +409,11 @@ def guard_pre_pr_command(command: str, agent: str, session_id: str = "", cwd: st
     working tree, and resolves the git toplevel so subdirectory pushes still see
     the whole repository.
     """
-    if not command or not re.search(r"\b(?:git(?:\s+-C\s+\S+)?\s+push|gh\s+pr\s+create)\b", command):
+    if not command or not re.search(
+        r"\b(?:git(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree)(?:=|\s+)\S+|--no-pager|-p|--bare))*\s+push"
+        r"|gh(?:\s+(?:-R|--repo)(?:=|\s+)\S+)*\s+pr\s+create)\b",
+        command,
+    ):
         return None
     ws = os.path.abspath(cwd or os.getcwd())
     try:
@@ -634,8 +642,10 @@ def _normalize_read_range(tool_input: Optional[Dict[str, Any]], offset: Any = No
 def _slice_text_for_range(real_path: str, range_key: str, bound_a: Optional[int], bound_b: Optional[int]) -> str:
     try:
         with open(real_path, "r", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read(_READ_DEDUPE_MAX_BYTES)
+            raw = fh.read(_READ_DEDUPE_MAX_BYTES + 1)
     except OSError:
+        return ""
+    if len(raw) > _READ_DEDUPE_MAX_BYTES:
         return ""
     if range_key == "full":
         return raw
@@ -792,9 +802,16 @@ def guard_read(
         # bundles and lockfiles from being read as prose, and its advice
         # ("scoped_search or grep a symbol") is meaningless for a PNG.
         return result
-    normalized = file_path.replace("\\", "/")
+    normalized = os.path.normpath(file_path).replace("\\", "/")
+    _cand_paths = [file_path.replace("\\", "/"), normalized]
+    try:
+        _abs_check = os.path.abspath(os.path.join(cwd, file_path) if (cwd and not os.path.isabs(file_path)) else file_path)
+        if os.path.exists(_abs_check):
+            _cand_paths.append(os.path.realpath(_abs_check).replace("\\", "/"))
+    except OSError:
+        pass
     for pat in _JUNK_READ_PATTERNS:
-        if re.search(pat, normalized):
+        if any(re.search(pat, cp) for cp in _cand_paths):
             est, basis = _junk_read_counterfactual(file_path, cwd)
             tracker = _get_tracker()
             if tracker:
@@ -882,15 +899,19 @@ def extract_write_content(tool_name: str, tool_input: Dict[str, Any]) -> str:
     Replacement. Empty when the payload carries no writable text."""
     if not isinstance(tool_input, dict):
         return ""
-    if tool_name == "MultiEdit":
-        edits = tool_input.get("edits")
-        if isinstance(edits, list):
-            return "\n".join(
-                str((e or {}).get("new_string") or "")
-                for e in edits if isinstance(e, dict)
-            )
-        return ""
-    for key in ("new_string", "NewString", "new_str", "Replacement", "content", "Content", "file_text"):
+    edits = tool_input.get("edits") if isinstance(tool_input.get("edits"), list) else tool_input.get("Edits")
+    if isinstance(edits, list) and (tool_name == "MultiEdit" or edits):
+        parts = []
+        for e in edits:
+            if not isinstance(e, dict):
+                continue
+            for ek in ("new_string", "NewString", "new_str", "new_text", "replacement", "Replacement", "new_content"):
+                if e.get(ek):
+                    parts.append(str(e[ek]))
+                    break
+        if parts or tool_name == "MultiEdit":
+            return "\n".join(parts)
+    for key in ("new_string", "NewString", "new_str", "new_text", "replacement", "Replacement", "new_content", "content", "Content", "file_text"):
         if tool_input.get(key):
             return str(tool_input.get(key))
     return ""
@@ -950,10 +971,15 @@ def guard_write(file_path: str, content: str, append: bool = False, agent: str =
     result = {"decision": "allow", "reason": "", "saved_tokens": 0}
     if not file_path or append or not isinstance(content, str) or not content:
         return result
+    mode = output_guard_mode()
+    if mode == "off":
+        return result
     path = file_path.replace("\\", "/")
     if not os.path.isfile(path):
         return result
     try:
+        if os.path.getsize(path) > 500_000:
+            return result
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             existing_text = f.read()
     except Exception:
@@ -967,9 +993,6 @@ def guard_write(file_path: str, content: str, append: bool = False, agent: str =
     # Output a surgical edit of the same change would have left out. A genuine
     # rewrite (most lines change) meters ~0: an edit would have cost more.
     overspend_tokens = max(0, content_tokens - surgical_edit_tokens)
-    mode = output_guard_mode()
-    if mode == "off":
-        return result
     tracker = _get_tracker()
 
     def _emit(decision: str, reason: str) -> Dict[str, Any]:
@@ -1694,8 +1717,8 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
         except Exception as _ts_exc:
             _ts_record_swallowed('adapter_core', _ts_exc)
         rewrite = guard_edit_rewrite(file_path, tool_input, agent, session_id, transcript_path=tp)
-        if rewrite["decision"] == "ask":
-            return _cc_decision("ask", rewrite["reason"])
+        if rewrite["decision"] in ("deny", "ask"):
+            return _cc_decision(rewrite["decision"], rewrite["reason"])
         # Advisory only, and only for hosts whose PreToolUse schema documents
         # additionalContext (Claude Code): omitting permissionDecision keeps the
         # normal permission flow, while returning "allow" used to auto-approve edits.

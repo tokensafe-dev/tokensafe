@@ -262,8 +262,8 @@ def _prune_events(events: List[Any], now: float) -> List[List[Any]]:
                 wqu = float(ev[1])
             except (TypeError, ValueError):
                 continue
-            if cutoff <= ts <= now + 60.0 and wqu >= 0:
-                kept.append([ts, wqu])
+            if cutoff <= ts <= now + 3600.0 and wqu >= 0:
+                kept.append([min(ts, now), wqu])
     if len(kept) > MAX_EVENTS_PER_BUCKET:
         kept.sort(key=lambda e: e[0])
         kept = kept[-MAX_EVENTS_PER_BUCKET:]

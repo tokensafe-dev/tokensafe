@@ -111,6 +111,9 @@ def _locked_state():
     kind = ""
     try:
         kind = lock_file(handle, 1.0)
+        if not kind:
+            yield None
+            return
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -121,24 +124,42 @@ def _locked_state():
         data.setdefault("version", 1)
         data.setdefault("entries", {})
         data.setdefault("commands", {})
+        data.setdefault("passed_commands", {})
+
+        def _prune_map(m: Any) -> Dict[str, Any]:
+            now_ts = time.time()
+            if not isinstance(m, dict):
+                return {}
+            if TTL_SECONDS > 0:
+                out = {
+                    k: v for k, v in m.items()
+                    if isinstance(v, dict) and now_ts - float(v.get("ts") or 0) < TTL_SECONDS
+                }
+            else:
+                out = {k: v for k, v in m.items() if isinstance(v, dict)}
+            if len(out) > MAX_ENTRIES:
+                newest = sorted(out.items(), key=lambda kv: float(kv[1].get("ts") or 0))
+                out = dict(newest[-MAX_ENTRIES:])
+            return out
 
         def save() -> None:
-            now = time.time()
-            entries = {
-                k: v
-                for k, v in (data.get("entries") or {}).items()
-                if isinstance(v, dict) and TTL_SECONDS > 0 and now - float(v.get("ts") or 0) < TTL_SECONDS
-            }
-            if len(entries) > MAX_ENTRIES:
-                newest = sorted(entries.items(), key=lambda kv: float(kv[1].get("ts") or 0))
-                entries = dict(newest[-MAX_ENTRIES:])
-            data["entries"] = entries
+            data["entries"] = _prune_map(data.get("entries"))
+            data["commands"] = _prune_map(data.get("commands"))
+            data["passed_commands"] = _prune_map(data.get("passed_commands"))
             import threading as _threading
             tmp = f"{path}.{os.getpid()}.{_threading.get_ident()}.tmp"
             try:
                 with open(tmp, "w", encoding="utf-8") as fh:
                     json.dump(data, fh)
-                os.replace(tmp, path)
+                for _attempt in range(2):
+                    try:
+                        os.replace(tmp, path)
+                        break
+                    except PermissionError:
+                        if _attempt == 0 and os.name == "nt":
+                            time.sleep(0.02)
+                            continue
+                        raise
             except OSError:
                 try:
                     os.unlink(tmp)

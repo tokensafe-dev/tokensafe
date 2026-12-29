@@ -843,7 +843,7 @@ def _translate_responses_payload_to_openai(payload: Dict[str, Any]) -> Dict[str,
                 # equivalent; its readable summary is all such an upstream takes.
                 summary = _responses_text(item.get("summary"))
                 if summary:
-                    messages.append({"role": "system", "content": summary})
+                    messages.append({"role": "assistant", "content": f"[Reasoning summary]: {summary}"})
 
     out: Dict[str, Any] = {
         "model": str(payload.get("model") or ""),

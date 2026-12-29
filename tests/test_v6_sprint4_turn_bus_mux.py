@@ -244,16 +244,14 @@ class TestV6Sprint4(unittest.TestCase):
             ],
         }
         unwrapped = tool_compressor.demultiplex_tool_calls(resp_oai, {"ok_a", "ok_b"})
-        self.assertEqual(unwrapped, 4)
+        self.assertEqual(unwrapped, 2)
         tcs = resp_oai["choices"][2]["message"]["tool_calls"]
         self.assertEqual(tcs[5]["function"]["name"], "ok_a")
         self.assertEqual(json.loads(tcs[5]["function"]["arguments"]), {"k": 1})
-        self.assertEqual(tcs[6]["function"]["name"], "ok_b")
-        self.assertEqual(json.loads(tcs[6]["function"]["arguments"]), {})
+        self.assertEqual(tcs[6]["function"]["name"], "ts_tool_invoke")
         self.assertEqual(resp_oai["content"][2]["name"], "ok_a")
         self.assertEqual(resp_oai["content"][2]["input"], {"x": 2})
-        self.assertEqual(resp_oai["content"][3]["name"], "ok_b")
-        self.assertEqual(resp_oai["content"][3]["input"], {})
+        self.assertEqual(resp_oai["content"][3]["name"], "ts_tool_invoke")
 
 
 if __name__ == "__main__":

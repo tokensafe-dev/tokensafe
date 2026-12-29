@@ -44,11 +44,22 @@ _SCRUB_ENV_EXACT = frozenset(
         "CLERK_SECRET_KEY",
         "NPM_TOKEN",
         "PYPI_TOKEN",
+        "SLACK_WEBHOOK_URL",
+        "DISCORD_WEBHOOK_URL",
+        "SENDGRID_API_KEY",
+        "AZURE_CLIENT_SECRET",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "DATABASE_PASSWORD",
+        "PGPASSWORD",
+        "MYSQL_PWD",
+        "REDIS_PASSWORD",
+        "JWT_SECRET",
+        "SESSION_SECRET",
     }
 )
 _SCRUB_ENV_RE = re.compile(
-    r"(?:_PRIVATE_KEY|_WEBHOOK_SECRET|_SECRET_KEY|_ACCESS_KEY|_SIGNING_KEY|_ENCRYPTION_KEY|"
-    r"_MASTER_KEY|_LICENSE_KEY|_AUTH_TOKEN|_API_KEY|_TOKEN|_PASSWORD|_PASSWD|_SECRET)$",
+    r"(?:^|_)(?:PRIVATE_KEY|WEBHOOK_SECRET|SECRET_KEY|ACCESS_KEY|SIGNING_KEY|ENCRYPTION_KEY|"
+    r"MASTER_KEY|LICENSE_KEY|AUTH_TOKEN|API_KEY|CLIENT_SECRET|TOKEN|PASSWORD|PASSWD|PWD|SECRET|CREDENTIAL|CREDENTIALS)(?:$|_)",
     re.IGNORECASE,
 )
 
@@ -76,7 +87,7 @@ def validate_git_ref(ref: str, *, allow_empty: bool = False) -> str:
         raise ValueError(f"git ref must not start with '-': {text!r}")
     if _CONTROL_OR_SPACE_RE.search(text):
         raise ValueError(f"git ref contains invalid whitespace or control character: {text!r}")
-    if ".." in text and not text.startswith("@{"):
+    if ".." in text:
         raise ValueError(f"git ref must not contain '..': {text!r}")
     if ":" in text:
         raise ValueError(f"git ref must not contain ':': {text!r}")
@@ -123,37 +134,55 @@ def append_jsonl_secure(
     fsync: bool = True,
 ) -> None:
     """Append one JSONL line with 0o600 permissions, optional fsync, and size rotation."""
+    from tokensafe.bounded_flock import lock_file, unlock_file
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    if max_bytes > 0 and backup_count > 0:
-        try:
-            if os.path.isfile(path) and os.path.getsize(path) >= max_bytes:
-                for idx in range(backup_count, 0, -1):
-                    src = path if idx == 1 else f"{path}.{idx - 1}"
-                    dst = f"{path}.{idx}"
-                    if os.path.exists(src):
-                        os.replace(src, dst)
-        except OSError:
-            pass
-    flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
-    fd = os.open(path, flags, 0o600)
+    lock_fh = None
+    lock_kind = ""
     try:
         try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
-        payload = (line if line.endswith("\n") else line + "\n").encode("utf-8")
-        with os.fdopen(fd, "ab") as fh:
-            fd = -1
-            fh.write(payload)
-            fh.flush()
-            if fsync:
+            lock_fh = open(path + ".lock", "a+b")
+            lock_kind = lock_file(lock_fh, 1.0)
+        except OSError:
+            lock_fh = None
+            lock_kind = ""
+        if max_bytes > 0 and backup_count > 0:
+            try:
+                if os.path.isfile(path) and os.path.getsize(path) >= max_bytes:
+                    for idx in range(backup_count, 0, -1):
+                        src = path if idx == 1 else f"{path}.{idx - 1}"
+                        dst = f"{path}.{idx}"
+                        if os.path.exists(src):
+                            os.replace(src, dst)
+            except OSError:
+                pass
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
+        fd = os.open(path, flags, 0o600)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            payload = (line if line.endswith("\n") else line + "\n").encode("utf-8")
+            with os.fdopen(fd, "ab") as fh:
+                fd = -1
+                fh.write(payload)
+                fh.flush()
+                if fsync:
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+        finally:
+            if fd >= 0:
                 try:
-                    os.fsync(fh.fileno())
+                    os.close(fd)
                 except OSError:
                     pass
     finally:
-        if fd >= 0:
+        if lock_fh is not None:
+            if lock_kind:
+                unlock_file(lock_fh, lock_kind)
             try:
-                os.close(fd)
+                lock_fh.close()
             except OSError:
                 pass

@@ -99,7 +99,7 @@ class TestReviewOptimizations(unittest.TestCase):
                 def __exit__(self, *args):
                     return False
 
-                def read(self):
+                def read(self, amt=None):
                     payload = {
                         "success": True,
                         "result": json.dumps({"findings": [{

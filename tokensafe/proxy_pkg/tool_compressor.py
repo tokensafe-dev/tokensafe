@@ -473,8 +473,13 @@ def demultiplex_tool_calls(resp_json: Dict[str, Any], allowed_names: Optional[se
                 try:
                     _raw_ra = json.loads(_raw_ra)
                 except ValueError:
-                    _raw_ra = {}
-            real_args = _raw_ra if isinstance(_raw_ra, dict) else {}
+                    continue
+            if _raw_ra is None:
+                real_args = {}
+            elif isinstance(_raw_ra, dict):
+                real_args = _raw_ra
+            else:
+                continue
             if not real_name or real_name not in allowed:
                 continue
             fn["name"] = real_name
@@ -494,8 +499,13 @@ def demultiplex_tool_calls(resp_json: Dict[str, Any], allowed_names: Optional[se
             try:
                 _raw_ra = json.loads(_raw_ra)
             except ValueError:
-                _raw_ra = {}
-        real_args = _raw_ra if isinstance(_raw_ra, dict) else {}
+                continue
+        if _raw_ra is None:
+            real_args = {}
+        elif isinstance(_raw_ra, dict):
+            real_args = _raw_ra
+        else:
+            continue
         if not real_name or real_name not in allowed:
             continue
         blk["name"] = real_name

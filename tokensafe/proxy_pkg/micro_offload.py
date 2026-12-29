@@ -172,7 +172,7 @@ def discover_local_slm(*, force: bool = False) -> Optional[Dict[str, str]]:
             with _SLM_OPENER.open(req, timeout=_PROBE_TIMEOUT_S) as resp:
                 if getattr(resp, "status", 200) != 200:
                     continue
-                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                body = json.loads(resp.read(256 * 1024).decode("utf-8", errors="replace"))
             model_id = _pick_best_model_id(body)
             if model_id:
                 found = {"kind": kind, "base_url": base_url, "model": model_id}
@@ -236,9 +236,13 @@ def classify_offload_eligibility(
     last_msg = messages[-1] if isinstance(messages[-1], dict) else {}
     last_role = str(last_msg.get("role") or "")
     user_txt = _last_user_text(messages)
+    recent_user_txt = "\n".join(
+        _text_of_message(m)
+        for m in [m for m in messages if isinstance(m, dict) and m.get("role") == "user"][-3:]
+    )
     has_err = last_role == "tool" and _tool_msg_has_error(last_msg)
     is_deep = bool(_DEEP_REASONING_RE.search(user_txt))
-    is_sec = bool(_SECURITY_CRITICAL_RE.search(user_txt))
+    is_sec = bool(_SECURITY_CRITICAL_RE.search(recent_user_txt))
     readonly_tools = _only_readonly_tools(payload.get("tools"))
 
     # Never offload security-critical turns or active tool errors to tiny micro-context.
@@ -488,7 +492,7 @@ def call_local_slm_chat(
     )
     try:
         with _SLM_OPENER.open(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}

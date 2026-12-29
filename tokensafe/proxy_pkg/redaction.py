@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.parse
@@ -795,6 +796,12 @@ def prepend_system_context(payload: Dict[str, Any], messages: List[Any], build,
         if blocks:
             first["content"] = "\n".join(blocks) + "\n" + first["content"]
         return True
+    if first.get("role") == "system" and isinstance(first.get("content"), list):
+        existing = "".join(str(b.get("text") or "") for b in first["content"] if isinstance(b, dict))
+        blocks = build(existing)
+        if blocks:
+            first["content"] = [{"type": "text", "text": "\n".join(blocks)}] + first["content"]
+        return True
     system = payload.get("system")
     if isinstance(system, str):
         blocks = build(system)
@@ -862,6 +869,28 @@ def _is_self_url(url: str) -> bool:
 UPSTREAM_HINT_HEADER = "x-tokensafe-upstream"
 
 
+def _parse_ip_or_legacy(host: str):
+    """Parse standard IPv4/IPv6 literals and legacy inet_aton forms (hex/octal/short)."""
+    bare = host.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(bare)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(bare))
+    except OSError:
+        return None
+
+
+def _is_blocked_upstream_ip(ip: Any, allow_local: bool) -> bool:
+    addr = getattr(ip, "ipv4_mapped", None) or ip
+    if addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+        return True
+    if not allow_local and (addr.is_loopback or addr.is_private):
+        return True
+    return False
+
+
 def upstream_hint(headers: Any) -> str:
     """The upstream a host named for this request, or ''.
 
@@ -888,14 +917,20 @@ def upstream_hint(headers: Any) -> str:
     allow_local = os.environ.get("TOKENSAFE_ALLOW_LOCAL_UPSTREAM", "").strip().lower() in ("1", "true", "yes")
     if not allow_local and (host in ("localhost", "localhost.localdomain") or host.endswith(".localhost")):
         return ""
-    try:
-        ip = ipaddress.ip_address(host.split("%", 1)[0])
-        if ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+    ip = _parse_ip_or_legacy(host)
+    if ip is not None:
+        if _is_blocked_upstream_ip(ip, allow_local):
             return ""
-        if not allow_local and (ip.is_loopback or ip.is_private):
-            return ""
-    except ValueError:
-        pass
+    elif not allow_local:
+        try:
+            infos = socket.getaddrinfo(host, None)
+            for info in infos:
+                sock_addr = info[4][0] if info and len(info) > 4 and info[4] else ""
+                res_ip = _parse_ip_or_legacy(str(sock_addr)) if sock_addr else None
+                if res_ip is not None and _is_blocked_upstream_ip(res_ip, False):
+                    return ""
+        except OSError:
+            pass
     if _is_self_url(raw):
         return ""
     return raw

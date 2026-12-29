@@ -205,9 +205,19 @@ def _result_text(content: Any) -> str:
 def _set_result_text(msg: Dict[str, Any], new_text: str) -> None:
     content = msg.get("content")
     if isinstance(content, list):
-        # Preserve non-text blocks (e.g. images) if present.
-        non_text = [b for b in content if not (isinstance(b, dict) and b.get("type") == "text")]
-        msg["content"] = [{"type": "text", "text": new_text}] + non_text
+        # Preserve original order of non-text blocks (e.g. images).
+        out: List[Any] = []
+        replaced = False
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "text":
+                if not replaced:
+                    out.append({"type": "text", "text": new_text})
+                    replaced = True
+            else:
+                out.append(b)
+        if not replaced:
+            out.append({"type": "text", "text": new_text})
+        msg["content"] = out
     else:
         msg["content"] = new_text
 
@@ -375,6 +385,8 @@ def _compact_raw_result(
     cand_tok = count_tokens(candidate)
     prelim_saved = orig_tok - cand_tok
     if prelim_saved < DEFAULT_MIN_SAVED_TOKENS or cand_tok > orig_tok * DEFAULT_MAX_RATIO:
+        return None
+    if (orig_tok - (cand_tok + 28)) < DEFAULT_MIN_SAVED_TOKENS or (cand_tok + 28) > orig_tok * DEFAULT_MAX_RATIO:
         return None
     final_text = _ensure_ingress_anchor(candidate, raw_text, tool_name, prelim_saved)
     final_tok = count_tokens(final_text)

@@ -16,7 +16,19 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-_WS_LOCK = threading.Lock()
+_WS_LOCKS_GUARD = threading.Lock()
+_WS_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _ws_lock_for(path: str) -> threading.Lock:
+    with _WS_LOCKS_GUARD:
+        lk = _WS_LOCKS.get(path)
+        if lk is None:
+            if len(_WS_LOCKS) >= 256:
+                _WS_LOCKS.clear()
+            lk = threading.Lock()
+            _WS_LOCKS[path] = lk
+        return lk
 
 from tokensafe.atomic_io import write_text_atomic
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
@@ -118,7 +130,7 @@ def publish_fact(
     try:
         from tokensafe.bounded_flock import lock_file, unlock_file
         os.makedirs(os.path.dirname(bp) or ".", exist_ok=True)
-        with _WS_LOCK, open(bp + ".lock", "a+b") as _lf:
+        with _ws_lock_for(bp), open(bp + ".lock", "a+b") as _lf:
             _lk = lock_file(_lf, 1.0)
             if not _lk:
                 return False

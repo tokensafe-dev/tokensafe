@@ -25,8 +25,11 @@ import json
 import time
 import hashlib
 import tempfile
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
+from tokensafe.atomic_io import write_text_atomic
+from tokensafe.bounded_flock import lock_file, unlock_file
 from tokensafe.paths import resolve_data_dir
 from tokensafe.win_paths import state_key
 
@@ -89,21 +92,32 @@ def _load_state() -> Dict[str, Any]:
         return {}
 
 
-def _save_state(state: Dict[str, Any]) -> None:
+@contextmanager
+def _state_lock(target_path: str):
+    os.makedirs(os.path.dirname(target_path) or ".", exist_ok=True)
+    fh = None
+    kind = ""
     try:
-        target = _state_path()
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".file_state_", dir=os.path.dirname(target))
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(state, f)
-            os.replace(tmp, target)
-        except Exception:
+            fh = open(target_path + ".lock", "a+b")
+            kind = lock_file(fh, 1.0)
+        except OSError:
+            fh = None
+            kind = ""
+        yield bool(kind)
+    finally:
+        if fh is not None:
+            if kind:
+                unlock_file(fh, kind)
             try:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
+                fh.close()
             except OSError:
                 pass
+
+
+def _save_state(state: Dict[str, Any]) -> None:
+    try:
+        write_text_atomic(_state_path(), json.dumps(state))
     except Exception as _ts_exc:
         _ts_record_swallowed('file_state', _ts_exc)
 
@@ -165,11 +179,12 @@ def record_seen(path: str, ranges: Optional[List[Any]] = None) -> bool:
             blob = f.read()
     except FileNotFoundError:
         try:
-            state = _prune_state(_load_state())
-            if any(key in state for key in keys):
-                for key in keys:
-                    state.pop(key, None)
-                _save_state(state)
+            with _state_lock(_state_path()):
+                state = _prune_state(_load_state())
+                if any(key in state for key in keys):
+                    for key in keys:
+                        state.pop(key, None)
+                    _save_state(state)
         except Exception as _ts_exc:
             _ts_record_swallowed('file_state', _ts_exc)
         return False
@@ -177,7 +192,6 @@ def record_seen(path: str, ranges: Optional[List[Any]] = None) -> bool:
         return False
     try:
         sha = hashlib.sha256(blob).hexdigest()
-        state = _prune_state(_load_state())
         norm_ranges: List[List[int]] = []
         if ranges:
             for item in ranges:
@@ -188,20 +202,22 @@ def record_seen(path: str, ranges: Optional[List[Any]] = None) -> bool:
                 except (TypeError, ValueError, IndexError):
                     continue
         entry: Dict[str, Any] = {"sha": sha, "ts": time.time(), "size": len(blob)}
-        for key in keys:
-            prev = state.get(key) if isinstance(state.get(key), dict) else None
-            merged = list(norm_ranges)
-            if prev and prev.get("sha") == sha and isinstance(prev.get("ranges"), list):
-                for r in prev["ranges"]:
-                    if isinstance(r, list) and len(r) == 2 and r not in merged:
-                        merged.append(r)
-            cur_entry = dict(entry)
-            if merged:
-                cur_entry["ranges"] = merged[-16:]
-            state[key] = cur_entry
-        # Trim AFTER insertion so the cap holds on the saved snapshot too.
-        state = _prune_state(state)
-        _save_state(state)
+        with _state_lock(_state_path()):
+            state = _prune_state(_load_state())
+            for key in keys:
+                prev = state.get(key) if isinstance(state.get(key), dict) else None
+                merged = list(norm_ranges)
+                if prev and prev.get("sha") == sha and isinstance(prev.get("ranges"), list):
+                    for r in prev["ranges"]:
+                        if isinstance(r, list) and len(r) == 2 and r not in merged:
+                            merged.append(r)
+                cur_entry = dict(entry)
+                if merged:
+                    cur_entry["ranges"] = merged[-16:]
+                state[key] = cur_entry
+            # Trim AFTER insertion so the cap holds on the saved snapshot too.
+            state = _prune_state(state)
+            _save_state(state)
         return True
     except Exception:
         return False
@@ -222,8 +238,13 @@ def check_stale(path: str) -> Optional[Dict[str, Any]]:
         if not entries:
             return None
         entry = max(entries, key=lambda item: float(item.get("ts") or 0))
-        with open(keys[0], "rb") as f:
-            blob = f.read()
+        abs_p = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isfile(abs_p) or os.path.getsize(abs_p) > _MAX_FILE_BYTES:
+            return None
+        with open(abs_p, "rb") as f:
+            blob = f.read(_MAX_FILE_BYTES + 1)
+        if len(blob) > _MAX_FILE_BYTES:
+            return None
         sha = hashlib.sha256(blob).hexdigest()
         if sha == entry.get("sha"):
             return None
@@ -345,16 +366,17 @@ def record_read_slice(
     """Remember a delivered slice for Delta / Diff-on-Re-Read (Layer 1)."""
     if not _delta_cache_enabled() or not abs_path or not slice_text or len(slice_text) > 120_000:
         return
-    state = _load_deltas()
-    key = _read_delta_key(session_id, abs_path, slice_key)
-    state[key] = {
-        "session_id": str(session_id or "default"),
-        "sha": str(file_sha or ""),
-        "text": slice_text,
-        "step": int(step_no or 0),
-        "ts": time.time(),
-    }
-    _save_deltas(state)
+    with _state_lock(_delta_cache_path()):
+        state = _load_deltas()
+        key = _read_delta_key(session_id, abs_path, slice_key)
+        state[key] = {
+            "session_id": str(session_id or "default"),
+            "sha": str(file_sha or ""),
+            "text": slice_text,
+            "step": int(step_no or 0),
+            "ts": time.time(),
+        }
+        _save_deltas(state)
 
 
 def check_read_delta(

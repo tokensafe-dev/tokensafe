@@ -7,6 +7,7 @@ the raw prompt and breaking the upstream prompt cache prefix.
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ _LOCK = threading.Lock()
 _CACHE: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
 _LOADED_DIR: Optional[str] = None
 _LAST_PERSIST_TS = 0.0
+_DIRTY = False
 
 
 def _should_persist() -> bool:
@@ -41,9 +43,10 @@ def _should_persist() -> bool:
     return True
 
 
-def _cache_key(user_only: str) -> str:
+def _cache_key(user_only: str, scope: str = "") -> str:
     """Return the deterministic SHA-256 key for raw user prompt text."""
-    return hashlib.sha256(user_only.encode("utf-8", errors="replace")).hexdigest()
+    material = f"{scope}\x00{user_only}" if scope else user_only
+    return hashlib.sha256(material.encode("utf-8", errors="replace")).hexdigest()
 
 
 def _load_locked() -> None:
@@ -77,13 +80,14 @@ def _load_locked() -> None:
         _ts_record_swallowed("proxy_pkg.prompt_replay", exc)
 
 
-def _persist_locked() -> None:
+def _persist_locked(force: bool = False) -> None:
     """Throttled atomic write of replay cache entries to disk."""
-    global _LAST_PERSIST_TS
+    global _LAST_PERSIST_TS, _DIRTY
     if not _should_persist():
         return
     now = time.time()
-    if (now - _LAST_PERSIST_TS) < 2.0:
+    if not force and (now - _LAST_PERSIST_TS) < 2.0:
+        _DIRTY = True
         return
     _LAST_PERSIST_TS = now
     try:
@@ -92,24 +96,35 @@ def _persist_locked() -> None:
         path = os.path.join(data_dir, CACHE_FILENAME)
         payload = {"entries": {k: [ts, val] for k, (ts, val) in _CACHE.items()}}
         write_text_atomic(path, json.dumps(payload, ensure_ascii=False))
+        _DIRTY = False
     except Exception as exc:
         _ts_record_swallowed("proxy_pkg.prompt_replay", exc)
 
 
+def _flush_dirty_cache() -> None:
+    with _LOCK:
+        if _DIRTY and _should_persist():
+            _persist_locked(force=True)
+
+
+atexit.register(_flush_dirty_cache)
+
+
 def reset_prompt_replay_cache() -> None:
     """Clear in-memory prompt replay state (primarily for tests)."""
-    global _LOADED_DIR, _LAST_PERSIST_TS
+    global _LOADED_DIR, _LAST_PERSIST_TS, _DIRTY
     with _LOCK:
         _CACHE.clear()
         _LOADED_DIR = None
         _LAST_PERSIST_TS = 0.0
+        _DIRTY = False
 
 
-def get_cached_prompt_replacement(user_only: str) -> Optional[str]:
+def get_cached_prompt_replacement(user_only: str, scope: str = "") -> Optional[str]:
     """Return the previously emitted replacement for ``user_only``, or None on miss."""
     if not user_only or not user_only.strip():
         return None
-    key = _cache_key(user_only)
+    key = _cache_key(user_only, scope=scope)
     now = time.time()
     with _LOCK:
         _load_locked()
@@ -124,11 +139,11 @@ def get_cached_prompt_replacement(user_only: str) -> Optional[str]:
         return val
 
 
-def put_cached_prompt_replacement(user_only: str, replacement: str) -> None:
+def put_cached_prompt_replacement(user_only: str, replacement: str, scope: str = "") -> None:
     """Record a deterministic replacement for ``user_only`` in the bounded LRU cache."""
     if not user_only or not user_only.strip() or not replacement:
         return
-    key = _cache_key(user_only)
+    key = _cache_key(user_only, scope=scope)
     now = time.time()
     with _LOCK:
         _load_locked()
@@ -142,6 +157,7 @@ def put_cached_prompt_replacement(user_only: str, replacement: str) -> None:
 def replay_historical_user_prompts(
     messages: List[Dict[str, Any]],
     unwrap_fn: Callable[[Dict[str, Any]], Tuple[str, Any]],
+    scope: str = "",
 ) -> int:
     """Replay cached prompt rewrites on ``messages[:-1]`` without mutating cache misses."""
     if not messages or len(messages) < 2:
@@ -155,9 +171,11 @@ def replay_historical_user_prompts(
             continue
         has_frames = has_synthetic_frames(raw_prompt)
         user_only = extract_user_text(raw_prompt) if has_frames else raw_prompt
-        cached = get_cached_prompt_replacement(user_only)
+        cached = get_cached_prompt_replacement(user_only, scope=scope)
         if cached is None or cached == user_only:
             continue
+        if has_frames and has_synthetic_frames(cached):
+            cached = extract_user_text(cached)
         updated = replace_user_text(raw_prompt, cached) if has_frames else cached
         set_prompt(updated)
         replayed += 1

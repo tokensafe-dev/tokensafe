@@ -355,7 +355,7 @@ def select_fast_model(
         if fast_cost >= primary_cost * 0.90:
             return None
     except Exception:
-        pass
+        return None
     return fast
 
 
@@ -387,9 +387,9 @@ def _ensure_stream_usage(payload: Dict[str, Any], provider: str) -> bool:
     """
     if not isinstance(payload, dict) or not payload.get("stream"):
         return False
-    if provider not in STREAM_USAGE_PROVIDERS:
+    if provider not in _stream_usage_providers():
         return False
-    if os.environ.get("TOKENSAFE_STREAM_USAGE", "1") in ("0", "false", "False"):
+    if os.environ.get("TOKENSAFE_STREAM_USAGE", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
     stream_opts = payload.get("stream_options")
     if not isinstance(stream_opts, dict):

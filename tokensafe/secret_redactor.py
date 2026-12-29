@@ -51,7 +51,7 @@ class SecretRedactor:
         # Database Connection Strings with Passwords
         (
             "db_connection_url",
-            re.compile(r"(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/)([^:\s\"'/@]+):([^\s\"'@]+)(@)([\w\.\-]+(?::\d+)?(?:/[^\s\"')]*)?)"),
+            re.compile(r"(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/)([^:\s\"'/@]+):(?!\[REDACTED_DB_PWD\])([^\s\"'@]+)(@)([\w\.\-]+(?::\d+)?(?:/[^\s\"')]*)?)"),
             r"\1\2:[REDACTED_DB_PWD]\4\5"
         ),
 
@@ -293,35 +293,63 @@ class SecretRedactor:
 
         return redacted, total_redacted, detected_types
 
+    _PURE_BASE64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
+    _FAST_SKIP_BLOCKER_RE = re.compile(
+        r"(?:sk|rk)_(?:live|test)_|whsec_|(?:AKIA|ASIA|AROA)[A-Z0-9]{16}|eyJ|"
+        r"sk-(?:proj-|ant-|svcacct-|admin-|[A-Za-z0-9]{48})|AIza|"
+        r"(?:ghp|gho|ghu|ghs|ghr)_|github_pat_|glpat-|xox[baprs]-|"
+        r"npm_|hf_|SG\.|ctx7sk|xai-|gsk_|pplx-|bnyscpd_|AA[E-Z]"
+    )
+
     @classmethod
     def _redact_string(cls, text: str) -> Tuple[str, int, List[str]]:
         """Redact strings of any length without skipping >100 KB non-base64 text."""
         if len(text) <= 100_000:
             return cls.redact_text(text)
-        # Fast skip for very long single-line base64/binary blobs (no spaces/punctuation).
-        sample = text[:2048]
-        if "\n" not in sample and " " not in sample and "=" not in sample and ":" not in sample and "/" not in sample:
+        # Fast skip only pure single-line base64/binary blobs with no secret prefixes.
+        if (
+            "\n" not in text
+            and " " not in text
+            and ":" not in text
+            and "-" not in text
+            and cls._PURE_BASE64_RE.match(text)
+            and not cls._FAST_SKIP_BLOCKER_RE.search(text)
+        ):
             return text, 0, []
         chunk_size = 90_000
-        overlap = 256
+        carry_len = 512
         out_parts: List[str] = []
         total = 0
         all_types: List[str] = []
+        carry = ""
         pos = 0
         n = len(text)
         while pos < n:
             end = min(n, pos + chunk_size)
+            chunk = carry + text[pos:end]
             if end < n:
-                # Prefer splitting on a newline inside the overlap window to avoid slicing tokens.
-                nl = text.rfind("\n", max(pos + chunk_size - overlap, pos), end)
-                if nl > pos:
-                    end = nl + 1
-            cleaned, cnt, types = cls.redact_text(text[pos:end])
-            out_parts.append(cleaned)
+                pem_begin = chunk.rfind("-----BEGIN ")
+                if pem_begin != -1 and "-----END " not in chunk[pem_begin:]:
+                    pem_end_marker = text.find("-----END ", end, min(n, end + 8192))
+                    if pem_end_marker != -1:
+                        line_end = text.find("-----", pem_end_marker + 9, min(n, pem_end_marker + 64))
+                        end = (line_end + 5) if line_end != -1 else min(n, pem_end_marker + 32)
+                        chunk = carry + text[pos:end]
+            cleaned, cnt, types = cls.redact_text(chunk)
             total += cnt
             for t in types:
                 if t not in all_types:
                     all_types.append(t)
+            if end < n:
+                keep = min(carry_len, len(cleaned))
+                pem_open = cleaned.rfind("-----BEGIN ")
+                if pem_open != -1 and "-----END " not in cleaned[pem_open:] and len(cleaned) - pem_open <= 4096:
+                    keep = len(cleaned) - pem_open
+                out_parts.append(cleaned[:-keep] if keep else cleaned)
+                carry = cleaned[-keep:] if keep else ""
+            else:
+                out_parts.append(cleaned)
+                carry = ""
             pos = end
         if total == 0:
             return text, 0, []

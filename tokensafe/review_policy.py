@@ -272,7 +272,8 @@ def validate_outbound_url(
 
     is_loopback_host = host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
     if not is_loopback_host and parsed_ip is not None:
-        is_loopback_host = parsed_ip.is_loopback
+        eff_ip = getattr(parsed_ip, "ipv4_mapped", None) or parsed_ip
+        is_loopback_host = eff_ip.is_loopback
 
     allow_insecure = (os.environ.get("TOKENSAFE_REVIEW_ALLOW_INSECURE_HTTP") or "").strip().lower() in _TRUTHY
     if scheme == "http" and not allow_insecure and not (allow_http_loopback and is_loopback_host):
@@ -998,27 +999,38 @@ def validate_policy_config(raw: Any, workspace: str = ".") -> Dict[str, Any]:
                     warnings.append(f"short critical_paths token '{pat}' only matches whole path segments/tokens; use '*{pat}*' for substring matching")
 
     audit_cfg = raw.get("audit")
-    if isinstance(audit_cfg, dict) and isinstance(audit_cfg.get("sink"), dict):
-        sink = audit_cfg["sink"]
-        tenv = str(sink.get("token_env") or "").strip()
-        if tenv and not is_safe_token_env(tenv):
-            errors.append(f"audit.sink.token_env '{tenv}' is not in the allowlist")
-        surl = str(sink.get("url") or "").strip()
-        if surl:
-            ok_url, url_err = validate_outbound_url(surl)
-            if not ok_url:
-                errors.append(f"audit.sink.url rejected: {url_err}")
+    if audit_cfg is not None and not isinstance(audit_cfg, dict):
+        errors.append("audit must be an object")
+    elif isinstance(audit_cfg, dict):
+        sink = audit_cfg.get("sink")
+        if sink is not None and not isinstance(sink, dict):
+            errors.append("audit.sink must be an object")
+        elif isinstance(sink, dict):
+            tenv = str(sink.get("token_env") or "").strip()
+            if tenv and not is_safe_token_env(tenv):
+                errors.append(f"audit.sink.token_env '{tenv}' is not in the allowlist")
+            surl = str(sink.get("url") or "").strip()
+            if surl:
+                ok_url, url_err = validate_outbound_url(surl)
+                if not ok_url:
+                    errors.append(f"audit.sink.url rejected: {url_err}")
 
-    plat_gl = ((raw.get("platforms") or {}).get("gitlab") or {}) if isinstance(raw.get("platforms"), dict) else {}
-    if isinstance(plat_gl, dict):
-        gl_env = str(plat_gl.get("token_env") or "").strip()
-        if gl_env and not is_safe_token_env(gl_env):
-            errors.append(f"platforms.gitlab.token_env '{gl_env}' is not in the allowlist")
-        gl_url = str(plat_gl.get("base_url") or "").strip()
-        if gl_url:
-            ok_url, url_err = validate_outbound_url(gl_url, allow_http_loopback=True)
-            if not ok_url:
-                errors.append(f"platforms.gitlab.base_url rejected: {url_err}")
+    platforms_cfg = raw.get("platforms")
+    if platforms_cfg is not None and not isinstance(platforms_cfg, dict):
+        errors.append("platforms must be an object")
+    elif isinstance(platforms_cfg, dict):
+        plat_gl = platforms_cfg.get("gitlab")
+        if plat_gl is not None and not isinstance(plat_gl, dict):
+            errors.append("platforms.gitlab must be an object")
+        elif isinstance(plat_gl, dict):
+            gl_env = str(plat_gl.get("token_env") or "").strip()
+            if gl_env and not is_safe_token_env(gl_env):
+                errors.append(f"platforms.gitlab.token_env '{gl_env}' is not in the allowlist")
+            gl_url = str(plat_gl.get("base_url") or "").strip()
+            if gl_url:
+                ok_url, url_err = validate_outbound_url(gl_url, allow_http_loopback=True)
+                if not ok_url:
+                    errors.append(f"platforms.gitlab.base_url rejected: {url_err}")
 
     normalized = load_config_from_dict(raw, source="validate")
     return {

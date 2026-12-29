@@ -847,8 +847,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 total += chunk_size
                 if total > fget("_MAX_BODY_BYTES", _MAX_BODY_BYTES):
                     raise _BodyTooLarge()
-                chunks.append(self.rfile.read(chunk_size))
-                self.rfile.readline()  # trailing CRLF
+                chunk = self.rfile.read(chunk_size)
+                if len(chunk) != chunk_size:
+                    raise ValueError("truncated chunk")
+                chunks.append(chunk)
+                crlf = self.rfile.readline(16)
+                if crlf not in (b"\r\n", b"\n"):
+                    raise ValueError("invalid chunk terminator")
             return b"".join(chunks)
         try:
             content_len = int(self.headers.get("Content-Length", 0))
@@ -1326,7 +1331,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         if messages and len(messages) > 1:
             try:
                 from tokensafe.proxy_pkg.prompt_replay import replay_historical_user_prompts
-                _replayed_prompts = replay_historical_user_prompts(messages, _unwrap_prompt_fn)
+                _replayed_prompts = replay_historical_user_prompts(
+                    messages, _unwrap_prompt_fn, scope=f"{proxy_session_id}|{active_model}"
+                )
                 if _replayed_prompts:
                     payload["messages"] = messages
                     prompt_mutated = True
@@ -1353,7 +1360,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 has_frames = _has_synthetic_frames(raw_prompt)
                 user_only = _extract_user_text(raw_prompt) if has_frames else raw_prompt
                 if user_only.strip():
-                    _cached_tail = _get_cached_prompt(user_only)
+                    _cached_tail = _get_cached_prompt(user_only, scope=f"{proxy_session_id}|{active_model}")
                     if _cached_tail is not None and _cached_tail != user_only:
                         _set_prompt(
                             _replace_user_text(raw_prompt, _cached_tail)
@@ -1379,7 +1386,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             if has_frames
                             else staged["context_text"]
                         )
-                        _put_cached_prompt(user_only, staged["context_text"])
+                        _put_cached_prompt(user_only, staged["context_text"], scope=f"{proxy_session_id}|{active_model}")
                         prompt_mutated = True
                         try:
                             proxy_tracker.record_event(
@@ -1422,7 +1429,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 if has_frames
                                 else compaction["compact_text"]
                             )
-                            _put_cached_prompt(user_only, compaction["compact_text"])
+                            _put_cached_prompt(user_only, compaction["compact_text"], scope=f"{proxy_session_id}|{active_model}")
                             prompt_mutated = True
                             try:
                                 proxy_tracker.record_event(
@@ -1453,7 +1460,35 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 from tokensafe.paths import get_active_workspace
 
                 _hdr_ws = str(self.headers.get("x-tokensafe-workspace") or "").strip()
-                ws_root = _hdr_ws if (_hdr_ws and os.path.isdir(_hdr_ws)) else get_active_workspace()
+                _active_ws = get_active_workspace()
+                ws_root = _active_ws
+                if _hdr_ws:
+                    _real_hdr = os.path.realpath(_hdr_ws)
+                    _home = os.path.realpath(os.path.expanduser("~"))
+                    _blocked_roots = (
+                        os.path.realpath("/"),
+                        os.path.realpath("/etc"),
+                        os.path.realpath("/var"),
+                        os.path.realpath("/proc"),
+                        os.path.realpath("/sys"),
+                        os.path.realpath("/root"),
+                        os.path.join(_home, ".ssh"),
+                        os.path.join(_home, ".aws"),
+                        os.path.join(_home, ".gnupg"),
+                    )
+                    _is_sensitive = _real_hdr == _blocked_roots[0] or any(
+                        _real_hdr == _b or _real_hdr.startswith(_b + os.sep) for _b in _blocked_roots[1:]
+                    )
+                    if os.path.isdir(_real_hdr) and not _is_sensitive:
+                        if _active_ws and os.environ.get("TOKENSAFE_ALLOW_ANY_WORKSPACE") != "1":
+                            _real_active = os.path.realpath(_active_ws)
+                            try:
+                                if os.path.commonpath([_real_active, _real_hdr]) == _real_active:
+                                    ws_root = _real_hdr
+                            except ValueError:
+                                pass
+                        else:
+                            ws_root = _real_hdr
                 if ws_root:
                     banner = ""
                     try:
@@ -1477,6 +1512,12 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         guard = fget("_workspace_guard_cached", _workspace_guard_cached)(ws_root)
                     except Exception:
                         guard = ""
+                    if banner:
+                        banner, _, _ = SecretRedactor.redact_text(banner)
+                    if oumv_brief:
+                        oumv_brief, _, _ = SecretRedactor.redact_text(oumv_brief)
+                    if guard:
+                        guard, _, _ = SecretRedactor.redact_text(guard)
 
                     msg_parts: List[str] = []
                     for _m in messages:
@@ -1514,6 +1555,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 _u_txt, _ = fget("unwrap_user_prompt", unwrap_user_prompt)(messages[-1])
                                 _pb = build_oumv_prebrief(_u_txt or "", ws_root)
                                 if _pb:
+                                    _pb, _, _ = SecretRedactor.redact_text(_pb)
                                     _oumv_prebrief_fired = True
                                     from tokensafe.injection_frame import frame as _frame_pb
                                     _framed_pb = _frame_pb(_pb)
@@ -1611,7 +1653,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         if messages and not is_quota_exceeded:
             try:
                 from tokensafe import session_budgets
-                req_tokens = max(1, sum(len(str(m)) for m in messages) // 4)
+                from tokensafe.burn_monitor import _msg_tokens
+                req_tokens = max(1, sum(_msg_tokens(m) for m in messages))
                 budget = session_budgets.evaluate(proxy_session_id, tokens_this_request=req_tokens)
                 if budget["decision"] == "warn":
                     note = session_budgets.budget_note(budget["kind"], budget["reason"], budget["limits"])
@@ -1650,7 +1693,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             cache_warm=False, force_fold=True, frozen_from=None,
                         )
                         payload["messages"] = messages
-                        req_after = max(1, sum(len(str(m)) for m in messages) // 4)
+                        req_after = max(1, sum(_msg_tokens(m) for m in messages))
                     except Exception:
                         req_after = req_tokens
                     if req_after <= int(req_tokens * 0.8):
@@ -2448,6 +2491,12 @@ def _rotate_proxy_log_if_needed() -> None:
                     if os_mod.path.exists(src):
                         os_mod.replace(src, f"{path}.{index + 1}")
                 _shutil.copy2(path, f"{path}.1")
+                sys.stdout.flush()
+                sys.stderr.flush()
+                try:
+                    os_mod.lseek(2, 0, os_mod.SEEK_SET)
+                except OSError:
+                    pass
                 os_mod.ftruncate(2, 0)
             else:
                 for index in range(backups - 1, 0, -1):
@@ -2455,7 +2504,7 @@ def _rotate_proxy_log_if_needed() -> None:
                     if os_mod.path.exists(src):
                         os_mod.replace(src, f"{path}.{index + 1}")
                 os_mod.replace(path, f"{path}.1")
-                fd = os_mod.open(path, os_mod.O_WRONLY | os_mod.O_CREAT | os_mod.O_APPEND, 0o644)
+                fd = os_mod.open(path, os_mod.O_WRONLY | os_mod.O_CREAT | os_mod.O_APPEND, 0o600)
                 os_mod.dup2(fd, 1)
                 os_mod.dup2(fd, 2)
                 os_mod.close(fd)

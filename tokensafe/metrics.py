@@ -169,6 +169,16 @@ def source_basis(event_type: str, data: Dict[str, Any]) -> str:
 
 _METRICS_INIT_LOCK = threading.Lock()
 _INITIALIZED_METRICS_DBS: set = set()
+_INITIALIZED_METRICS_STAMPS: Dict[str, Tuple[int, int]] = {}
+
+
+def _mark_db_initialized(db_path: str) -> None:
+    _INITIALIZED_METRICS_DBS.add(db_path)
+    try:
+        st = os.stat(db_path)
+        _INITIALIZED_METRICS_STAMPS[db_path] = (st.st_dev, st.st_ino)
+    except OSError:
+        _INITIALIZED_METRICS_STAMPS.pop(db_path, None)
 # Retention / telemetry cadence is wall-clock based (marker file) rather than
 # instance-based counters: lifecycle hooks construct a fresh MetricsTracker per
 # invocation, so per-instance counters never reached the threshold in production.
@@ -348,24 +358,22 @@ class MetricsTracker(_MetricsAnalyticsMixin):
         prevents stampedes when several hooks fire concurrently.
         """
         marker = os.path.join(os.path.dirname(db_path) or ".", ".metrics_last_prune")
-        claim = marker + ".claim"
-        _CLAIM_STALE_TTL = 300.0
+        lock_path = marker + ".lock"
+        lock_fh = None
+        lock_kind = ""
         try:
+            from tokensafe.bounded_flock import lock_file, unlock_file
             now = time.time()
             if os.path.exists(marker) and (now - os.path.getmtime(marker)) < _AUTOPRUNE_INTERVAL:
                 return
-            if os.path.exists(claim):
-                try:
-                    if (now - os.path.getmtime(claim)) > _CLAIM_STALE_TTL:
-                        os.unlink(claim)
-                except OSError:
-                    pass
-            try:
-                fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.close(fd)
-            except FileExistsError:
+            lock_fh = open(lock_path, "a+b")
+            lock_kind = lock_file(lock_fh, 0.0)
+            if not lock_kind:
                 return  # another active process is pruning right now
+            if os.path.exists(marker) and (time.time() - os.path.getmtime(marker)) < _AUTOPRUNE_INTERVAL:
+                return
             prune_ok = False
+            tracker = None
             try:
                 tracker = cls(db_path)
                 tracker.prune(days=tracker.retention_days, max_events=tracker.max_events, vacuum=False)
@@ -376,16 +384,28 @@ class MetricsTracker(_MetricsAnalyticsMixin):
                 except Exception as _ts_exc:
                     _ts_record_swallowed('metrics', _ts_exc)
             finally:
-                try:
-                    if prune_ok:
+                if tracker is not None:
+                    try:
+                        tracker.close()
+                    except Exception:
+                        pass
+                if prune_ok:
+                    try:
                         with open(marker, "w", encoding="utf-8") as f:
                             f.write(str(int(time.time())))
-                    if os.path.exists(claim):
-                        os.unlink(claim)
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
         except Exception as _ts_exc:
             _ts_record_swallowed('metrics', _ts_exc)
+        finally:
+            if lock_fh is not None:
+                if lock_kind:
+                    from tokensafe.bounded_flock import unlock_file
+                    unlock_file(lock_fh, lock_kind)
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
 
     @classmethod
     def run_maintenance(cls, db_path: Optional[str] = None) -> Dict[str, Any]:
@@ -402,6 +422,7 @@ class MetricsTracker(_MetricsAnalyticsMixin):
             ran_prune = True
         except Exception as _ts_exc:
             _ts_record_swallowed('metrics', _ts_exc)
+        tracker = None
         try:
             tracker = cls(resolved)
             conn = tracker._acquire_connection()
@@ -409,6 +430,12 @@ class MetricsTracker(_MetricsAnalyticsMixin):
             wal_checkpointed = True
         except Exception as _ts_exc:
             _ts_record_swallowed('metrics', _ts_exc)
+        finally:
+            if tracker is not None:
+                try:
+                    tracker.close()
+                except Exception:
+                    pass
         return {"db_path": resolved, "pruned": ran_prune, "wal_checkpointed": wal_checkpointed}
 
     @staticmethod
@@ -691,8 +718,13 @@ class MetricsTracker(_MetricsAnalyticsMixin):
 
     def _init_db(self):
         with _METRICS_INIT_LOCK:
-            if self.db_path in _INITIALIZED_METRICS_DBS and os.path.exists(self.db_path) and os.path.getsize(self.db_path) > 0:
-                return
+            if self.db_path in _INITIALIZED_METRICS_DBS:
+                try:
+                    st = os.stat(self.db_path)
+                    if st.st_size > 0 and _INITIALIZED_METRICS_STAMPS.get(self.db_path) == (st.st_dev, st.st_ino):
+                        return
+                except OSError:
+                    pass
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 try:
@@ -716,7 +748,7 @@ class MetricsTracker(_MetricsAnalyticsMixin):
                     # `turn_inputs` table, and the version gate then short-
                     # circuited every later init. CREATE IF NOT EXISTS is cheap.
                     self._ensure_turn_inputs_table(cursor)
-                    _INITIALIZED_METRICS_DBS.add(self.db_path)
+                    _mark_db_initialized(self.db_path)
                     return
                 if user_ver >= 2:
                     tbl = cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='events';").fetchone()
@@ -807,7 +839,7 @@ class MetricsTracker(_MetricsAnalyticsMixin):
                             cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
                         except sqlite3.Error:
                             pass
-                        _INITIALIZED_METRICS_DBS.add(self.db_path)
+                        _mark_db_initialized(self.db_path)
                         return
                 try:
                     cursor.execute("PRAGMA journal_mode=WAL;")
@@ -982,7 +1014,7 @@ class MetricsTracker(_MetricsAnalyticsMixin):
                     cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
                 except sqlite3.Error:
                     pass
-            _INITIALIZED_METRICS_DBS.add(self.db_path)
+            _mark_db_initialized(self.db_path)
 
     def _quota_mirror_path(self) -> str:
         """Returns persistent sidecar ledger path (kept outside data/metrics.db for default installs)."""
@@ -1026,7 +1058,11 @@ class MetricsTracker(_MetricsAnalyticsMixin):
         mirror_path = self._quota_mirror_path()
         cutoff_day = local_day_key(30)  # local calendar day, like day_key
 
+        written = False
+        result_box: List[int] = []
+
         def _do():
+            nonlocal written
             data: Dict[str, Any] = {"days": {}, "server_floor": 0, "server_floor_ts": 0}
             try:
                 if os.path.exists(mirror_path):
@@ -1047,6 +1083,7 @@ class MetricsTracker(_MetricsAnalyticsMixin):
             if delta_measured > 0:
                 try:
                     self._qledger_write_atomic(mirror_path, data)
+                    written = True
                 except Exception as _ts_exc:
                     _ts_record_swallowed('metrics', _ts_exc)
             local_sum = sum(days.values())
@@ -1056,11 +1093,15 @@ class MetricsTracker(_MetricsAnalyticsMixin):
                     srv_floor = int(data.get("server_floor", 0) or 0)
             except Exception:
                 srv_floor = 0
-            return max(local_sum, srv_floor)
+            val = max(local_sum, srv_floor)
+            result_box.append(val)
+            return val
 
         try:
             return self._qledger_locked(mirror_path, _do)
         except Exception:
+            if written and result_box:
+                return result_box[-1]
             return _do()
 
     def record_server_quota_floor(self, server_monthly_measured: int) -> None:
@@ -1068,8 +1109,10 @@ class MetricsTracker(_MetricsAnalyticsMixin):
         if int(server_monthly_measured or 0) <= 0:
             return
         mirror_path = self._quota_mirror_path()
+        written = False
 
         def _do():
+            nonlocal written
             data: Dict[str, Any] = {"days": {}, "server_floor": 0, "server_floor_ts": 0}
             try:
                 if os.path.exists(mirror_path):
@@ -1083,13 +1126,15 @@ class MetricsTracker(_MetricsAnalyticsMixin):
             data["server_floor_ts"] = int(time.time())
             try:
                 self._qledger_write_atomic(mirror_path, data)
+                written = True
             except Exception as _ts_exc:
                 _ts_record_swallowed('metrics', _ts_exc)
 
         try:
             self._qledger_locked(mirror_path, _do)
         except Exception:
-            _do()
+            if not written:
+                _do()
 
     def get_server_quota_floor(self) -> int:
         """Returns the active server-verified measured quota floor from mirror ledger (within 30-day window)."""
@@ -1111,7 +1156,10 @@ class MetricsTracker(_MetricsAnalyticsMixin):
             return
         mirror_path = self._quota_mirror_path()
 
+        written = False
+
         def _do():
+            nonlocal written
             if not os.path.exists(mirror_path):
                 return
             try:
@@ -1135,16 +1183,18 @@ class MetricsTracker(_MetricsAnalyticsMixin):
                 data["days"] = days
                 try:
                     self._qledger_write_atomic(mirror_path, data)
+                    written = True
                 except Exception as _ts_exc:
                     _ts_record_swallowed('metrics', _ts_exc)
 
         try:
             self._qledger_locked(mirror_path, _do)
         except Exception:
-            try:
-                _do()
-            except Exception as _ts_exc:
-                _ts_record_swallowed('metrics', _ts_exc)
+            if not written:
+                try:
+                    _do()
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('metrics', _ts_exc)
 
     def record_event(
         self,
