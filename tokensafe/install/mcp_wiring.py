@@ -69,7 +69,7 @@ class _McpWiringMixin(_InstallerMixinBase):
     _TOML_KEY = r'(?:[A-Za-z0-9_-]+|"[^"\n]*"|\'[^\'\n]*\')'
 
     _CODEX_SECTION_RE = re.compile(
-        r'(?ms)^\[mcp_servers\.tokensafe\]\s*\n'
+        r'(?ms)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*(?:tokensafe|"tokensafe"|\'tokensafe\')[ \t]*\][ \t]*(?:#[^\n]*)?\n'
         r'(?:(?!^\[{1,2}[ \t]*(?!["\']?(?:/|[A-Za-z]:\\))'
         + _TOML_KEY + r'(?:[ \t]*\.[ \t]*' + _TOML_KEY + r')*'
         r'[ \t]*\]{1,2}[ \t]*(?:#[^\n]*)?$).)*'
@@ -1753,7 +1753,7 @@ WantedBy=default.target
             )
 
             content = cls._clean_codex_orphans(content)
-            if fget("re", re).search(r'(?m)^\[mcp_servers\.tokensafe\]\s*$', content):
+            if fget("re", re).search(r'(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*(?:tokensafe|"tokensafe"|\'tokensafe\')[ \t]*\][ \t]*(?:#[^\n]*)?$', content):
                 # Replace the entire section up to the next valid TOML table header or EOF (never stop at array items like ["/path/..."]).
                 content = cls._CODEX_SECTION_RE.sub(lambda _: server_section + "\n", content)
             else:
@@ -2002,7 +2002,7 @@ WantedBy=default.target
                 try:
                     with open(config_file, "r", encoding="utf-8") as f:
                         content = f.read()
-                    if fget("re", re).search(r'(?m)^\[mcp_servers\.tokensafe\]\s*$', content) or cls._CODEX_ORPHAN_LINE_RE.search(content):
+                    if fget("re", re).search(r'(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*(?:tokensafe|"tokensafe"|\'tokensafe\')[ \t]*\][ \t]*(?:#[^\n]*)?$', content) or cls._CODEX_ORPHAN_LINE_RE.search(content):
                         cls._backup_config(config_file)
                         content = cls._clean_codex_orphans(content)
                         content = cls._CODEX_SECTION_RE.sub("", content)

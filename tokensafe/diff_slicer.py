@@ -60,8 +60,9 @@ class DiffSlicer:
 
     @staticmethod
     def _is_formatting_or_import_reorder_hunk(hunk_lines: List[str]) -> bool:
-        dels = [ln[1:] for ln in hunk_lines if ln.startswith("-") and not ln.startswith("---")]
-        adds = [ln[1:] for ln in hunk_lines if ln.startswith("+") and not ln.startswith("+++")]
+        # Inside a hunk every +/- line is real content (including `++i;` / `--i;` / `---`).
+        dels = [ln[1:] for ln in hunk_lines if ln.startswith("-")]
+        adds = [ln[1:] for ln in hunk_lines if ln.startswith("+")]
         if not dels and not adds:
             return False
         if len(dels) + len(adds) < 4:
@@ -95,8 +96,18 @@ class DiffSlicer:
     def _compact_file_block(cls, block: Dict[str, Any], max_context_lines: int) -> Tuple[str, int, int, List[str]]:
         path = block["path"]
         body = block["lines"]
-        adds = sum(1 for ln in body if ln.startswith("+") and not ln.startswith("+++"))
-        dels = sum(1 for ln in body if ln.startswith("-") and not ln.startswith("---"))
+        adds = 0
+        dels = 0
+        _in_hunk = False
+        for _ln in body:
+            if _ln.startswith("@@ "):
+                _in_hunk = True
+                continue
+            if _in_hunk:
+                if _ln.startswith("+"):
+                    adds += 1
+                elif _ln.startswith("-"):
+                    dels += 1
         symbols: List[str] = []
         for ln in body:
             hm = cls.HUNK_HEADER_RE.match(ln)
@@ -163,6 +174,7 @@ class DiffSlicer:
                 elif hl.startswith(" ") or hl == "":
                     context_run.append(hl)
                 else:
+                    flush_context(max_context_lines, is_trailing=False)
                     output_lines.append(hl)
             flush_context(max_context_lines, is_trailing=True)
             hunk_header = None
@@ -324,6 +336,8 @@ class DiffSlicer:
             return None, 0, ""
 
         from tokensafe.command_sanitizer import CommandSanitizer
+        if CommandSanitizer._is_non_posix_shell(clean_cmd):
+            return None, 0, ""
         pairs = CommandSanitizer.split_stages(clean_cmd)
         lockfile_excludes = " ':!*lock*' ':!*.min.*' ':!*.map'"
         changed = False

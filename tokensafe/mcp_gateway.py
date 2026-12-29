@@ -122,7 +122,7 @@ class _ChildMCPClient:
             return
         try:
             while True:
-                line = stream.readline()
+                line = stream.read(4096)
                 if not line:
                     break
                 data = line.encode("utf-8", errors="replace")
@@ -510,6 +510,10 @@ def wrap_client_config(
 
     for name, spec in mcp_servers.items():
         if not isinstance(spec, dict) or _is_tokensafe_server(name, spec) or not spec.get("command"):
+            kept[name] = spec
+            continue
+        if name in new_gw_servers and new_gw_servers[name] != spec:
+            # Keep distinct conflicting server definition in client config instead of overwriting.
             kept[name] = spec
             continue
         new_gw_servers[name] = spec

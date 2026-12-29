@@ -3217,7 +3217,8 @@ def revert(workspace: str) -> Dict[str, Any]:
             _ts_record_swallowed('auto_inject', _ts_exc)
             continue
         manifest["_manifest"] = path
-        kind = manifest.get("kind") or os.path.basename(path).split("--")[0][:-5]
+        _base = os.path.basename(path)
+        kind = manifest.get("kind") or (_base.split("--", 1)[0] if "--" in _base else _base.removesuffix(".json"))
         app = manifest.get("app") or "."
         key = kind if app in (".", "") else f"{kind}@{app}"
         results[key] = _revert_manifest(workspace, kind, manifest)

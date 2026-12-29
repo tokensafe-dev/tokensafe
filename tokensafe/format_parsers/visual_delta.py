@@ -20,10 +20,11 @@ from typing import Any, Dict, Optional, Tuple
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 _MAX_SESSION_IMAGES = 32
+_MAX_CACHE_BYTES = 32 * 1024 * 1024
 _DEFAULT_MAX_CHANGE_RATIO = 0.15
 _DEFAULT_MARGIN_PX = 16
 _LOCK = threading.Lock()
-_PREV_IMAGES: "OrderedDict[str, Tuple[str, bytes]]" = OrderedDict()
+_PREV_IMAGES: "OrderedDict[Tuple[str, str], Tuple[str, bytes]]" = OrderedDict()
 
 
 def visual_delta_enabled() -> bool:
@@ -35,7 +36,7 @@ def reset_visual_delta_cache(session_id: str = "") -> None:
         if not session_id:
             _PREV_IMAGES.clear()
         else:
-            for k in [k for k in _PREV_IMAGES if k.startswith(f"{session_id}:")]:
+            for k in [k for k in _PREV_IMAGES if k[0] == session_id]:
                 _PREV_IMAGES.pop(k, None)
 
 
@@ -70,14 +71,15 @@ def compute_visual_delta(
             "bbox": None, "saved_ratio": 0.0,
         }
 
-    key = f"{session_id}:{source_key}"
+    key = (str(session_id or "default"), str(source_key or "screen"))
     cur_sha = hashlib.sha256(image_bytes).hexdigest()
     with _LOCK:
         prev = _PREV_IMAGES.get(key)
-        _PREV_IMAGES[key] = (cur_sha, image_bytes)
-        _PREV_IMAGES.move_to_end(key)
-        while len(_PREV_IMAGES) > _MAX_SESSION_IMAGES:
-            _PREV_IMAGES.popitem(last=False)
+        if len(image_bytes) <= _MAX_CACHE_BYTES:
+            _PREV_IMAGES[key] = (cur_sha, image_bytes)
+            _PREV_IMAGES.move_to_end(key)
+            while len(_PREV_IMAGES) > _MAX_SESSION_IMAGES or sum(len(v[1]) for v in _PREV_IMAGES.values()) > _MAX_CACHE_BYTES:
+                _PREV_IMAGES.popitem(last=False)
 
     if prev is None:
         return {
@@ -97,6 +99,10 @@ def compute_visual_delta(
     # Optional Pillow pixel-exact diff + bounding-box crop.
     try:
         from PIL import Image, ImageChops  # type: ignore[import-not-found]
+        _prev_max_px = getattr(Image, "MAX_IMAGE_PIXELS", None)
+        _safe_max_px = 40_000_000
+        if _prev_max_px is None or _prev_max_px > _safe_max_px:
+            Image.MAX_IMAGE_PIXELS = _safe_max_px
         with Image.open(io.BytesIO(prev_bytes)) as raw_prev, Image.open(io.BytesIO(image_bytes)) as raw_cur:
             if (
                 getattr(raw_prev, "n_frames", 1) > 1

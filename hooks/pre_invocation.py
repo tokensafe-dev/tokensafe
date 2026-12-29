@@ -560,12 +560,25 @@ def _handle(payload: dict) -> dict:
                 from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
                 _qa = _qa_eval(provider="antigravity")
                 if _qa.enabled and _qa.gear >= 2:
-                    inject_steps.append({
-                        "systemMessage": {
-                            "systemMessage": f"[TokenSafe Quota Autopilot Gear {_qa.gear} ({_qa.gear_name})]: keep answers concise, prefer compact slices/AST ops, handoff threshold {_qa.handoff_threshold_tokens // 1000}k.",
-                            "render_info": {"markdown": f"⚡ **Quota Autopilot**: {_qa.hud_line}"},
-                        }
-                    })
+                    _last_qa = recent_events.get("QUOTA_AUTOPILOT_NUDGE")
+                    _prev_gear = (last_d.get("gear") if isinstance((last_d := (_last_qa.get("details") if isinstance(_last_qa, dict) else None)), dict) else None)
+                    if is_new_turn or _prev_gear != _qa.gear:
+                        inject_steps.append({
+                            "systemMessage": {
+                                "systemMessage": f"[TokenSafe Quota Autopilot Gear {_qa.gear} ({_qa.gear_name})]: keep answers concise, prefer compact slices/AST ops, handoff threshold {_qa.handoff_threshold_tokens // 1000}k.",
+                                "render_info": {"markdown": f"⚡ **Quota Autopilot**: {_qa.hud_line}"},
+                            }
+                        })
+                        try:
+                            tracker.record_event(
+                                session_id=conversation_id,
+                                event_type="QUOTA_AUTOPILOT_NUDGE",
+                                original_tokens=0,
+                                optimized_tokens=0,
+                                details={"gear": _qa.gear},
+                            )
+                        except Exception:
+                            pass
             except Exception:
                 pass
         except Exception:
@@ -586,8 +599,8 @@ def _handle(payload: dict) -> dict:
                 }
             })
         if last_user_input:
-            # 6.6 Deterministic OUMV Intent Pre-Brief (Turn 1, <= 220 tok, EN+RU)
-            if invocation_num <= 1 and hook_cwd:
+            # 6.6 Deterministic OUMV Intent Pre-Brief (new user turn only, <= 220 tok, EN+RU)
+            if is_new_turn and hook_cwd:
                 try:
                     from tokensafe.oumv_intent import build_oumv_prebrief
                     _pb = build_oumv_prebrief(last_user_input, hook_cwd)

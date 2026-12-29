@@ -197,6 +197,58 @@ class TestV6AuditRegressions(unittest.TestCase):
         kws = task_packet._extract_task_keywords("Auth auth AUTH token Token")
         self.assertEqual(kws, ["Auth", "token"])
 
+    def test_loop_breaker_ignores_error_word_in_successful_reads(self):
+        from tokensafe.proxy_pkg import loop_breaker
+        msgs = [
+            {"role": "user", "content": "read files"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "smart_read_file", "arguments": '{"path":"a.py"}'}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "def f():\n    except Exception as error:\n        return None"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "2", "function": {"name": "smart_read_file", "arguments": '{"path":"b.py"}'}}]},
+            {"role": "tool", "tool_call_id": "2", "content": "def g():\n    except Exception as error:\n        return None"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "3", "function": {"name": "smart_read_file", "arguments": '{"path":"c.py"}'}}]},
+            {"role": "tool", "tool_call_id": "3", "content": "def h():\n    except Exception as error:\n        return None"},
+        ]
+        _out, st = loop_breaker.detect_and_nudge_loop(msgs)
+        self.assertFalse(st["nudged"])
+
+    def test_diff_slicer_counts_plusplus_and_skips_non_posix_opt(self):
+        hunk = ["-    --a;", "-    --b;", "+    ++a;", "+    ++b;"]
+        self.assertFalse(diff_slicer.DiffSlicer._is_formatting_or_import_reorder_hunk(hunk))
+        cmd, _s, _r = diff_slicer.DiffSlicer.optimize_git_diff_command("git diff | Select-Object -First 10")
+        self.assertIsNone(cmd)
+
+    def test_delta_read_clamps_end_line_to_file_length(self):
+        text = "\n".join(f"line {i}" for i in range(1, 21))
+        delta_read.record_delivered_slice("clamp-s", "/tmp/clamp.py", text, 1, 10)
+        sub = delta_read.subtract_covered_ranges("clamp-s", "/tmp/clamp.py", text, 1, 9999)
+        self.assertIsNotNone(sub)
+        self.assertEqual(sub["unread_ranges"], [(11, 20)])
+
+    def test_k8s_reducer_uses_metadata_name(self):
+        doc = (
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: real-deploy\n  namespace: prod\n"
+            "spec:\n  template:\n    spec:\n      containers:\n      - name: wrong-container\n        image: app:1\n"
+        ) + ("        env: []\n" * 160)
+        out, ok = StructuredDataReducer.reduce_k8s_yaml(doc)
+        self.assertTrue(ok)
+        self.assertIn("real-deploy", out)
+        self.assertNotIn("wrong-container", out)
+
+    def test_intra_symbol_brace_ignores_comments_and_strings(self):
+        lines = ["class Svc {"] + [
+            f"  // {{ fake\n  run{i}() {{\n    const s = '}}}}';\n    const x = {i};\n    return s + x;\n  }}"
+            for i in range(25)
+        ] + ["}"]
+        res = intra_symbol.outline_brace_class("\n".join(lines), "Svc")
+        self.assertIsNotNone(res)
+        self.assertIn("run0()", res[0])
+        self.assertIn("run24()", res[0])
+
+    def test_mcp_proxy_ignores_notification_call_id_none(self):
+        mcp_proxy._CALL_META.pop(None, None)
+        mcp_proxy._remember_call({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "foo"}})
+        self.assertNotIn(None, mcp_proxy._CALL_META)
+
 
 if __name__ == "__main__":
     unittest.main()

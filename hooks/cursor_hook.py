@@ -51,7 +51,12 @@ def handle(event: str, payload: dict) -> dict:
     if event in ("beforeShellExecution", "beforeReadFile", "beforeEditFile"):
         try:
             from tokensafe.loop_detector import LoopDetector
-            is_loop, _cnt, loop_msg = LoopDetector.check_loop(session_id, event, payload)
+            _stable_input = {
+                k: payload[k]
+                for k in ("command", "file_path", "path", "edits", "content", "new_string", "old_string")
+                if k in payload
+            } or payload
+            is_loop, _cnt, loop_msg = LoopDetector.check_loop(session_id, event, _stable_input)
             if is_loop:
                 if event == "beforeShellExecution":
                     return {"permission": "ask", "agent_message": loop_msg}

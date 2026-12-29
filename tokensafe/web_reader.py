@@ -975,12 +975,27 @@ def filter_markdown_for_query(markdown: str, query: str, max_tokens: int = 1800)
     from tokensafe.tokenizer import count_tokens
     if count_tokens(markdown) <= max_tokens:
         return markdown
-    q_terms = [t for t in re.findall(r"[a-zA-Z0-9_]{2,}", query.lower())]
+    q_terms = [t for t in re.findall(r"\w{2,}", query.lower(), flags=re.UNICODE)]
     if not q_terms:
         return markdown
-    # Split on headings or blank lines, strip short nav boilerplate.
-    blocks = [b.strip() for b in re.split(r"\n{2,}", markdown) if b.strip()]
-    docs_tokens = [re.findall(r"[a-zA-Z0-9_]{2,}", b.lower()) for b in blocks]
+    # Split on blank lines OUTSIDE fenced code blocks so code blocks stay intact.
+    blocks: List[str] = []
+    cur: List[str] = []
+    in_fence = False
+    for raw_ln in markdown.splitlines():
+        if raw_ln.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            cur.append(raw_ln)
+        elif not in_fence and not raw_ln.strip():
+            if cur:
+                blocks.append("\n".join(cur).strip())
+                cur = []
+        else:
+            cur.append(raw_ln)
+    if cur:
+        blocks.append("\n".join(cur).strip())
+    blocks = [b for b in blocks if b]
+    docs_tokens = [re.findall(r"\w{2,}", b.lower(), flags=re.UNICODE) for b in blocks]
     n_docs = len(docs_tokens)
     if n_docs <= 2:
         return markdown
@@ -993,7 +1008,7 @@ def filter_markdown_for_query(markdown: str, query: str, max_tokens: int = 1800)
     scored: List[Tuple[float, int, str]] = []
     for idx, (blk, toks) in enumerate(zip(blocks, docs_tokens)):
         dl = len(toks)
-        if dl < 2:
+        if dl < 2 and not blk.startswith("#"):
             continue
         tf_map: Dict[str, int] = {}
         for t in toks:

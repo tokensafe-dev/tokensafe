@@ -96,8 +96,12 @@ def subtract_covered_ranges(
         prev = _SNAPSHOTS.get(key)
     if not prev or prev[0] != sha:
         return None
+    lines = full_text.splitlines()
+    if not lines:
+        return None
     covered = prev[2]
-    req_lo, req_hi = max(1, int(start_line)), max(1, int(end_line))
+    req_lo = max(1, min(len(lines), int(start_line)))
+    req_hi = max(1, min(len(lines), int(end_line)))
     if req_hi < req_lo:
         return None
     unread: List[Tuple[int, int]] = []
@@ -118,7 +122,6 @@ def subtract_covered_ranges(
     total_unread = sum(b - a + 1 for a, b in unread)
     if total_unread >= total_req:
         return None
-    lines = full_text.splitlines()
     name = os.path.basename(abs_path)
     if not unread:
         return {

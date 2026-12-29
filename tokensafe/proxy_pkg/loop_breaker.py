@@ -191,8 +191,13 @@ def detect_and_nudge_loop(
     if len(all_calls) >= 2:
         _, name_prev, args_prev = all_calls[-2]
         _, name_last, args_last = all_calls[-1]
+        _low_name = (name_last or "").lower()
+        _is_poll = any(tok in _low_name for tok in ("status", "poll", "wait", "progress", "health"))
+        _prev_errored = len(tool_items) >= 2 and bool(tool_items[-2][1])
         if (
             name_prev == name_last
+            and not _is_poll
+            and not _prev_errored
             and _is_read_only_tool(name_last)
             and _args_sig(name_prev, args_prev) == _args_sig(name_last, args_last)
         ):
@@ -207,8 +212,19 @@ def detect_and_nudge_loop(
                 stats.update({"nudged": True, "kind": "duplicate_read", "count": 2, "tool": name_last})
                 return messages, stats
 
-    # Check 2: 3 consecutive identical tool error signatures
-    if len(tool_items) >= 3:
+    # Check 2: 3 consecutive identical REAL tool errors (is_error=True or leading error line;
+    # never successful reads whose source code merely contains 'error' / 'except Exception:').
+    def _looks_like_tool_error(txt: str, is_err: bool) -> bool:
+        if is_err:
+            return True
+        for _ln in (txt or "").splitlines():
+            _s = _ln.strip()
+            if not _s or _s.startswith(LOOP_MARKER):
+                continue
+            return bool(re.match(r"^(?:Error:|ERROR\b|Traceback\b|FAILED\b|fatal:|Exception:|panic:|exit code [1-9])", _s))
+        return False
+
+    if len(tool_items) >= 3 and all(_looks_like_tool_error(txt, is_err) for txt, is_err in tool_items[-3:]):
         sigs = [_error_signature_text(txt, is_error=is_err) for txt, is_err in tool_items[-3:]]
         if sigs[0] and sigs[0] == sigs[1] == sigs[2]:
             note = (

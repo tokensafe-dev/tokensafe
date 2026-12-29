@@ -20,11 +20,17 @@ from tokensafe.tokenizer import count_tokens
 _DEFAULT_THRESHOLD = 120
 _CLASS_DEF_RE = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+|internal\s+|open\s+|final\s+|abstract\s+)*"
-    r"(?:class|struct|interface|enum|impl|extension|protocol)\s+(?:<[^>]+>\s+)?([A-Za-z_]\w*)\b"
+    r"(?:(?:class|struct|interface|enum|extension|protocol|impl(?:\s*<[^>]+>)?)\s+([A-Za-z_]\w*)|type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b)"
 )
+_STR_COMMENT_RE = re.compile(r'//.*$|/\*.*?\*/|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27|`(?:\\.|[^`\\])*`')
+
+
+def _brace_delta(line: str) -> Tuple[int, int]:
+    cleaned = _STR_COMMENT_RE.sub("", line)
+    return cleaned.count("{"), cleaned.count("}")
 _METHOD_SIG_RE = re.compile(
     r"^\s*(?:(?:public|private|protected|internal|open|override|static|async|virtual|abstract|mutating|func|fn|def|function|constructor|init|get|set)\s+)*"
-    r"([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\([^;]*$"
+    r"([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\([^;{]*(?:\{.*)?$"
 )
 
 
@@ -115,7 +121,7 @@ def outline_brace_class(
     start_idx: Optional[int] = None
     for idx, ln in enumerate(lines):
         m = _CLASS_DEF_RE.match(ln)
-        if m and m.group(1) == class_name:
+        if m and (m.group(1) == class_name or m.group(2) == class_name):
             start_idx = idx
             break
     if start_idx is None:
@@ -125,9 +131,7 @@ def outline_brace_class(
     started = False
     end_idx = len(lines) - 1
     for idx in range(start_idx, len(lines)):
-        ln = lines[idx]
-        opens = ln.count("{")
-        closes = ln.count("}")
+        opens, closes = _brace_delta(lines[idx])
         if opens > 0:
             started = True
         depth += opens - closes
@@ -147,22 +151,29 @@ def outline_brace_class(
         lines[start_idx],
     ]
     depth = 0
-    started = False
     idx = start_idx + 1
     focus = {m.strip() for m in (focus_methods or set()) if m.strip()}
     while idx < end_idx:
         ln = lines[idx]
         stripped = ln.strip()
-        if depth <= 1 and stripped and not stripped.startswith(("//", "/*", "*")):
+        if depth == 0 and stripped and not stripped.startswith(("//", "/*", "*")):
             m = _METHOD_SIG_RE.match(ln)
             if m and m.group(1) not in ("if", "for", "while", "switch", "catch", "return", "new"):
                 m_start = idx
-                m_depth = ln.count("{") - ln.count("}")
+                opens, closes = _brace_delta(ln)
+                m_depth = opens - closes
                 m_end = idx
-                if "{" in ln and m_depth > 0:
-                    j = idx + 1
+                # Support Allman `{` on the next line after method signature.
+                if opens == 0 and idx + 1 < end_idx and lines[idx + 1].strip().startswith("{"):
+                    o2, c2 = _brace_delta(lines[idx + 1])
+                    m_depth += o2 - c2
+                    m_end = idx + 1
+                    opens += o2
+                if opens > 0 and m_depth > 0:
+                    j = m_end + 1
                     while j <= end_idx and m_depth > 0:
-                        m_depth += lines[j].count("{") - lines[j].count("}")
+                        oj, cj = _brace_delta(lines[j])
+                        m_depth += oj - cj
                         m_end = j
                         j += 1
                 if m.group(1) in focus and m_end > m_start:
@@ -173,7 +184,8 @@ def outline_brace_class(
                     out.append(f"  {sig}; // [L{m_start + 1}-L{m_end + 1}, {m_end - m_start + 1} lines]")
                 idx = m_end + 1
                 continue
-        depth += ln.count("{") - ln.count("}")
+        oi, ci = _brace_delta(ln)
+        depth = max(0, depth + oi - ci)
         idx += 1
     out.append(f"// Narrow read: smart_read_file(symbol='{class_name}.<method>') or pass force_full=true")
     out.append(marker)
