@@ -409,8 +409,9 @@ class WebReader:
     def _maybe_evict_l2(cls, conn: sqlite3.Connection):
         """Maintains 50MB hard storage bound using LRU eviction."""
         try:
-            db_path = cls._get_db_path()
-            if os.path.exists(db_path) and os.path.getsize(db_path) > cls._MAX_DB_BYTES:
+            row = conn.execute("SELECT COALESCE(SUM(size_bytes), 0) FROM web_cache").fetchone()
+            total_bytes = int(row[0] or 0) if row else 0
+            if total_bytes > cls._MAX_DB_BYTES:
                 conn.execute("""
                     DELETE FROM web_cache WHERE url_hash IN (
                         SELECT url_hash FROM web_cache ORDER BY fetched_at ASC LIMIT 100

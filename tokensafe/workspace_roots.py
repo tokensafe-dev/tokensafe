@@ -381,7 +381,7 @@ def resolve_input_path(
         tried.append(sticky)
         cand = os.path.abspath(os.path.join(sticky, raw_s))
         exists = os.path.exists(cand) if must_exist else os.path.isdir(os.path.dirname(cand))
-        if exists:
+        if exists and (mode != "write" or _within(sticky, cand)):
             return cand, _meta(sticky, sticky, raw_s, False), None
 
     matches: List[Tuple[str, str]] = []
@@ -389,7 +389,7 @@ def resolve_input_path(
         cand = os.path.abspath(os.path.join(r, raw_s))
         tried.append(r)
         exists = os.path.exists(cand) if must_exist else os.path.isdir(os.path.dirname(cand))
-        if exists and all(cand != seen for seen, _ in matches):
+        if exists and (mode != "write" or _within(r, cand)) and all(cand != seen for seen, _ in matches):
             matches.append((cand, r))
 
     if len(matches) == 1:

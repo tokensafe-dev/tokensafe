@@ -9,6 +9,7 @@ failure instead; callers decide whether to continue unlocked or skip.
 from __future__ import annotations
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
+import errno
 import time
 from typing import IO
 
@@ -37,15 +38,29 @@ def lock_file(handle: IO, timeout: float) -> str:
         import msvcrt
     except ImportError:
         return ""
-    while True:
-        try:
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            return "win"
-        except OSError:
-            if time.monotonic() >= deadline:
-                return ""
-            time.sleep(0.02)
+    _win_retry = {errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", errno.EACCES)}
+    try:
+        pos = handle.tell()
+    except OSError:
+        pos = None
+    try:
+        while True:
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                return "win"
+            except OSError as exc:
+                if exc.errno not in _win_retry:
+                    return ""
+                if time.monotonic() >= deadline:
+                    return ""
+                time.sleep(0.02)
+    finally:
+        if pos is not None:
+            try:
+                handle.seek(pos)
+            except OSError:
+                pass
 
 
 def unlock_file(handle: IO, kind: str) -> None:
@@ -55,7 +70,18 @@ def unlock_file(handle: IO, kind: str) -> None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         elif kind == "win":
             import msvcrt
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            try:
+                pos = handle.tell()
+            except OSError:
+                pos = None
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            finally:
+                if pos is not None:
+                    try:
+                        handle.seek(pos)
+                    except OSError:
+                        pass
     except Exception as _ts_exc:
         _ts_record_swallowed('bounded_flock', _ts_exc)

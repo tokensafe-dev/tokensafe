@@ -24,17 +24,32 @@ _CACHE: Dict[int, Tuple[float, List[int]]] = {}
 
 def _parent_of(pid: int) -> Optional[int]:
     try:
+        pid_i = int(pid)
+        # Zero-fork fast path for our own immediate parent.
+        if pid_i == os.getpid():
+            ppid = os.getppid()
+            return ppid if ppid > 1 else None
+        # Zero-fork fast path on Linux via /proc/<pid>/stat.
+        if os.name == "posix" and os.path.isfile(f"/proc/{pid_i}/stat"):
+            with open(f"/proc/{pid_i}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+                raw = fh.read()
+            rparen = raw.rfind(")")
+            if rparen > 0:
+                fields = raw[rparen + 2:].split()
+                if len(fields) >= 2:
+                    value = int(fields[1])
+                    return value if value > 1 else None
         if os.name == "nt":
             command = [
                 "powershell", "-NoProfile", "-NonInteractive", "-Command",
-                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').ParentProcessId",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid_i}').ParentProcessId",
             ]
             completed = subprocess.run(
                 command, capture_output=True, text=True, timeout=1.0,
             )
         else:
             completed = subprocess.run(
-                ["ps", "-o", "ppid=", "-p", str(int(pid))],
+                ["ps", "-o", "ppid=", "-p", str(pid_i)],
                 capture_output=True, text=True, timeout=0.5,
             )
         lines = (completed.stdout or "").strip().splitlines()

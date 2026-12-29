@@ -219,7 +219,7 @@ class AgentFirewall:
                     if stored_hash:
                         if not current_hash:
                             current_hash = cls._file_content_hash(abs_path)
-                        if not current_hash or stored_hash == current_hash:
+                        if current_hash and stored_hash == current_hash:
                             hit_data = (row["id"], row["content"], row["tokens"], row["hit_count"] + 1)
                     else:
                         hit_data = (row["id"], row["content"], row["tokens"], row["hit_count"] + 1)

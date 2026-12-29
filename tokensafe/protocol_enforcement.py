@@ -580,7 +580,17 @@ def read_verdict(tool_input: Dict[str, Any], cwd: str = "", workspace: str = "",
     name = os.path.basename(facts["path"])
     repeat = bool(facts.get("repeat"))
     lead = "Repeat Read" if repeat else "Unbounded Read"
-    if repeat:
+    if facts.get("wide_range"):
+        max_b = _max_bounded_lines()
+        reason = (
+            f"[TokenSafe MCP enforcement] Blocked wide read of "
+            f"'{name}' ({facts['lines']} lines, ~{facts['tokens']:,} tokens; "
+            f"bounded limit is {max_b} lines). Use "
+            f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
+            f"or narrow start/end to at most {max_b} lines "
+            f"(force_full=true only when the whole body is required)."
+        )
+    elif repeat:
         _hash = str(facts.get("repeat_hash") or "")
         _restore = (
             f" or restore the earlier copy via run_helper(action='expand', hash='{_hash}')"
@@ -594,25 +604,14 @@ def read_verdict(tool_input: Dict[str, Any], cwd: str = "", workspace: str = "",
             f"body is needed again{_restore})."
         )
     else:
-        if facts.get("wide_range"):
-            max_b = _max_bounded_lines()
-            reason = (
-                f"[TokenSafe MCP enforcement] Blocked wide read of "
-                f"'{name}' ({facts['lines']} lines, ~{facts['tokens']:,} tokens; "
-                f"bounded limit is {max_b} lines). Use "
-                f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
-                f"or narrow start/end to at most {max_b} lines "
-                f"(force_full=true only when the whole body is required)."
-            )
-        else:
-            reason = (
-                f"[TokenSafe MCP enforcement] Blocked unbounded read of "
-                f"'{name}' ({facts['lines']} lines, "
-                f"~{facts['tokens']:,} tokens). Use "
-                f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
-                f"to fetch just the slice you need (force_full=true only when the whole body is "
-                f"required). Bounded reads with start/end stay allowed."
-            )
+        reason = (
+            f"[TokenSafe MCP enforcement] Blocked unbounded read of "
+            f"'{name}' ({facts['lines']} lines, "
+            f"~{facts['tokens']:,} tokens). Use "
+            f"tokensafe:smart_read_file(path='{facts['path']}', symbol='<symbol>') "
+            f"to fetch just the slice you need (force_full=true only when the whole body is "
+            f"required). Bounded reads with start/end stay allowed."
+        )
     advisory = (
         f"[TokenSafe MCP protocol] {lead} of '{name}' ({facts['lines']} lines, "
         f"~{facts['tokens']:,} tokens) bypassed tokensafe:smart_read_file. Use "
@@ -746,7 +745,7 @@ def shell_read_verdict(command: str, cwd: str = "", workspace: str = "",
     if not stages or len(stages) != 1:
         return _allow()
     try:
-        argv = shlex.split(stages[0][1], posix=True)
+        argv = shlex.split(stages[0][1], posix=(os.name != "nt"))
     except Exception:
         return _allow()
     if not argv:
@@ -1149,21 +1148,31 @@ def last_assistant_text(conversation_id: str, transcript_path: str = "") -> str:
     if not path or not os.path.exists(path):
         return ""
     last = ""
+    _tail_bytes = 262144
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                text = _assistant_text_of_record(record)
-                if text.strip():
-                    last = text
+        file_size = os.path.getsize(path)
+        with open(path, "rb") as handle:
+            if file_size > _tail_bytes:
+                handle.seek(-_tail_bytes, os.SEEK_END)
+                raw = handle.read()
+                nl = raw.find(b"\n")
+                if nl >= 0:
+                    raw = raw[nl + 1:]
+            else:
+                raw = handle.read()
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            text = _assistant_text_of_record(record)
+            if text.strip():
+                last = text
     except OSError:
         return ""
     return last

@@ -468,7 +468,7 @@ class LicenseManager:
             expires_at = int(payload.get("expires_at") or 0)
         except (TypeError, ValueError):
             expires_at = 0
-        if expires_at > 0 and now > expires_at:
+        if expires_at != 0 and now > expires_at:
             expired_days_ago = (now - expires_at) // 86400
             return False, payload, f"License expired {expired_days_ago} day(s) ago"
 

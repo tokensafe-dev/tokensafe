@@ -798,6 +798,7 @@ def apply_go_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Di
         "app": root,
         "entrypoint": path,
         "backup": backup_path,
+        "patched_sha": _sha256_file(path) if os.path.isfile(path) else "",
         "framework": framework,
         "mode": "serve" if wrapped is not None else "mount",
         "modules": module_backups,
@@ -826,8 +827,10 @@ def _go_build(workspace: str) -> Tuple[bool, str]:
             timeout=120,
         )
         return proc.returncode == 0, (proc.stderr or proc.stdout or "").strip()
-    except Exception as exc:  # pragma: no cover - defensive
-        return True, f"build validation failed to run: {exc}"
+    except subprocess.TimeoutExpired as exc:  # pragma: no cover - defensive
+        return False, f"build validation timed out: {exc}"
+    except OSError as exc:  # pragma: no cover - defensive
+        return False, f"build validation failed to run: {exc}"
 
 
 def revert_go_patch(
@@ -841,6 +844,13 @@ def revert_go_patch(
     backup = manifest.get("backup")
     if not target or not backup or not os.path.isfile(backup):
         return {"status": "error", "reason": "backup missing"}
+    patched_sha = manifest.get("patched_sha")
+    if patched_sha and os.path.isfile(target) and _sha256_file(target) != patched_sha:
+        return {
+            "status": "error",
+            "reason": "modified_after_inject",
+            "entrypoint": os.path.relpath(target, workspace),
+        }
     shutil.copy2(backup, target)
     modules: List[Dict[str, str]] = []
     for module in manifest.get("modules") or []:
@@ -1096,6 +1106,7 @@ def apply_node_patch(workspace: str, dry_run: bool = False, root: str = ".") -> 
         "app": root,
         "entrypoint": path,
         "backup": backup_path,
+        "patched_sha": _sha256_file(path) if os.path.isfile(path) else "",
         "framework": framework,
         "install": install,
     })
@@ -1121,6 +1132,9 @@ def revert_node_patch(
     backup = manifest.get("backup")
     if not (entrypoint and backup and os.path.isfile(backup)):
         return {"status": "error", "reason": "backup missing; restore manually"}
+    patched_sha = manifest.get("patched_sha")
+    if patched_sha and os.path.isfile(entrypoint) and _sha256_file(entrypoint) != patched_sha:
+        return {"status": "error", "reason": "modified_after_inject", "entrypoint": os.path.relpath(entrypoint, workspace)}
     shutil.copy2(backup, entrypoint)
     _delete_manifest(manifest)
     return {"status": "reverted", "entrypoint": os.path.relpath(entrypoint, workspace)}
@@ -1230,6 +1244,7 @@ def apply_elysia_patch(workspace: str, dry_run: bool = False, root: str = ".") -
         "app": root,
         "entrypoint": path,
         "backup": backup_path,
+        "patched_sha": _sha256_file(path) if os.path.isfile(path) else "",
         "framework": "elysia",
         "install": install,
     })
@@ -1255,6 +1270,9 @@ def revert_elysia_patch(
     backup = manifest.get("backup")
     if not (entrypoint and backup and os.path.isfile(backup)):
         return {"status": "error", "reason": "backup missing; restore manually"}
+    patched_sha = manifest.get("patched_sha")
+    if patched_sha and os.path.isfile(entrypoint) and _sha256_file(entrypoint) != patched_sha:
+        return {"status": "error", "reason": "modified_after_inject", "entrypoint": os.path.relpath(entrypoint, workspace)}
     shutil.copy2(backup, entrypoint)
     _delete_manifest(manifest)
     return {"status": "reverted", "entrypoint": os.path.relpath(entrypoint, workspace)}
@@ -1540,6 +1558,7 @@ def apply_next_patch(workspace: str, dry_run: bool = False, root: str = ".") -> 
         "files": [path for path, _ in files],
         "created": created,
         "restore": restore,
+        "after_shas": {path: _sha256_file(path) for path, _ in files if os.path.isfile(path)},
     })
     result = {
         "status": "patched",
@@ -1614,12 +1633,21 @@ def revert_next_patch(
     removed: List[str] = []
     restored: List[str] = []
     kept: List[Dict[str, str]] = []
+    after_shas = manifest.get("after_shas") or {}
     for path in created:
         if path and os.path.isfile(path):
+            expected = after_shas.get(path)
+            if expected and _sha256_file(path) != expected:
+                kept.append({"path": os.path.relpath(path, workspace), "reason": "modified_after_inject; left in place"})
+                continue
             os.remove(path)
             removed.append(path)
     for path, backup in restore.items():
         if path and backup and os.path.isfile(backup):
+            expected = after_shas.get(path)
+            if expected and os.path.isfile(path) and _sha256_file(path) != expected:
+                kept.append({"path": os.path.relpath(path, workspace), "reason": "modified_after_inject; left in place"})
+                continue
             parent = os.path.dirname(path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
@@ -1928,6 +1956,7 @@ def apply_dotnet_patch(workspace: str, dry_run: bool = False, root: str = ".") -
         "app": root,
         "entrypoint": entrypoint,
         "backup": backup_path,
+        "patched_sha": _sha256_file(entrypoint) if os.path.isfile(entrypoint) else "",
         "framework": "aspnetcore",
         "project": project,
         "project_backup": project_backup,
@@ -1956,6 +1985,9 @@ def revert_dotnet_patch(
     backup = manifest.get("backup")
     if not (entrypoint and backup and os.path.isfile(backup)):
         return {"status": "error", "reason": "backup missing; restore manually"}
+    patched_sha = manifest.get("patched_sha")
+    if patched_sha and os.path.isfile(entrypoint) and _sha256_file(entrypoint) != patched_sha:
+        return {"status": "error", "reason": "modified_after_inject", "entrypoint": os.path.relpath(entrypoint, workspace)}
     shutil.copy2(backup, entrypoint)
     project = manifest.get("project") or _dotnet_web_project(workspace)
     project_backup = manifest.get("project_backup")

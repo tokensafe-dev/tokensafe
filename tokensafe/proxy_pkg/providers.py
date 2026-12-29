@@ -149,7 +149,16 @@ def _translate_openai_payload_to_anthropic(payload: Dict[str, Any]) -> Dict[str,
             out_messages.append({"role": "assistant", "content": content})
         elif role == "tool":
             tc_content = msg.get("content")
-            text = tc_content if isinstance(tc_content, str) else json.dumps(tc_content, ensure_ascii=False)
+            hoisted_cc = None
+            if isinstance(tc_content, list) and tc_content and all(
+                isinstance(b, dict) and b.get("type") == "text" for b in tc_content
+            ):
+                for b in tc_content:
+                    if isinstance(b.get("cache_control"), dict):
+                        hoisted_cc = b["cache_control"]
+                text = "\n".join(str(b.get("text") or "") for b in tc_content)
+            else:
+                text = tc_content if isinstance(tc_content, str) else json.dumps(tc_content, ensure_ascii=False)
             # tool_result.content goes out as a plain STRING: the Anthropic
             # API accepts both shapes, but the Z.ai /api/anthropic mirror
             # (code 1214 / "Input should be a valid dictionary") rejects
@@ -165,6 +174,8 @@ def _translate_openai_payload_to_anthropic(payload: Dict[str, Any]) -> Dict[str,
                 "tool_use_id": msg.get("tool_call_id") or "toolu_call",
                 "content": result_content,
             }
+            if hoisted_cc is not None:
+                result_block["cache_control"] = dict(hoisted_cc)
             if msg.get("_tokensafe_is_error") is True:
                 result_block["is_error"] = True
             out_messages.append({"role": "user", "content": [result_block]})
@@ -437,6 +448,17 @@ def _is_retryable_upstream_error(exc: BaseException) -> bool:
     return False
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so provider credentials never leak cross-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+_NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
 def _open_upstream_with_retry(
     req: urllib.request.Request,
     timeout: float,
@@ -451,7 +473,8 @@ def _open_upstream_with_retry(
 
     Only failures raised before a response object exists are retried: once
     headers are out, the caller owns the stream and a retry cannot replay it.
-    HTTP status errors (HTTPError) are never retried."""
+    HTTP status errors (HTTPError) are never retried. Redirects are refused so
+    Authorization / x-api-key headers never leak cross-origin."""
     attempts = _upstream_retries() if retries is None else max(0, int(retries))
     wait_s = _upstream_retry_backoff() if backoff is None else max(0.0, float(backoff))
     elapsed_cap = _upstream_retry_max_elapsed() if max_elapsed is None else max(0.0, float(max_elapsed))
@@ -460,6 +483,8 @@ def _open_upstream_with_retry(
     while True:
         started = time.monotonic()
         try:
+            if urllib.request.urlopen is _ORIG_URLOPEN:
+                return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
             return urllib.request.urlopen(req, timeout=timeout)
         except Exception as exc:
             elapsed = time.monotonic() - started
@@ -597,14 +622,17 @@ def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str,
             blocks = content if isinstance(content, list) else ([{"type": "text", "text": content}] if isinstance(content, str) else [])
             pending_results: List[Dict[str, Any]] = []
             user_parts: List[Dict[str, Any]] = []
-            def _flush_user_parts():
-                if not user_parts:
+            def _flush_user_parts(
+                _parts: List[Dict[str, Any]] = user_parts,
+                _pending: List[Dict[str, Any]] = pending_results,
+            ) -> None:
+                if not _parts:
                     return
-                if all(p.get("type") == "text" for p in user_parts):
-                    pending_results.append({"role": "user", "content": "\n".join(p.get("text", "") for p in user_parts)})
+                if all(p.get("type") == "text" for p in _parts):
+                    _pending.append({"role": "user", "content": "\n".join(p.get("text", "") for p in _parts)})
                 else:
-                    pending_results.append({"role": "user", "content": list(user_parts)})
-                user_parts.clear()
+                    _pending.append({"role": "user", "content": list(_parts)})
+                _parts.clear()
 
             for blk in blocks:
                 if not isinstance(blk, dict):
@@ -994,6 +1022,8 @@ def _endpoint_for(url: str, dialect: str) -> str:
     if dialect == "anthropic":
         if lowered.endswith("/v1/messages"):
             return trimmed
+        if lowered.endswith("/v1"):
+            return f"{trimmed}/messages"
         if not path or path.endswith("/anthropic"):
             return f"{trimmed}/v1/messages"
         return trimmed
@@ -1001,6 +1031,8 @@ def _endpoint_for(url: str, dialect: str) -> str:
         return trimmed
     # Gemini's OpenAI-compatible surface hangs off /v1beta/openai, not /v1.
     if "googleapis.com" in lowered or "generativelanguage" in lowered:
+        if path.endswith("/openai"):
+            return f"{trimmed}/chat/completions"
         return trimmed
     if not path or re.fullmatch(r"/v\d+[a-z0-9]*", path):
         return f"{trimmed}/chat/completions"

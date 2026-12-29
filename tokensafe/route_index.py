@@ -27,10 +27,10 @@ _NON_CALLEES = frozenset({
     "if", "for", "switch", "select", "case", "return", "func", "function", "defer", "go",
     "make", "new", "len", "cap", "append", "copy", "delete", "panic", "recover", "print",
     "println", "range", "var", "const", "type", "struct", "map", "chan", "interface",
-    "catch", "while", "with", "require", "import", "await", "async", "new", "typeof",
+    "catch", "while", "with", "require", "import", "await", "async", "typeof",
     "JSON", "Error", "String", "Number", "Promise", "Object", "Array", "console", "this",
     "super", "self", "cls", "str", "int", "float", "bool", "list", "dict", "set", "tuple",
-    "isinstance", "hasattr", "getattr", "super", "print", "range", "enumerate", "zip",
+    "isinstance", "hasattr", "getattr", "enumerate", "zip",
 })
 
 _GO_VERB_CALL = re.compile(

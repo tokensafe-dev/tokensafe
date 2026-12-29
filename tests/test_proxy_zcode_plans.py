@@ -368,8 +368,9 @@ class TestPlanRequestThroughTheProxy(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="tokensafe-zcode-plans-")
         cls._old_env = {k: os.environ.get(k) for k in
                         ("TOKENSAFE_DATA_DIR", "TOKENSAFE_UPSTREAM_URL", "DEEPSEEK_API_KEY",
-                         "TOKENSAFE_PROXY_TOKEN")}
+                         "TOKENSAFE_PROXY_TOKEN", "TOKENSAFE_ALLOW_LOCAL_UPSTREAM")}
         os.environ["TOKENSAFE_DATA_DIR"] = cls.tmp
+        os.environ["TOKENSAFE_ALLOW_LOCAL_UPSTREAM"] = "1"
         os.environ.setdefault("DEEPSEEK_API_KEY", "stub-key")
         os.environ.pop("TOKENSAFE_UPSTREAM_URL", None)
         os.environ.pop("TOKENSAFE_PROXY_TOKEN", None)

@@ -48,7 +48,7 @@ from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS
 IGNORED_DIRS = DEFAULT_IGNORED_DIRS | frozenset({".tokensafe"})
 
 _HARNESS = r'''
-import builtins, json, sys
+import builtins, json, os, sys
 
 SAFE_IMPORTS = set(json.loads(sys.argv[4]))
 _real_import = builtins.__import__
@@ -77,11 +77,28 @@ with open(sys.argv[2], "r", encoding="utf-8", errors="replace") as _fh:
     _source = _fh.read()
 
 _scope = {"INPUT": INPUT, "__builtins__": SAFE_BUILTINS, "__name__": "__compute__"}
+_limit = int(sys.argv[3])
+_timeout_s = int(sys.argv[5]) if len(sys.argv) > 5 else 10
+if os.name == "posix":
+    try:
+        import resource as _res
+        for _rl, _val in (
+            (_res.RLIMIT_CPU, (_timeout_s + 1, _timeout_s + 1)),
+            (_res.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024)),
+            (_res.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024)),
+            (_res.RLIMIT_CORE, (0, 0)),
+        ):
+            try:
+                _res.setrlimit(_rl, _val)
+            except (ValueError, OSError):
+                pass
+    except Exception:
+        pass
 try:
     exec(compile(_source, "<compute>", "exec"), _scope)
 except Exception as _exc:
     print(json.dumps({"ok": False, "error": "program_error",
-                      "message": type(_exc).__name__ + ": " + str(_exc)}))
+                      "message": (type(_exc).__name__ + ": " + str(_exc))[:500]}))
     raise SystemExit(0)
 if "RESULT" not in _scope:
     print(json.dumps({"ok": False, "error": "no_result"}))
@@ -91,9 +108,8 @@ try:
                           ensure_ascii=False, default=str)
 except Exception as _exc:
     print(json.dumps({"ok": False, "error": "invalid_result",
-                      "message": type(_exc).__name__ + ": " + str(_exc)}))
+                      "message": (type(_exc).__name__ + ": " + str(_exc))[:500]}))
     raise SystemExit(0)
-_limit = int(sys.argv[3])
 if len(_payload.encode("utf-8", "replace")) > _limit:
     print(json.dumps({"ok": False, "error": "result_too_large"}))
     raise SystemExit(0)
@@ -286,24 +302,28 @@ def _run_impl(
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": tmp,
             "TMPDIR": tmp,
+            "TEMP": tmp,
+            "TMP": tmp,
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "PYTHONHASHSEED": "0",
         }
-        preexec = _limits(timeout_s) if os.name == "posix" else None
+        if os.name == "nt":
+            for _wk in ("SYSTEMROOT", "WINDIR", "COMSPEC"):
+                if os.environ.get(_wk):
+                    env[_wk] = os.environ[_wk]
         try:
             proc = subprocess.Popen(
                 [
                     sys.executable, "-I", "-S", harness_path,
                     input_path, program_path, str(max_result_bytes),
-                    json.dumps(sorted(ALLOWED_IMPORTS)),
+                    json.dumps(sorted(ALLOWED_IMPORTS)), str(int(timeout_s)),
                 ],
                 cwd=tmp,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 env=env,
-                preexec_fn=preexec,
                 start_new_session=True,
             )
         except Exception as exc:

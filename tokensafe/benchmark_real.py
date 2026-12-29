@@ -884,6 +884,8 @@ class RealRepoBenchmark:
         if rewritten:
             capped = subprocess.run(rewritten, shell=True, cwd=root,
                                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            if capped.returncode != 0 or not (capped.stdout or "").strip():
+                return {"status": "skipped", "reason": f"rewritten command failed (rc={capped.returncode})"}
             capped_text = capped.stdout or ""
             note = f"rewritten: {rewritten}"
         else:

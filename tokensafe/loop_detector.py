@@ -83,7 +83,8 @@ class LoopDetector:
         try:
             parent = os.path.dirname(state_file) or "."
             os.makedirs(parent, exist_ok=True)
-            tmp_path = f"{state_file}.tmp.{os.getpid()}"
+            import threading as _threading
+            tmp_path = f"{state_file}.tmp.{os.getpid()}.{_threading.get_ident()}"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(state, f)
             os.replace(tmp_path, state_file)

@@ -210,7 +210,7 @@ def snapshot(reason: str = "") -> Optional[str]:
     absent = not os.path.isfile(path)
     directory = history_dir()
     os.makedirs(directory, exist_ok=True)
-    stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime())
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     entry_path = ""
     # Exclusive create in a loop: two writes inside the same second (a script
     # setting several keys, the panel and the CLI at once) must not overwrite

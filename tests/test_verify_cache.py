@@ -132,7 +132,7 @@ class TestVerifyCacheInBatchEditor(unittest.TestCase):
             edits=[
                 {
                     "path": "pkg/mod.py",
-                    "hunks": [{"target": "return 1", "replacement": ["    return 1  # different"]}],
+                    "hunks": [{"target": "return 1", "replacement": ["    return 2  # different"]}],
                 }
             ],
             cwd=self.ws,

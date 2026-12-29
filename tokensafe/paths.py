@@ -97,7 +97,19 @@ def _migrate_into(target: str) -> None:
         except Exception:
             pass
         return
+    _mig_fh = None
+    _mig_kind = ""
     try:
+        from tokensafe.bounded_flock import lock_file, unlock_file
+        _mig_fh = open(os.path.join(target, ".migrated.lock"), "a+b")
+        _mig_kind = lock_file(_mig_fh, 5.0)
+        if not _mig_kind:
+            return
+    except Exception:
+        pass
+    try:
+        if os.path.isfile(sentinel):
+            return
         for source in sources:
             if os.path.abspath(source) == os.path.abspath(target):
                 continue
@@ -116,19 +128,31 @@ def _migrate_into(target: str) -> None:
                                 dst_conn.close()
                                 src_conn.close()
                             os.replace(tmp_file, dst_file)
-                            continue
                         except Exception:
                             if os.path.exists(tmp_file):
                                 try:
                                     os.unlink(tmp_file)
                                 except OSError:
                                     pass
+                        continue
                     shutil.copy2(src_file, tmp_file)
                     os.replace(tmp_file, dst_file)
         with open(sentinel, "w", encoding="utf-8") as f:
             f.write("1")
     except Exception:
         pass
+    finally:
+        if _mig_fh is not None:
+            try:
+                if _mig_kind:
+                    from tokensafe.bounded_flock import unlock_file
+                    unlock_file(_mig_fh, _mig_kind)
+            except Exception:
+                pass
+            try:
+                _mig_fh.close()
+            except OSError:
+                pass
 
 
 def is_plugin_or_system_dir(path: str) -> bool:
@@ -404,6 +428,15 @@ def ensure_local_git_exclude(project_root: Optional[str]) -> bool:
     elif not os.path.isdir(git_dir):
         return updated
 
+    commondir_file = os.path.join(git_dir, "commondir")
+    if os.path.isfile(commondir_file):
+        try:
+            with open(commondir_file, "r", encoding="utf-8") as f:
+                cd = f.read().strip()
+            if cd:
+                git_dir = os.path.abspath(os.path.join(git_dir, cd))
+        except Exception:
+            pass
     exclude_path = os.path.join(git_dir, "info", "exclude")
     try:
         content = ""

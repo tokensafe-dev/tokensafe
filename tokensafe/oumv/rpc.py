@@ -199,6 +199,11 @@ class _OUMVRpcMixin(_OUMVMixinBase):
                     if entry and entry.get("url") == endpoint_url and (entry.get("authToken") or entry.get("sessionToken")):
                         token = entry.get("authToken") or entry["sessionToken"]
                         break
+                if not token and isinstance(st.get("services"), dict):
+                    for sentry in st["services"].values():
+                        if isinstance(sentry, dict) and sentry.get("url") == endpoint_url and (sentry.get("authToken") or sentry.get("sessionToken")):
+                            token = sentry.get("authToken") or sentry["sessionToken"]
+                            break
                 if token:
                     break
 
@@ -296,56 +301,75 @@ class _OUMVRpcMixin(_OUMVMixinBase):
         if parsed.query:
             path = f"{path}?{parsed.query}"
 
+        _is_idempotent = False
+        try:
+            _req_obj = json.loads(payload_bytes.decode("utf-8")) if payload_bytes else {}
+            _req_meth = str(_req_obj.get("method") or "") if isinstance(_req_obj, dict) else ""
+            _is_idempotent = _req_meth in (
+                "oumv/handshake", "oumv/capabilities", "oumv/observe", "oumv/getSnapshot",
+                "oumv/understand", "oumv/diagnose", "oumv/brief", "oumv/listRoutes",
+                "oumv/getLogs", "oumv/getTraces", "oumv/getState", "oumv/previewEdit",
+            )
+        except Exception:
+            _is_idempotent = False
+
         for attempt in range(2):
             conn, reused = _KEEP_ALIVE_POOL.acquire(scheme, netloc, timeout)
+            released = False
             try:
                 conn.request("POST", path, body=payload_bytes, headers=headers)
                 resp = conn.getresponse()
                 body = resp.read(_RPC_MAX_REPLY_BYTES + 1)
                 status = resp.status
                 if len(body) > _RPC_MAX_REPLY_BYTES:
-                    try:
-                        conn.close()
-                    except Exception as _ts_exc:
-                        _ts_record_swallowed('oumv_gateway', _ts_exc)
                     raise OUMVRpcError(f"reply from {endpoint_url} exceeds {_RPC_MAX_REPLY_BYTES} bytes")
                 conn_hdr = (resp.getheader("Connection") or "").lower()
                 will_close = conn_hdr == "close" or (resp.version < 11 and conn_hdr != "keep-alive")
-                if will_close:
-                    try:
-                        conn.close()
-                    except Exception as _ts_exc:
-                        _ts_record_swallowed('oumv_gateway', _ts_exc)
-                else:
-                    _KEEP_ALIVE_POOL.release(scheme, netloc, conn)
                 if status >= 400:
                     raw_text = body.decode("utf-8", "replace")
                     code = None
                     msg = raw_text.strip() or f"HTTP {status}"
+                    err_data = None
                     try:
                         err = json.loads(raw_text).get("error")
                         if isinstance(err, dict):
                             code = err.get("code")
                             msg = err.get("message") or msg
+                            err_data = err.get("data") if isinstance(err.get("data"), dict) else None
                         elif isinstance(err, str):
                             msg = err
                     except Exception as _ts_exc:
                         _ts_record_swallowed('oumv_gateway', _ts_exc)
-                    raise OUMVRpcError(f"JSON-RPC error ({code}) from {endpoint_url}: {msg}", code=code)
-                return json.loads(body.decode("utf-8"))
+                    if not will_close:
+                        _KEEP_ALIVE_POOL.release(scheme, netloc, conn)
+                        released = True
+                    raise OUMVRpcError(f"JSON-RPC error ({code}) from {endpoint_url}: {msg}", code=code, data=err_data)
+                parsed_body = json.loads(body.decode("utf-8"))
+                if will_close:
+                    try:
+                        conn.close()
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('oumv_gateway', _ts_exc)
+                    released = True
+                else:
+                    _KEEP_ALIVE_POOL.release(scheme, netloc, conn)
+                    released = True
+                return parsed_body
             except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
-                try:
-                    conn.close()
-                except Exception as _ts_exc:
-                    _ts_record_swallowed('oumv_gateway', _ts_exc)
-                if reused and attempt == 0:
+                if not released:
+                    try:
+                        conn.close()
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('oumv_gateway', _ts_exc)
+                if reused and attempt == 0 and _is_idempotent:
                     continue
                 raise
             except Exception:
-                try:
-                    conn.close()
-                except Exception as _ts_exc:
-                    _ts_record_swallowed('oumv_gateway', _ts_exc)
+                if not released:
+                    try:
+                        conn.close()
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('oumv_gateway', _ts_exc)
                 raise
 
     @classmethod

@@ -188,7 +188,7 @@ def main():
         if not isinstance(payload, dict):
             payload = {}
     except Exception:
-        print(json.dumps(_allow("")))
+        print(json.dumps({}))
         return
     event = ""
     try:
@@ -196,7 +196,7 @@ def main():
         response = handle(event, payload)
     except Exception:
         response = _allow(event)
-    if not isinstance(response, dict) or not response:
+    if not isinstance(response, dict) or (not response and event != "stop"):
         response = _allow(event)
     if event in ("beforeShellExecution", "beforeEditFile", "beforeReadFile", "beforeSubmitPrompt", "stop"):
         try:

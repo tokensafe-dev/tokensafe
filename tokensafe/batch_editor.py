@@ -1371,12 +1371,29 @@ def _normalize_hunks(
                         "path": rel,
                         "code": "REPLACEMENT_FILE_WINS",
                     })
-            path = file_path if os.path.isabs(file_path) else os.path.join(
-                base_dir or os.getcwd(), file_path)
+            effective_base = os.path.realpath(base_dir or os.getcwd())
+            raw_path = file_path if os.path.isabs(file_path) else os.path.join(effective_base, file_path)
+            real_rep = os.path.realpath(raw_path)
             try:
-                with open(path, "r", encoding="utf-8", newline="") as handle:
+                inside = os.path.commonpath([effective_base, real_rep]) == effective_base
+            except ValueError:
+                inside = False
+            if not inside:
+                return f"replacement_file '{file_path}' escapes workspace root '{effective_base}'."
+            try:
+                from tokensafe.mcp.read_tools import is_sensitive_credential_basename
+                if is_sensitive_credential_basename(real_rep) or is_sensitive_credential_basename(file_path):
+                    return f"replacement_file '{file_path}' refuses sensitive credential file."
+            except Exception:
+                pass
+            try:
+                import stat as _stat
+                st_rep = os.stat(real_rep)
+                if not _stat.S_ISREG(st_rep.st_mode):
+                    return f"replacement_file '{file_path}' is not a regular file."
+                with open(real_rep, "r", encoding="utf-8", newline="") as handle:
                     data = handle.read(MAX_REPLACEMENT_FILE_BYTES + 1)
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 return f"replacement_file '{file_path}' is not readable: {exc}"
             if len(data) > MAX_REPLACEMENT_FILE_BYTES:
                 return (f"replacement_file '{file_path}' is larger than "
@@ -2144,7 +2161,7 @@ def _execute_batch_edits_impl(
             _check_syntax = None
         if _check_syntax is not None:
             for _syntax_path, _syntax_info in prepared_files.items():
-                if int(_syntax_info.get("hunk_count") or 0) == 0 and not _syntax_info.get("is_create"):
+                if int(_syntax_info.get("hunk_count") or 0) == 0 and not _syntax_info.get("is_create") and not _syntax_info.get("new_content"):
                     continue
                 _syntax_result = _check_syntax(
                     _syntax_path, str(_syntax_info.get("new_content") or "")
@@ -2279,6 +2296,10 @@ def _execute_batch_edits_impl(
                     break
         if write_aborted:
             _restore_backups()
+            if rollback_conflicts:
+                warnings.append({"message": f"Rollback conflicts: {len(rollback_conflicts)}", "code": "ROLLBACK_CONFLICTS"})
+            if rollback_errors:
+                warnings.append({"message": f"Rollback errors: {len(rollback_errors)}", "code": "ROLLBACK_ERRORS"})
             rolled_back = True
             applied_files_info = []
     else:
@@ -2365,6 +2386,15 @@ def _execute_batch_edits_impl(
         result["applied_files"] = []
         result["changed_hunks"] = 0
         result["edits_kept"] = False
+        try:
+            from tokensafe.graph_engine import GraphEngine
+            _rb_paths = [os.path.relpath(entry[0], cwd or ".") for entry in backups if entry and entry[0]]
+            if _rb_paths:
+                GraphEngine.invalidate_paths(cwd or ".", _rb_paths)
+            else:
+                GraphEngine.invalidate(cwd or ".")
+        except Exception as _ts_exc:
+            _ts_record_swallowed('batch_editor', _ts_exc)
         if isinstance(result.get("verify"), dict):
             result["verify"]["rolled_back"] = True
 
@@ -2379,7 +2409,7 @@ def _execute_batch_edits_impl(
             _verify_cache_hit = verify_cache.lookup(_verify_cache_key)
             if _verify_cache_hit is None:
                 _sem_pairs = [
-                    (pf.get("rel_path") or p, pf.get("original_text") or "", pf.get("new_text") or "")
+                    (pf.get("rel_path") or p, pf.get("original_text") or "", pf.get("new_content") or "")
                     for p, pf in prepared_files.items()
                     if isinstance(pf, dict) and not pf.get("is_create")
                 ]
@@ -2454,9 +2484,9 @@ def _execute_batch_edits_impl(
             try:
                 from tokensafe import verify_cache
 
-                verify_cache.note_command(real_base, verified_argv, elapsed)
+                verify_cache.note_command(real_base, verified_argv, elapsed, passed=(proc.returncode == 0))
                 if proc.returncode == 0:
-                    verify_cache.store(_verify_cache_key, elapsed)
+                    verify_cache.store(_verify_cache_key, elapsed, real_base=real_base, argv=verified_argv)
                 _slow = verify_cache.slow_hint(real_base, verified_argv, elapsed)
                 if _slow:
                     result['verify']['slow_seconds'] = _slow
@@ -2618,7 +2648,12 @@ _STRUCTURAL_MAX_HUNKS = 150
 
 
 def _structural_lines(text: str) -> List[str]:
-    return text.splitlines()
+    if not text:
+        return []
+    parts = text.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [p[:-1] if p.endswith("\r") else p for p in parts]
 
 
 def plan_delete_range(text: str, start: Any, end: Any):

@@ -96,18 +96,12 @@ def classify_user_intent(prompt_text: str, workspace: str = "") -> Dict[str, Any
     supported = False
     if workspace and os.path.isdir(workspace):
         try:
-            from tokensafe.oumv_gateway import OUMVGateway
-            st = OUMVGateway.status(workspace_dir=workspace, warm_graph=False, mark_used=False)
-            ds_pkgs = (st.get("detectedStack") or {}).get("packages") or []
-            fe_st = str((st.get("frontend") or {}).get("status") or "").upper()
-            be_st = str((st.get("backend") or {}).get("status") or "").upper()
-            _ok_states = ("STATIC_SUPPORTED", "CONNECTED", "LIVE", "READY")
+            from tokensafe.retrofit import detect_project_stack_cached
+            ds = detect_project_stack_cached(workspace) or {}
+            ds_pkgs = ds.get("packages") or []
             supported = bool(
-                st.get("oumvSupported")
-                or any(p.get("oumvSupported") for p in (st.get("packages") or []) if isinstance(p, dict))
+                ds.get("oumvSupported")
                 or any(p.get("oumvSupported") for p in ds_pkgs if isinstance(p, dict))
-                or fe_st in _ok_states
-                or be_st in _ok_states
             )
         except Exception as exc:
             _ts_record_swallowed("oumv_intent", exc)
@@ -157,8 +151,11 @@ def build_oumv_prebrief(
         from tokensafe.oumv_gateway import OUMVGateway
         if intent == "runtime_bug":
             diag = OUMVGateway.diagnose(target=target or "", workspace_dir=workspace)
-            if isinstance(diag, dict) and (diag.get("traces") or diag.get("summary") or diag.get("errors") or diag.get("observed")):
-                parts.append(f"diagnose: {str(diag.get('summary') or diag.get('status') or 'ok')[:220]}")
+            if isinstance(diag, dict) and (diag.get("errors") or diag.get("consoleErrors") or diag.get("failedRequests")):
+                errs = diag.get("errors") or diag.get("consoleErrors") or diag.get("failedRequests")
+                parts.append(f"diagnose: {len(errs)} error(s) — {str(errs[0])[:180]}")
+            elif isinstance(diag, dict) and (diag.get("traces") or diag.get("summary")):
+                parts.append(f"diagnose: {str(diag.get('summary') or 'ok')[:220]}")
         if target and not target.startswith(("GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "/")):
             if intent == "impact_refactor":
                 imp = OUMVGateway.understand(query="impact", target=target, workspace_dir=workspace)

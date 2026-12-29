@@ -9,6 +9,7 @@ from tokensafe.oumv import (  # noqa: F401
     OUMVRpcError,
     OUMVUnsupportedMethodError,
     _CALL_CTX,
+    _CLIENT_PROTOCOL_VERSION,
     _DEFAULT_HANDSHAKE_OBJ,
     _DEFAULT_RPC_CALL_OBJ,
     _DEFAULT_RPC_OPENER,

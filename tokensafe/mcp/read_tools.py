@@ -212,13 +212,19 @@ def _blocked_sensitive_read_path(path: str, *, allowed_roots: Optional[List[str]
         return f"refusing to read sensitive credential file '{fget('os', os).path.basename(real)}'"
     if fget("os", os).name == "nt":
         low = real.replace("/", "\\").lower()
-        for win_sys in ("c:\\windows", "c:\\programdata"):
+        if low.startswith("\\\\?\\"):
+            low = low[4:]
+        sys_root = (fget("os", os).environ.get("SystemRoot") or "C:\\Windows").replace("/", "\\").lower().rstrip("\\")
+        prog_data = (fget("os", os).environ.get("ProgramData") or "C:\\ProgramData").replace("/", "\\").lower().rstrip("\\")
+        for win_sys in {sys_root, prog_data, "c:\\windows", "c:\\programdata"}:
             if low == win_sys or low.startswith(win_sys + "\\"):
                 return f"refusing to read sensitive system path '{path}'"
     else:
+        low_real = real.lower() if fget("os", os).name == "posix" else real
         for sys_dir in fget("_SENSITIVE_SYSTEM_DIRS", _SENSITIVE_SYSTEM_DIRS):
             sys_real = fget("os", os).path.realpath(sys_dir)
-            if real == sys_real or real.startswith(sys_real + fget("os", os).sep):
+            low_sys = sys_real.lower() if fget("os", os).name == "posix" else sys_real
+            if low_real == low_sys or low_real.startswith(low_sys + fget("os", os).sep):
                 return f"refusing to read sensitive system path '{path}'"
     home = fget("os", os).path.expanduser("~")
     if home and home != "~":
@@ -1660,7 +1666,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         )
     blocked_read = fget("_blocked_sensitive_read_path", _blocked_sensitive_read_path)(
         path,
-        allowed_roots=[r for r in [args.get("root") or args.get("project_path") or args.get("workspace_dir") or args.get("cwd"), active_ws, *fget("known_roots", known_roots)()] if r],
+        allowed_roots=[r for r in [active_ws, *fget("known_roots", known_roots)()] if r],
     )
     if blocked_read:
         return fget("_input_error", _input_error)(
@@ -2518,7 +2524,7 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
             target_p = resolved_p
         blocked_read = fget("_blocked_sensitive_read_path", _blocked_sensitive_read_path)(
             target_p,
-            allowed_roots=[r for r in [explicit_root, active_ws, *fget("known_roots", known_roots)()] if r],
+            allowed_roots=[r for r in [active_ws, *fget("known_roots", known_roots)()] if r],
         )
         if blocked_read:
             return fget("_input_error", _input_error)(

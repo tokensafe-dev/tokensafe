@@ -1225,7 +1225,7 @@ class CommandSanitizer:
                 cap_spec = rule_cap
 
         cap_applied = False
-        if cap_spec:
+        if cap_spec and not non_posix:
             last_stage = pairs[-1][1]
             if not cls._LIMITER_RE.match(last_stage) and not cls._has_redirect(last_stage):
                 unit, limit = cap_spec
@@ -1474,8 +1474,8 @@ class CommandSanitizer:
         if changed_2:
             return cls.join_stages(new_pairs), "Escaped/replaced `pkill -f` regex metacharacters or port lookup", 2
 
-        # Class 3: test/build runner piped to tail|head|grep without pipefail
-        if "pipefail" not in stripped:
+        # Class 3: test/build runner piped to tail|head|grep without pipefail (POSIX only)
+        if plat != "win32" and "pipefail" not in stripped:
             for idx in range(len(pairs) - 1):
                 _op_l, stage_l = pairs[idx]
                 op_r, stage_r = pairs[idx + 1]
@@ -1714,7 +1714,12 @@ class CommandSanitizer:
         # The command names what produced this output. Unless it is a test
         # runner there is no summary to compact against: `cat run.log` that
         # happens to contain "Tests: 5 passed" must not become a verdict.
-        if command and not cls.is_test_command(command):
+        _is_build_log_cmd = bool(command) and bool(re.search(
+            r"\b(?:npm\s+run\s+build|yarn\s+build|pnpm\s+(?:run\s+)?build|vite\s+build|next\s+build|cargo\s+build|go\s+build|docker\s+build|kubectl\s+apply|blender)\b",
+            str(command),
+            re.IGNORECASE,
+        ))
+        if command and not cls.is_test_command(command) and not _is_build_log_cmd:
             return None
         raw, resolved_exit = cls._extract_tool_stdout(tool_response)
         if not raw or len(raw) < 400:

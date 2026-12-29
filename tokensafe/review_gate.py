@@ -56,14 +56,14 @@ from tokensafe.tokenizer import count_tokens
 # base ref (review_github_app._load_base_policy); local callers have no
 # prompt of their own, so the repo value is ignored unless the user opts in.
 _UNTRUSTED_REPO_CONFIG_SOURCES = frozenset({
-    "mcp", "acp", "panel", "hook", "hook_pre_push",
+    "cli", "mcp", "acp", "panel", "hook", "hook_pre_push",
     "github_app", "github_app_post", "gitlab", "gitlab_post",
 })
 
 
 def _is_untrusted_repo_config_source(source: Any) -> bool:
     s = str(source or "").strip().lower()
-    return s in _UNTRUSTED_REPO_CONFIG_SOURCES or s.startswith("hook")
+    return not s or s in _UNTRUSTED_REPO_CONFIG_SOURCES or s.startswith("hook")
 _REPO_TEST_CMD_OPT_IN_ENV = "TOKENSAFE_REVIEW_ALLOW_REPO_TEST_CMD"
 
 

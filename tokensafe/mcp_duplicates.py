@@ -81,16 +81,16 @@ def find_duplicates(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         items = [dict(item, name=str(item.get("name") or "")) for item in items if item.get("name")]
         parent = list(range(len(items)))
 
-        def find(idx: int) -> int:
-            while parent[idx] != idx:
-                parent[idx] = parent[parent[idx]]
-                idx = parent[idx]
+        def find(idx: int, _parent: List[int] = parent) -> int:
+            while _parent[idx] != idx:
+                _parent[idx] = _parent[_parent[idx]]
+                idx = _parent[idx]
             return idx
 
-        def union(a: int, b: int) -> None:
+        def union(a: int, b: int, _parent: List[int] = parent) -> None:
             ra, rb = find(a), find(b)
             if ra != rb:
-                parent[rb] = ra
+                _parent[rb] = ra
 
         seen_keys: Dict[str, int] = {}
         for idx, item in enumerate(items):

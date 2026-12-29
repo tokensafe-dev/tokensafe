@@ -8,6 +8,7 @@ from typing import Any, Dict, Tuple
 
 from tokensafe.oumv._shared import (  # noqa: F401
     _CALL_CTX,
+    _CLIENT_PROTOCOL_VERSION,
     _DEFAULT_RPC_OPENER,
     _INFLIGHT,
     _INFLIGHT_LOCK,

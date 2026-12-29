@@ -789,6 +789,8 @@ def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quo
             if args.get(_dk) is not None:
                 _batch_defaults[_dk] = args.get(_dk)
         for q_item in queries:
+            if isinstance(q_item, str):
+                q_item = {"pattern": q_item}
             if not isinstance(q_item, dict):
                 q_copies.append(q_item)
                 continue

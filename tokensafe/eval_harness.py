@@ -656,10 +656,10 @@ class _VerifyMeter:
         self._ledger_lookup = verify_ledger.lookup_cached_verdict
         stats = self.stats
 
-        def note(base, argv, duration):
+        def note(base, argv, duration, **kwargs):
             stats["ran_s"] += float(duration or 0.0)
             stats["ran"] += 1
-            return self._note(base, argv, duration)
+            return self._note(base, argv, duration, **kwargs)
 
         def lookup(key):
             hit = self._lookup(key)

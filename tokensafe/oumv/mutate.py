@@ -504,7 +504,8 @@ class _OUMVMutateMixin(_OUMVMixinBase):
     @_tracks_request
     def preview(cls, path: str, symbol: Optional[str] = None, replacement: Optional[str] = None,
                 expected_version: Optional[str] = None, batch: Optional[List[dict]] = None,
-                runtime: str = "auto", workspace_dir: Optional[str] = None) -> Any:
+                runtime: str = "auto", workspace_dir: Optional[str] = None,
+                _retried: bool = False) -> Any:
         """Dry-run an edit: returns the would-be result WITHOUT writing anything.
 
         Delegates to a live runtime implementing `oumv/previewEdit` when one is
@@ -540,6 +541,16 @@ class _OUMVMutateMixin(_OUMVMixinBase):
                     "error": "SECURITY_VIOLATION",
                     "detail": f"Sensitive or out-of-workspace path blocked: {path}",
                 }
+        else:
+            for _bp in batch_paths:
+                if _bp:
+                    _babs = os.path.normpath(os.path.join(ws, _bp))
+                    if not is_within(ws, _babs) or cls._is_sensitive_path(ws, _babs):
+                        return {
+                            "mode": "OFFLINE_FULL_FILE_PREVIEW",
+                            "error": "SECURITY_VIOLATION",
+                            "detail": f"Sensitive or out-of-workspace path blocked: {_bp}",
+                        }
         try:
             url = cls._resolve_client_url(runtime=runtime, target=path, workspace_dir=workspace_dir)
             res = cls._rpc_call(url, "oumv/previewEdit", params)
@@ -547,11 +558,11 @@ class _OUMVMutateMixin(_OUMVMixinBase):
                 res.setdefault("mode", "LIVE_RUNTIME_PREVIEW")
             return res
         except OUMVRpcError as e:
-            if e.transport == "refused":
+            if e.transport == "refused" and not _retried:
                 cls._forget_endpoint(url)
                 return cls.preview(path, symbol=symbol, replacement=replacement,
                                    expected_version=expected_version, batch=batch,
-                                   runtime=runtime, workspace_dir=workspace_dir)
+                                   runtime=runtime, workspace_dir=workspace_dir, _retried=True)
             if not _is_method_missing(e):
                 raise  # explicit protocol rejection (conflict/syntax/permission) — obey it
             return {

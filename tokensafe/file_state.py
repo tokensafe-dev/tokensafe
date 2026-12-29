@@ -66,7 +66,8 @@ def _skip_path(path: str) -> bool:
         if real == data_root or real.startswith(data_root + os.sep):
             return True
         home = os.path.realpath(os.path.expanduser("~"))
-        if real.startswith(os.path.join(home, ".tokensafe")):
+        ts_home = os.path.join(home, ".tokensafe")
+        if real == ts_home or real.startswith(ts_home + os.sep):
             return True
         lowered = real.lower()
         if lowered.endswith(_SKIP_SUFFIXES):
@@ -152,8 +153,15 @@ def record_seen(path: str, ranges: Optional[List[Any]] = None) -> bool:
     keys = path_keys(path)
     if not keys:
         return False
+    abs_p = os.path.abspath(os.path.expanduser(path))
     try:
-        with open(os.path.abspath(path), "rb") as f:
+        if not os.path.exists(abs_p):
+            raise FileNotFoundError(abs_p)
+        if _skip_path(keys[0]):
+            return False
+        if os.path.getsize(abs_p) > _MAX_FILE_BYTES:
+            return False
+        with open(abs_p, "rb") as f:
             blob = f.read()
     except FileNotFoundError:
         try:
@@ -166,8 +174,6 @@ def record_seen(path: str, ranges: Optional[List[Any]] = None) -> bool:
             _ts_record_swallowed('file_state', _ts_exc)
         return False
     except Exception:
-        return False
-    if _skip_path(keys[0]):
         return False
     try:
         sha = hashlib.sha256(blob).hexdigest()

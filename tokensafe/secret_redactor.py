@@ -38,7 +38,7 @@ class SecretRedactor:
         (
             "aws_secret_key",
             re.compile(r"""(?i)(['"]?(?:aws_secret_access_key|aws_secret_key)['"]?\s*[:=]\s*)(['"]?)([A-Za-z0-9/+=]{40})\2"""),
-            r'\1"[REDACTED_AWS_SECRET_KEY]"'
+            r'\1\2[REDACTED_AWS_SECRET_KEY]\2'
         ),
 
         # JWT Tokens (Header.Payload.Signature format)
@@ -294,16 +294,49 @@ class SecretRedactor:
         return redacted, total_redacted, detected_types
 
     @classmethod
+    def _redact_string(cls, text: str) -> Tuple[str, int, List[str]]:
+        """Redact strings of any length without skipping >100 KB non-base64 text."""
+        if len(text) <= 100_000:
+            return cls.redact_text(text)
+        # Fast skip for very long single-line base64/binary blobs (no spaces/punctuation).
+        sample = text[:2048]
+        if "\n" not in sample and " " not in sample and "=" not in sample and ":" not in sample and "/" not in sample:
+            return text, 0, []
+        chunk_size = 90_000
+        overlap = 256
+        out_parts: List[str] = []
+        total = 0
+        all_types: List[str] = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            end = min(n, pos + chunk_size)
+            if end < n:
+                # Prefer splitting on a newline inside the overlap window to avoid slicing tokens.
+                nl = text.rfind("\n", max(pos + chunk_size - overlap, pos), end)
+                if nl > pos:
+                    end = nl + 1
+            cleaned, cnt, types = cls.redact_text(text[pos:end])
+            out_parts.append(cleaned)
+            total += cnt
+            for t in types:
+                if t not in all_types:
+                    all_types.append(t)
+            pos = end
+        if total == 0:
+            return text, 0, []
+        return "".join(out_parts), total, all_types
+
+    @classmethod
     def _redact_value(cls, value: Any, depth: int = 0, detected: Optional[List[str]] = None) -> int:
         """Redacts every string inside a message, block list or tool call.
 
         `redact_messages` used to walk only `content` strings and text blocks,
         so a secret in `tool_calls[].function.arguments` (a shell command, an
-        env assignment) reached the provider in clear. Binary carriers and
-        very large base64 blobs are skipped: they are not secret carriers and
-        a regex over megabytes per request is not free. `detected`, when
-        given, collects the names of the patterns that matched — never the
-        secret values."""
+        env assignment) reached the provider in clear. Binary carriers inside
+        media/image blocks are skipped; large non-binary strings are chunk-scanned.
+        `detected`, when given, collects the names of the patterns that matched —
+        never the secret values."""
         if depth > 12:
             return 0
 
@@ -314,9 +347,7 @@ class SecretRedactor:
                         detected.append(name)
 
         if isinstance(value, str):
-            if len(value) > 100_000:
-                return 0
-            _, count, types = cls.redact_text(value)
+            _, count, types = cls._redact_string(value)
             _note(count, types)
             return count
         if isinstance(value, list):
@@ -326,9 +357,7 @@ class SecretRedactor:
                     # A list of plain strings (content given as parts) has to be
                     # written back in place; counting a redaction that is then
                     # discarded would report a scrub that never happened.
-                    if len(item) > 100_000:
-                        continue
-                    cleaned, count, types = cls.redact_text(item)
+                    cleaned, count, types = cls._redact_string(item)
                     if count > 0:
                         value[index] = cleaned
                         total += count
@@ -338,13 +367,26 @@ class SecretRedactor:
             return total
         if isinstance(value, dict):
             total = 0
+            btype = str(value.get("type") or "").lower()
+            is_media_dict = btype in ("image", "image_url", "input_image", "document") or (
+                "media_type" in value and value.get("type") == "base64"
+            )
             for key, item in value.items():
-                if key in ("data", "b64_json", "url", "image_url"):
+                if key == "b64_json" or (is_media_dict and key in ("data", "url", "image_url")):
                     continue
                 if isinstance(item, str):
-                    if len(item) > 100_000:
-                        continue
-                    cleaned, count, types = cls.redact_text(item)
+                    if key == "arguments" and item.lstrip().startswith(("{", "[")):
+                        import json as _json
+                        try:
+                            parsed_args = _json.loads(item)
+                            sub_cnt = cls._redact_value(parsed_args, depth + 1, detected)
+                            if sub_cnt > 0:
+                                value[key] = _json.dumps(parsed_args, ensure_ascii=False)
+                                total += sub_cnt
+                            continue
+                        except Exception:
+                            pass
+                    cleaned, count, types = cls._redact_string(item)
                     if count > 0:
                         value[key] = cleaned
                         total += count

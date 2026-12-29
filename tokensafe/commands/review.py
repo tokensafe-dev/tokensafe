@@ -458,6 +458,7 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
             base=_opt_val("--base"),
             head=_opt_val("--head"),
             staged="--staged" in args,
+            test_cmd="",
             run_critic=False,
             record_telemetry=False,
         )
@@ -625,6 +626,7 @@ def handle_review(command: str, args: List[str], cli: Any) -> None:
             base=_opt_val("--base"),
             head=_opt_val("--head"),
             staged="--staged" in args,
+            test_cmd="",
             run_critic=False,
             record_telemetry=False,
         )

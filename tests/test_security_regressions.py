@@ -205,6 +205,9 @@ class TestRepoReviewConfigTrust(unittest.TestCase):
 
     def test_cli_still_trusts_the_workspace_policy(self):
         self._review(source="cli")
+        self.assertFalse(os.path.exists(self.marker))
+        with patch.dict(os.environ, {"TOKENSAFE_REVIEW_ALLOW_REPO_TEST_CMD": "1"}):
+            self._review(source="cli")
         self.assertTrue(os.path.exists(self.marker))
 
 

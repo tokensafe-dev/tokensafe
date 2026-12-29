@@ -80,7 +80,7 @@ def load_catalog_cache(catalog_path: Optional[str] = None) -> Dict[str, List[Dic
 
 def save_catalog_cache(catalog: Dict[str, List[Dict[str, Any]]], catalog_path: Optional[str] = None) -> str:
     path = catalog_path or default_catalog_cache_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     write_text_atomic(path, json.dumps(catalog, ensure_ascii=False, indent=2))
     return path
 
@@ -95,7 +95,7 @@ class _ChildMCPClient:
         self._lock = threading.Lock()
         self._next_id = 1
         self._initialized = False
-        self._stdout_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._stdout_q: "queue.Queue[Optional[str]]" = queue.Queue(maxsize=1024)
         self._stdout_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
         self._stderr_lock = threading.Lock()
@@ -160,13 +160,6 @@ class _ChildMCPClient:
         self._stderr_thread = None
         if proc is None:
             return
-        for stream_name in ("stdin", "stdout", "stderr"):
-            stream = getattr(proc, stream_name, None)
-            if stream is not None:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -177,6 +170,13 @@ class _ChildMCPClient:
                 proc.wait(timeout=1.0)
             except Exception:
                 pass
+        for stream_name in ("stdin", "stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     def _start_locked(self) -> None:
         if self.is_running():
@@ -491,7 +491,7 @@ def wrap_client_config(
     new_gw_servers = dict(existing_gw)
 
     for name, spec in mcp_servers.items():
-        if not isinstance(spec, dict) or _is_tokensafe_server(name, spec):
+        if not isinstance(spec, dict) or _is_tokensafe_server(name, spec) or not spec.get("command"):
             kept[name] = spec
             continue
         new_gw_servers[name] = spec
@@ -729,7 +729,20 @@ def serve_gateway_stdio(config_path: Optional[str] = None, catalog_path: Optiona
                 msg = json.loads(line)
             except ValueError:
                 continue
-            resp = gw.handle_jsonrpc(msg)
+            try:
+                resp = gw.handle_jsonrpc(msg)
+            except Exception as exc:
+                _ts_record_swallowed("mcp_gateway", exc)
+                req_id = msg.get("id") if isinstance(msg, dict) else None
+                resp = (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32603, "message": f"Internal gateway error: {exc}"},
+                    }
+                    if req_id is not None
+                    else None
+                )
             if resp is not None:
                 sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()

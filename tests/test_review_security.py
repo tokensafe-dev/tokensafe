@@ -332,7 +332,10 @@ class TestEvidenceAndCritic(unittest.TestCase):
                     },
                     fh,
                 )
-            with patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=TEAM):
+            with (
+                patch("tokensafe.license_manager.LicenseManager.get_active_license", return_value=TEAM),
+                patch.dict(os.environ, {"TOKENSAFE_REVIEW_ALLOW_REPO_TEST_CMD": "1"}),
+            ):
                 report = evaluate_review(tmp)
             self.assertFalse(report.gate_passed)
             self.assertEqual(report.evidence.tests_check, "failed")
@@ -469,9 +472,11 @@ class TestGitHubAppHardening(unittest.TestCase):
         for argv, _kwargs in calls:
             self.assertNotIn("ghs_supersecret", " ".join(argv))
         env = calls[0][1]["env"]
-        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
-        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.extraheader")
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com.extraheader")
         self.assertIn("Authorization: basic", env["GIT_CONFIG_VALUE_0"])
+        self.assertEqual(env["GIT_CONFIG_KEY_1"], "http.followRedirects")
+        self.assertEqual(env["GIT_CONFIG_VALUE_1"], "false")
 
     def test_check_run_is_updated_not_stacked(self):
         calls = []

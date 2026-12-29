@@ -903,6 +903,8 @@ class MetricsTracker(_MetricsAnalyticsMixin):
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp)")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id)")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_events_measurement_type ON events(measurement, event_type)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_events_type_id ON events(event_type, id)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_events_sess_type_id ON events(session_id, event_type, id)")
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS conversation_totals (
                         conversation_id TEXT PRIMARY KEY,
@@ -1894,16 +1896,34 @@ class MetricsTracker(_MetricsAnalyticsMixin):
             # explain, with a hard cap for hosts that carry no timestamps.
             if days is not None and days > 0:
                 cutoff_iso = utc_cutoff_iso(days=days)
-                try:
-                    conn.execute(
-                        "DELETE FROM usage_turns WHERE ts <> '' AND ts < ?", (cutoff_iso,)
-                    )
-                except sqlite3.OperationalError:
-                    pass
+                for _tbl, _col in (
+                    ("usage_turns", "ts"),
+                    ("turn_inputs", "ts"),
+                    ("usage_sessions", "last_ts"),
+                    ("sessions", "started_at"),
+                ):
+                    try:
+                        conn.execute(f"DELETE FROM {_tbl} WHERE {_col} <> '' AND {_col} < ?", (cutoff_iso,))
+                    except sqlite3.OperationalError:
+                        pass
             try:
                 conn.execute(
-                    "DELETE FROM usage_turns WHERE id NOT IN "
-                    "(SELECT id FROM usage_turns ORDER BY id DESC LIMIT 200000)"
+                    "DELETE FROM usage_turns WHERE id <= ("
+                    "SELECT id FROM usage_turns ORDER BY id DESC LIMIT 1 OFFSET 200000)"
+                )
+            except sqlite3.OperationalError:
+                pass
+            try:
+                conn.execute(
+                    "DELETE FROM turn_inputs WHERE id <= ("
+                    "SELECT id FROM turn_inputs ORDER BY id DESC LIMIT 1 OFFSET 200000)"
+                )
+            except sqlite3.OperationalError:
+                pass
+            try:
+                conn.execute(
+                    "DELETE FROM conversation_totals WHERE conversation_id NOT IN "
+                    "(SELECT DISTINCT conversation_id FROM events WHERE conversation_id IS NOT NULL)"
                 )
             except sqlite3.OperationalError:
                 pass
@@ -1925,9 +1945,12 @@ class MetricsTracker(_MetricsAnalyticsMixin):
         # read mark (and blocks the rewrite on Windows), so drop ours first.
         self.close()
         try:
-            conn = sqlite3.connect(self.db_path, isolation_level=None)
-            conn.execute("VACUUM")
-            conn.close()
+            conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None)
+            try:
+                conn.execute("PRAGMA busy_timeout=10000;")
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
         except Exception as _ts_exc:
             _ts_record_swallowed('metrics', _ts_exc)
 
@@ -1937,6 +1960,11 @@ class MetricsTracker(_MetricsAnalyticsMixin):
             cursor = conn.cursor()
             cursor.execute("DELETE FROM events")
             cursor.execute("DELETE FROM sessions")
+            for _extra_tbl in ("turn_inputs", "usage_turns", "usage_sessions", "conversation_totals", "quota_daily"):
+                try:
+                    cursor.execute(f"DELETE FROM {_extra_tbl}")
+                except sqlite3.OperationalError:
+                    pass
             cursor.execute("""
                 UPDATE lifetime_aggregates SET
                     total_events = 0,

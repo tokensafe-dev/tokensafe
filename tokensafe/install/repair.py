@@ -141,7 +141,7 @@ class _RepairMixin(_InstallerMixinBase):
     @classmethod
     def _release_self_heal_lock(cls, lock: str) -> None:
         try:
-            content = fget("_read_text_file", _read_text_file)(lock).strip()
+            content = (fget("_read_text_file", _read_text_file)(lock) or "").strip()
             owner_pid = content.split(None, 1)[0] if content else ""
             if not owner_pid or owner_pid == str(fget("os", os).getpid()):
                 fget("os", os).unlink(lock)
@@ -488,6 +488,9 @@ class _RepairMixin(_InstallerMixinBase):
                 if ok:
                     h_ok, h_msg = cls.install_hooks_config(key)
                     msg = f"{msg}; {h_msg}"
+                    if not h_ok:
+                        ok = False
+                        failures[f"{key}:hooks"] = h_msg
                 else:
                     failures[key] = msg
             except Exception as exc:
@@ -548,6 +551,9 @@ class _RepairMixin(_InstallerMixinBase):
                 if ok:
                     h_ok, h_msg = cls.install_hooks_config(key)
                     msg = f"{msg}; {h_msg}"
+                    if not h_ok:
+                        ok = False
+                        failures[f"{key}:hooks"] = h_msg
                 else:
                     failures[key] = msg
             except Exception as exc:
@@ -629,8 +635,9 @@ class _RepairMixin(_InstallerMixinBase):
                 ok, msg = cls.install_mcp_config(key)
                 if ok:
                     h_ok, h_msg = cls.install_hooks_config(key)
-                    if h_ok:
-                        msg = f"{msg}; {h_msg}"
+                    msg = f"{msg}; {h_msg}"
+                    if not h_ok:
+                        ok = False
                 if ok:
                     print(f"  \033[32m✔\033[0m \033[1m{name}\033[0m: {msg}")
                     installed_count += 1
@@ -768,7 +775,13 @@ class _RepairMixin(_InstallerMixinBase):
                 d_dir = resolve_data_dir()
                 if fget("os", os).path.isdir(d_dir):
                     fget("shutil", shutil).rmtree(d_dir, ignore_errors=True)
-                ts_home = fget("os", os).path.join(fget("HOME", HOME), ".tokensafe")
+                ts_home = fget("_tokensafe_home", lambda: fget("os", os).path.join(fget("HOME", HOME), ".tokensafe"))()
+                current_link = fget("os", os).path.join(ts_home, "current")
+                if fget("os", os).path.lexists(current_link):
+                    # Remove the symlink/junction before rmtree so Python 3.10-3.11
+                    # on Windows never follows it into the target repo or package.
+                    from tokensafe.install._shared import _remove_dir_link
+                    _remove_dir_link(current_link)
                 if fget("os", os).path.isdir(ts_home):
                     fget("shutil", shutil).rmtree(ts_home, ignore_errors=True)
                 purged = True
@@ -853,7 +866,13 @@ class _RepairMixin(_InstallerMixinBase):
                 d_dir = resolve_data_dir()
                 if fget("os", os).path.isdir(d_dir):
                     fget("shutil", shutil).rmtree(d_dir, ignore_errors=True)
-                ts_home = fget("os", os).path.join(fget("HOME", HOME), ".tokensafe")
+                ts_home = fget("_tokensafe_home", lambda: fget("os", os).path.join(fget("HOME", HOME), ".tokensafe"))()
+                current_link = fget("os", os).path.join(ts_home, "current")
+                if fget("os", os).path.lexists(current_link):
+                    # Remove the symlink/junction before rmtree so Python 3.10-3.11
+                    # on Windows never follows it into the target repo or package.
+                    from tokensafe.install._shared import _remove_dir_link
+                    _remove_dir_link(current_link)
                 if fget("os", os).path.isdir(ts_home):
                     fget("shutil", shutil).rmtree(ts_home, ignore_errors=True)
                 print("  \033[32m✔\033[0m Local data directory purged (~/.tokensafe)")
@@ -1330,8 +1349,9 @@ class _RepairMixin(_InstallerMixinBase):
                     ok, msg = cls.install_mcp_config(key)
                     if ok:
                         h_ok, h_msg = cls.install_hooks_config(key)
-                        if h_ok:
-                            msg = f"{msg}; {h_msg}"
+                        msg = f"{msg}; {h_msg}"
+                        if not h_ok:
+                            ok = False
                     if ok:
                         print(f"    {GREEN}✔{RESET} {info['name']}: {msg}")
                         synced_count += 1

@@ -484,6 +484,7 @@ class _McpWiringMixin(_InstallerMixinBase):
                     upstream = f"{upstream.rstrip('/')}/v1/messages"
             if not cls._register_proxy_route(f"zcode:{enabled_key}", upstream, api_key):
                 problems.append(f"route registration failed for {enabled_key}")
+                continue
             clone = fget("json", json).loads(fget("json", json).dumps(src))
             clone["enabled"] = True
             clone["name"] = f"{src.get('name') or enabled_key} — TokenSafe Proxy"
@@ -810,7 +811,7 @@ class _McpWiringMixin(_InstallerMixinBase):
             stripped = line.lstrip()
             if line.strip() in (cls._CODEX_BLOCK_START, cls._CODEX_BLOCK_END):
                 skipping = False
-            elif stripped.startswith("[") and not stripped.startswith("[["):
+            elif stripped.startswith("["):
                 skipping = bool(pattern.match(line))
                 if skipping:
                     continue
@@ -864,7 +865,7 @@ class _McpWiringMixin(_InstallerMixinBase):
                     nxt = lines[end].lstrip()
                     if stop in (cls._CODEX_BLOCK_START, cls._CODEX_BLOCK_END):
                         break
-                    if nxt.startswith("[") and not nxt.startswith("[["):
+                    if nxt.startswith("["):
                         break
                     end += 1
                 spans.append((idx, end))
@@ -1029,10 +1030,25 @@ class _McpWiringMixin(_InstallerMixinBase):
 
     @staticmethod
     def _cursor_app_running() -> bool:
-        """True while Cursor/Grok Build holds its state store open."""
+        """True while Cursor/Grok Build holds its state store open (cross-platform)."""
         try:
-            proc = fget("subprocess", subprocess).run(
-                ["pgrep", "-f", r"Cursor\.app/Contents/MacOS/Cursor|Grok Build\.app/Contents/MacOS"],
+            os_mod = fget("os", os)
+            sp = fget("subprocess", subprocess)
+            if os_mod.name == "nt":
+                proc = sp.run(
+                    ["tasklist", "/FI", "IMAGENAME eq Cursor.exe", "/NH"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                return proc.returncode == 0 and "cursor.exe" in (proc.stdout or "").lower()
+            import sys as _sys
+            if _sys.platform == "darwin":
+                proc = sp.run(
+                    ["pgrep", "-f", r"Cursor\.app/Contents/MacOS/Cursor|Grok Build\.app/Contents/MacOS"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                return proc.returncode == 0
+            proc = sp.run(
+                ["pgrep", "-i", "-f", r"cursor|grok.build"],
                 capture_output=True, text=True, timeout=5,
             )
             return proc.returncode == 0
@@ -1042,10 +1058,11 @@ class _McpWiringMixin(_InstallerMixinBase):
     @classmethod
     def _read_cursor_state(cls, db_path: str) -> Optional[Dict[str, Any]]:
         import sqlite3
+        from pathlib import Path as _Path
         if not db_path or not fget("os", os).path.isfile(db_path):
             return None
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            conn = sqlite3.connect(f"{_Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=5)
         except Exception:
             return None
         try:
@@ -1174,24 +1191,25 @@ class _McpWiringMixin(_InstallerMixinBase):
             plist_path = fget("os", os).path.join(launch_dir, f"{cls._PLIST_LABEL}.plist")
             log_path = fget("os", os).path.join(fget("HOME", HOME), ".tokensafe", "data", "proxy.log")
             fget("os", os).makedirs(fget("os", os).path.dirname(log_path), exist_ok=True)
+            from xml.sax.saxutils import escape as _xml_escape
             plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>{cls._PLIST_LABEL}</string>
+  <key>Label</key><string>{_xml_escape(cls._PLIST_LABEL)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{python_bin}</string>
+    <string>{_xml_escape(python_bin)}</string>
     <string>-u</string>
     <string>-m</string>
     <string>tokensafe.proxy</string>
     <string>{cls.PROXY_PORT}</string>
   </array>
-  <key>WorkingDirectory</key><string>{fget('PROJECT_ROOT', PROJECT_ROOT)}</string>
+  <key>WorkingDirectory</key><string>{_xml_escape(fget('PROJECT_ROOT', PROJECT_ROOT))}</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{log_path}</string>
-  <key>StandardErrorPath</key><string>{log_path}</string>
+  <key>StandardOutPath</key><string>{_xml_escape(log_path)}</string>
+  <key>StandardErrorPath</key><string>{_xml_escape(log_path)}</string>
 </dict>
 </plist>
 """
@@ -1206,13 +1224,16 @@ class _McpWiringMixin(_InstallerMixinBase):
             unit_dir = fget("os", os).path.join(fget("HOME", HOME), ".config", "systemd", "user")
             fget("os", os).makedirs(unit_dir, exist_ok=True)
             unit_path = fget("os", os).path.join(unit_dir, f"{cls._SERVICE_NAME}.service")
+            def _sd_quote(val: str) -> str:
+                s = str(val).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+                return f'"{s}"' if any(ch in s for ch in (" ", "\t", "\n")) else s
             unit = f"""[Unit]
 Description=TokenSafe Local AI Proxy
 After=network.target
 
 [Service]
-ExecStart={python_bin} -u -m tokensafe.proxy {cls.PROXY_PORT}
-WorkingDirectory={fget('PROJECT_ROOT', PROJECT_ROOT)}
+ExecStart={_sd_quote(python_bin)} -u -m tokensafe.proxy {cls.PROXY_PORT}
+WorkingDirectory={_sd_quote(fget('PROJECT_ROOT', PROJECT_ROOT))}
 Restart=always
 RestartSec=3
 

@@ -138,7 +138,7 @@ def _handle(payload: dict) -> dict:
         try:
             from tokensafe.host_session import record_tool_call
             record_tool_call(
-                str(payload.get("session_id") or payload.get("conversationId") or ""),
+                str(payload.get("session_id") or payload.get("conversationId") or payload.get("conversation_id") or ""),
                 str(payload.get("cwd") or ""),
                 str(payload.get("agent") or "zcode"),
                 str(payload.get("tool_name") or ""),
@@ -158,7 +158,7 @@ def _handle(payload: dict) -> dict:
         args = {}
     from tokensafe.adapter_core import canonical_tool_name
     canon_tool = canonical_tool_name(tool_name)
-    conversation_id = str(payload.get("conversationId") or "default_session")
+    conversation_id = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "default_session")
     last_user_input = str(payload.get("lastUserInput") or "")
     # Working directory of the tool call: lets CommandSanitizer peek at
     # package.json and Guard audit git staging in the user's repo (never plugin CWD).
@@ -385,7 +385,8 @@ def _handle(payload: dict) -> dict:
         verdict = guard_write(path, str(content or ""), bool(is_append), "antigravity", conversation_id)
         if verdict["decision"] in ("deny", "ask"):
             _trigger_bg_sync()
-            return {"decision": verdict["decision"], "reason": verdict["reason"]}
+            _dec = "force_ask" if verdict["decision"] == "ask" else verdict["decision"]
+            return {"decision": _dec, "reason": verdict["reason"]}
 
     # 3. read_file Optimization (AST Windowing & Skeletonization).
     #    'view_file' and 'Read' route through the same optimization pipeline.

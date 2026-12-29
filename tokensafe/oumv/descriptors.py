@@ -201,7 +201,7 @@ class _OUMVDescriptorsMixin(_OUMVMixinBase):
             runtimes_dir = os.path.realpath(os.path.join(tokensafe_home, "runtimes"))
             if os.path.dirname(canonical) != runtimes_dir:
                 return False
-            if os.stat(canonical).st_mode & 0o077:
+            if os.name == "posix" and (os.stat(canonical).st_mode & 0o077):
                 return False  # group/world-readable: the descriptor carries a token
             with open(canonical, "r", encoding="utf-8") as f:
                 data = json.load(f)

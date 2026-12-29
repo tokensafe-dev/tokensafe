@@ -405,7 +405,8 @@ def _handle(payload: dict) -> dict:
     if folded_text is not None:
         history_mass = orig_hist_tokens
     elif transcript_path:
-        history_mass = kernel.measure_transcript(transcript_path)
+        from tokensafe.agent import context as _mass_kernel
+        history_mass = _mass_kernel.measure_transcript(transcript_path)
 
     # 4. Adaptive Protocol Enforcement Reminder (Guard-triggered or fresh fold only)
     recent_guard = recent_events.get("GUARD_RAW_CODE_SEARCH")

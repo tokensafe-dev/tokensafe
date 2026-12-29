@@ -123,6 +123,8 @@ jobs:
           tests.test_v526_phase3_output_and_loop_breaker
           tests.test_v526_phase4_cache_hardening
           tests.test_compactor_multilingual_and_replay tests.test_swallowed_errors_gate
+          tests.test_verify_cache tests.test_file_state tests.test_review_security
+          tests.test_repo_compute tests.test_audit_hardening_v6
       - name: Run the stdio UTF-8 suite without the UTF-8 environment override
         env:
           PYTHONUTF8: "0"
@@ -371,7 +373,7 @@ jobs:
           pip install -r requirements.txt pip-audit ruff vulture zizmor import-linter semgrep mypy ty
 
       - name: Global static bug gate (ruff)
-        run: ruff check --select F821,F823,F601,B012 tokensafe/ hooks/
+        run: ruff check --select F821,F823,F601,B012,B023,B033,PLW1509 tokensafe/ hooks/
 
       - name: Type-check hardened & leaf modules (mypy)
         run: mypy

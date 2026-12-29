@@ -78,6 +78,18 @@ class _GraphSlicerMixin(_GraphMixinBase):
             for t in targets
         )
 
+        # Pre-aggregate caller files per symbol name once (avoids repeated split/set scans).
+        call_files_by_name: Dict[str, Dict[str, int]] = {}
+        for edge_key, callers in self.rev_edges.items():
+            if not edge_key.startswith("call:"):
+                continue
+            sym_name = edge_key[5:]
+            counts: Dict[str, int] = {}
+            for caller_key in callers:
+                cf = caller_key.split("::", 1)[0]
+                counts[cf] = counts.get(cf, 0) + 1
+            call_files_by_name[sym_name] = counts
+
         scores: Dict[str, Dict[str, Any]] = {}
 
         for rel_path in self.file_symbols.keys():
@@ -92,12 +104,15 @@ class _GraphSlicerMixin(_GraphMixinBase):
             for sym_key in self.file_symbols.get(rel_path, []):
                 sym = self.symbols.get(sym_key)
                 sym_name = sym.name if sym else sym_key.split("::")[-1].split(".")[-1]
-                for caller_key in self.rev_edges.get(f"call:{sym_name}", set()):
-                    caller_file = caller_key.split("::", 1)[0]
-                    if caller_file == rel_path:
-                        continue
-                    if not has_resolved_imports or caller_file in importing_files:
-                        in_degree += 1
+                cf_counts = call_files_by_name.get(sym_name)
+                if not cf_counts:
+                    continue
+                if not has_resolved_imports:
+                    in_degree += sum(cnt for cf, cnt in cf_counts.items() if cf != rel_path)
+                else:
+                    for cf in importing_files:
+                        if cf != rel_path:
+                            in_degree += cf_counts.get(cf, 0)
 
             raw_centrality = in_degree * 2 + out_degree
             norm_p = rel_path.replace("\\", "/")

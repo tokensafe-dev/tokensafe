@@ -92,7 +92,13 @@ class _OUMVDiscoveryMixin(_OUMVMixinBase):
                 alive = True
         except OSError:
             alive = False
-        cls._port_liveness[key] = (now, alive)
+        # Bound and lock port-liveness cache so concurrent probes never race or grow forever.
+        with cls._states_lock:
+            if len(cls._port_liveness) > 256:
+                oldest = sorted(cls._port_liveness.items(), key=lambda kv: kv[1][0])[:64]
+                for ok_k, _ in oldest:
+                    cls._port_liveness.pop(ok_k, None)
+            cls._port_liveness[key] = (now, alive)
         return alive
 
     @classmethod
@@ -203,12 +209,21 @@ class _OUMVDiscoveryMixin(_OUMVMixinBase):
                 entry = st.get(slot)
                 if entry and entry.get("url") == url:
                     st[slot] = None
-        try:
-            parsed = urllib.parse.urlparse(url)
-            if parsed.port:
-                cls._port_liveness.pop((parsed.hostname or "127.0.0.1", int(parsed.port)), None)
-        except ValueError:
-            pass
+            svcs = st.get("services")
+            if isinstance(svcs, dict):
+                for sname, sentry in list(svcs.items()):
+                    if isinstance(sentry, dict) and sentry.get("url") == url:
+                        svcs.pop(sname, None)
+        with cls._handshake_cache_lock:
+            for hk in [k for k in list(getattr(cls, "_handshake_cache", {})) if isinstance(k, tuple) and k and k[0] == url]:
+                cls._handshake_cache.pop(hk, None)
+        with cls._states_lock:
+            try:
+                parsed = urllib.parse.urlparse(url)
+                if parsed.port:
+                    cls._port_liveness.pop((parsed.hostname or "127.0.0.1", int(parsed.port)), None)
+            except ValueError:
+                pass
 
     @classmethod
     def get_endpoints(cls, workspace_dir: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -570,20 +585,8 @@ class _OUMVDiscoveryMixin(_OUMVMixinBase):
                 raise RuntimeError("No active backend runtime detected on ports 8080/8000")
             return be["url"]
 
-        # Auto detection based on target
+        # Auto detection based on target (string hints avoid uncached full-repo stack walks).
         if target:
-            try:
-                from tokensafe.retrofit import OUMVProjectContext
-                # The call's own root: the active workspace may be another repo.
-                ctx = OUMVProjectContext.get_for_workspace(workspace_dir)
-                detected_rt = ctx.resolve_target_runtime(target)
-                if detected_rt == "backend" and be:
-                    return be["url"]
-                elif detected_rt == "frontend" and fe:
-                    return fe["url"]
-            except Exception as _ts_exc:
-                _ts_record_swallowed('oumv_gateway', _ts_exc)
-
             # Frontend files first: an absolute `/…/App.tsx` starts with "/" too.
             if target.endswith((".tsx", ".jsx", ".vue", ".svelte")) and fe:
                 return fe["url"]

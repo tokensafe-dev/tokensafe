@@ -363,7 +363,17 @@ class TokenSafeGuard:
         while i < len(tokens):
             tok = tokens[i]
             if tok in ("sudo", "env", "command", "time", "nohup", "exec", "builtin"):
+                _orig_tok = tok
                 i += 1
+                while i < len(tokens) and tokens[i].startswith("-") and tokens[i] != "--":
+                    if _orig_tok == "sudo" and tokens[i] in ("-u", "-g", "-C", "-D", "-R", "-T", "-U", "-h", "-p"):
+                        i += 2
+                    elif _orig_tok == "env" and tokens[i] in ("-u", "-C", "-S"):
+                        i += 2
+                    else:
+                        i += 1
+                if i < len(tokens) and tokens[i] == "--":
+                    i += 1
                 continue
             if tok == "timeout":
                 # timeout [OPTIONS] DURATION COMMAND...
@@ -385,7 +395,18 @@ class TokenSafeGuard:
             break
         if i >= len(tokens):
             return "", []
-        return os.path.basename(tokens[i]), tokens[i + 1 :]
+        _raw_cmd = tokens[i]
+        _rest = tokens[i + 1 :]
+        # Split attached redirections like `cat<.env` or `grep>/tmp/x`.
+        for _sep in ("<", ">"):
+            if _sep in _raw_cmd and not _raw_cmd.startswith(_sep):
+                _left, _right = _raw_cmd.split(_sep, 1)
+                if _left:
+                    _raw_cmd = _left
+                    if _right:
+                        _rest = [_sep, _right, *_rest]
+                break
+        return os.path.basename(_raw_cmd), _rest
 
     @classmethod
     def _mentions_code_ext(cls, text: str) -> bool:

@@ -284,37 +284,6 @@ class _OUMVVerifyMixin(_OUMVMixinBase):
             # dominate the reply.
             if res.get("browserTelemetry") is not None:
                 res["browserTelemetry"] = cls._normalize_browser_telemetry(res.get("browserTelemetry"))
-            # Persist live verification verdicts to the Unified Verification Ledger
-            # so Review Gatekeeper and subsequent runs can reuse them by SHA-256.
-            try:
-                from tokensafe.verify_ledger import record_verification
-                ws_rec = workspace_dir or get_active_workspace_via_facade() or safe_getcwd()
-                if ws_rec and res.get("mode") != "OFFLINE_STATIC_VERIFY":
-                    ok_rec = (
-                        res.get("passed") is not False
-                        and not res.get("error")
-                        and str(res.get("status") or "").lower() not in ("failed", "unsupported", "error")
-                    )
-                    rel_rec = target if (target and os.path.isfile(os.path.join(ws_rec, target))) else ""
-                    record_verification(
-                        ws_rec,
-                        rel_path=rel_rec,
-                        target=target,
-                        passed=bool(ok_rec),
-                        live=True,
-                        mode="live",
-                        role=str(runtime or "auto"),
-                        source="oumv_gateway",
-                        status="PASSED" if ok_rec else "FAILED",
-                        status_code=res.get("statusCode") if isinstance(res.get("statusCode"), int) else None,
-                        rolled_back=bool(res.get("rolledBack") or res.get("rollbackStatus")),
-                    )
-            except Exception as _exc:
-                try:
-                    from tokensafe.error_telemetry import record_swallowed
-                    record_swallowed("oumv_gateway.verify_ledger", _exc)
-                except Exception as _ts_exc:
-                    _ts_record_swallowed('oumv_gateway', _ts_exc)
             # TS-INT-22: Explicit transportStatus vs assertionStatus separation
             _sc = res.get("statusCode")
             if "transportStatus" not in res:
@@ -454,6 +423,39 @@ class _OUMVVerifyMixin(_OUMVMixinBase):
                                 )
                 except Exception as _ts_exc:
                     res.setdefault("adapterWarnings", []).append(f"auto control-ab warning: {_ts_exc}")
+            # Persist live verification verdicts AFTER expect, contract, auto-expect,
+            # and golden checks so a 200 response with failed assertions never poisons the ledger.
+            try:
+                from tokensafe.verify_ledger import record_verification
+                ws_rec = workspace_dir or get_active_workspace_via_facade() or safe_getcwd()
+                if ws_rec and res.get("mode") != "OFFLINE_STATIC_VERIFY":
+                    ok_rec = (
+                        res.get("passed") is not False
+                        and not res.get("error")
+                        and str(res.get("status") or "").lower() not in ("failed", "unsupported", "error")
+                        and str(res.get("assertionStatus") or "").lower() != "failed"
+                        and str((res.get("contractValidation") or {}).get("status") or "").lower() != "failed"
+                    )
+                    rel_rec = target if (target and os.path.isfile(os.path.join(ws_rec, target))) else ""
+                    record_verification(
+                        ws_rec,
+                        rel_path=rel_rec,
+                        target=target,
+                        passed=bool(ok_rec),
+                        live=True,
+                        mode="live",
+                        role=str(runtime or "auto"),
+                        source="oumv_gateway",
+                        status="PASSED" if ok_rec else "FAILED",
+                        status_code=res.get("statusCode") if isinstance(res.get("statusCode"), int) else None,
+                        rolled_back=bool(res.get("rolledBack") or res.get("rollbackStatus")),
+                    )
+            except Exception as _exc:
+                try:
+                    from tokensafe.error_telemetry import record_swallowed
+                    record_swallowed("oumv_gateway.verify_ledger", _exc)
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('oumv_gateway', _ts_exc)
         return res
 
     @classmethod
@@ -481,14 +483,19 @@ class _OUMVVerifyMixin(_OUMVMixinBase):
         direct_status = None
         direct_error = None
         if method in ("GET", "HEAD") and direct_url:
-            try:
-                req = urllib.request.Request(direct_url.rstrip("/") + (path if path.startswith("/") else "/" + path), method=method)
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    direct_status = resp.status
-            except urllib.error.HTTPError as he:
-                direct_status = he.code
-            except Exception as exc:
-                direct_error = str(exc)
+            parsed_direct = urllib.parse.urlsplit(str(direct_url).strip())
+            if parsed_direct.scheme not in ("http", "https") or not _is_loopback_url(str(direct_url)):
+                direct_error = "refusing non-loopback direct_url in verify_control_ab"
+            else:
+                try:
+                    req = urllib.request.Request(direct_url.rstrip("/") + (path if path.startswith("/") else "/" + path), method=method)
+                    opener = current_rpc_opener()
+                    with opener.open(req, timeout=5.0) as resp:
+                        direct_status = resp.status
+                except urllib.error.HTTPError as he:
+                    direct_status = he.code
+                except Exception as exc:
+                    direct_error = str(exc)
 
         oumv_failed = isinstance(oumv_res, dict) and str(oumv_res.get("status") or "").lower() == "failed"
         direct_ok = direct_status is not None and direct_status < 400

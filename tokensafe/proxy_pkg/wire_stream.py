@@ -69,11 +69,16 @@ class WireSSEBuffer:
         self._buf += chunk
         out = bytearray()
         while True:
-            idx = self._buf.find(b"\n\n")
-            if idx < 0:
+            idx_lf = self._buf.find(b"\n\n")
+            idx_crlf = self._buf.find(b"\r\n\r\n")
+            if idx_lf < 0 and idx_crlf < 0:
                 break
-            raw = self._buf[: idx + 2].decode("utf-8", "replace")
-            self._buf = self._buf[idx + 2:]
+            if idx_crlf >= 0 and (idx_lf < 0 or idx_crlf < idx_lf):
+                sep_end = idx_crlf + 4
+            else:
+                sep_end = idx_lf + 2
+            raw = self._buf[:sep_end].decode("utf-8", "replace")
+            self._buf = self._buf[sep_end:]
             emitted = self._process(raw)
             if emitted:
                 out += emitted.encode("utf-8")
@@ -301,7 +306,7 @@ class WireSSEBuffer:
             if self._anthropic_bytes + len(raw) > self.max_buffer_bytes:
                 self.unchecked = 1
                 self._anthropic_unchecked.add(idx)
-                return self._close_anthropic_block(idx, emit_overflow=False) + raw
+                return self._close_anthropic_block(idx, emit_overflow=True) + raw
             if delta.get("type") == "input_json_delta":
                 entry["args"].append(str(delta.get("partial_json") or ""))
             entry["events"].append(raw)

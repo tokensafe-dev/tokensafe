@@ -20,6 +20,7 @@ import hmac
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -456,18 +457,36 @@ def publish_pr_review(
     }
 
 
-def _git_auth_env(token: str) -> Dict[str, str]:
-    """Pass the installation token through git config env, never through argv.
+_GH_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
-    `git -c http.extraheader=...` is visible in `ps`; the env-based config is not
-    (it is still readable by the same user via /proc, which is the local trust
-    boundary for a self-hosted runner).
+
+def _validate_gh_repo_parts(owner: str, repo: str) -> Tuple[str, str]:
+    if not _GH_NAME_RE.fullmatch(owner or "") or owner in (".", ".."):
+        raise ValueError(f"Invalid GitHub owner: {owner!r}")
+    if not _GH_NAME_RE.fullmatch(repo or "") or repo in (".", ".."):
+        raise ValueError(f"Invalid GitHub repo: {repo!r}")
+    return owner, repo
+
+
+def _git_auth_env(token: str, clone_url: str = "") -> Dict[str, str]:
+    """Pass the installation token through host-scoped git config env, never argv.
+
+    `git -c http.extraheader=...` is visible in `ps`; the env-based config is not.
+    Scoping `http.<origin>.extraheader` and disabling redirects keeps the token
+    from leaking to third-party hosts.
     """
     auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
     env = dict(os.environ)
-    env["GIT_CONFIG_COUNT"] = "1"
-    env["GIT_CONFIG_KEY_0"] = "http.extraheader"
+    origin_key = "http.https://github.com.extraheader"
+    if clone_url:
+        parsed = urllib.parse.urlsplit(clone_url.strip())
+        if parsed.scheme == "https" and parsed.netloc:
+            origin_key = f"http.https://{parsed.netloc}.extraheader"
+    env["GIT_CONFIG_COUNT"] = "2"
+    env["GIT_CONFIG_KEY_0"] = origin_key
     env["GIT_CONFIG_VALUE_0"] = f"Authorization: basic {auth_b64}"
+    env["GIT_CONFIG_KEY_1"] = "http.followRedirects"
+    env["GIT_CONFIG_VALUE_1"] = "false"
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
@@ -594,16 +613,19 @@ def _fetch_ci_evidence(owner: str, repo: str, head_sha: str, token: str) -> Dict
 def _clone_pr_workspace(clone_url: str, token: str, base_sha: str, head_sha: str, target_dir: str) -> None:
     """Clone PR head and base into an isolated temporary directory."""
     safe_url = str(clone_url or "").strip()
+    parsed_url = urllib.parse.urlsplit(safe_url)
+    allowed_host = (os.environ.get("TOKENSAFE_GITHUB_HOST") or "github.com").strip().lower().rstrip(".")
     if (
         not safe_url
         or safe_url.startswith("-")
-        or safe_url.lower().startswith("file://")
+        or parsed_url.scheme.lower() != "https"
+        or (parsed_url.hostname or "").lower().rstrip(".") != allowed_host
         or "ext::" in safe_url.lower()
     ):
         raise ValueError(f"Unsafe GitHub clone URL: {safe_url!r}")
     safe_base = validate_commit_sha(base_sha)
     safe_head = validate_commit_sha(head_sha)
-    env = _git_auth_env(token)
+    env = _git_auth_env(token, clone_url=safe_url)
     git_sec = ["git", "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never"]
     subprocess.run(
         [*git_sec, "init", "--", target_dir],
@@ -1031,7 +1053,7 @@ def handle_pull_request_event(payload: Dict[str, Any], token: Optional[str] = No
     full_name = str(repo_obj.get("full_name") or "")
     if "/" not in full_name:
         raise ValueError("Missing repository.full_name in webhook payload.")
-    owner, repo = full_name.split("/", 1)
+    owner, repo = _validate_gh_repo_parts(*full_name.split("/", 1))
     pr_number = int(pr.get("number") or payload.get("number") or 0)
     pr_node_id = str(pr.get("node_id") or "")
     base_sha = str((pr.get("base") or {}).get("sha") or "")
@@ -1294,6 +1316,9 @@ def _run_webhook_worker(stop_event: threading.Event) -> None:
         try:
             dispatch_webhook_event(str(item.get("event") or ""), item.get("payload") or {})
         except Exception as exc:  # never kill the worker on one bad delivery
+            delivery = str(item.get("delivery") or "")
+            if delivery:
+                _forget_deliveries([delivery])
             print(f"tokensafe github app: delivery failed: {exc}", file=sys.stderr)
         finally:
             _WEBHOOK_QUEUE.task_done()
@@ -1374,6 +1399,9 @@ class _WebhookHandler(BaseHTTPRequestHandler):
             return
 
         delivery = (self.headers.get("X-GitHub-Delivery") or "").strip()
+        if not delivery:
+            self._send_json(400, {"error": "missing X-GitHub-Delivery header"})
+            return
         if not _remember_delivery(delivery):
             self._send_json(200, {"duplicate": True, "delivery": delivery})
             return
@@ -1389,7 +1417,7 @@ class _WebhookHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            _WEBHOOK_QUEUE.put_nowait({"event": event, "payload": payload})
+            _WEBHOOK_QUEUE.put_nowait({"event": event, "payload": payload, "delivery": delivery})
         except queue.Full:
             _forget_deliveries([delivery])
             self._send_json(503, {"error": "queue full"})
@@ -1405,9 +1433,39 @@ def _drain_timeout_seconds() -> float:
         return 10.0
 
 
+_ORIG_THREADING_HTTP_SERVER = ThreadingHTTPServer
+
+
+class _BoundedWebhookServer(ThreadingHTTPServer):
+    daemon_threads = True
+    _MAX_CONCURRENT_REQUESTS = 32
+    _req_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_REQUESTS)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._req_sem.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._req_sem.release()
+
+
 def serve_github_app(host: str = "127.0.0.1", port: int = 8080) -> None:
     """Start the standalone GitHub App webhook HTTP server."""
-    server = ThreadingHTTPServer((host, int(port)), _WebhookHandler)
+    server_cls = (
+        _BoundedWebhookServer
+        if ThreadingHTTPServer is _ORIG_THREADING_HTTP_SERVER
+        else ThreadingHTTPServer
+    )
+    server = server_cls((host, int(port)), _WebhookHandler)
     stop_event = threading.Event()
     workers = [
         threading.Thread(target=_run_webhook_worker, args=(stop_event,), daemon=True)

@@ -512,7 +512,7 @@ class GraphEngine:
         with graph._scan_mutex:
             work = graph._fork()
             work.backend = graph.backend
-            work._walked_files = set(getattr(graph, "_walked_files", set()))
+            work._walked_files = set(getattr(graph, "_walked_files", None) or ())
             reindexed = 0
             for rel_path in changed:
                 full_path = os.path.join(root_abs, rel_path)
@@ -557,7 +557,14 @@ class GraphEngine:
             graph = CodeGraph(root_abs, use_disk_cache=True)
         except Exception:
             return None
-        return graph if graph.symbols else None
+        if not graph.symbols:
+            return None
+        with cls._instances_lock:
+            existing = cls._instances.get(root_abs)
+            if existing is not None:
+                return existing
+            cls._instances[root_abs] = graph
+        return graph
 
     @classmethod
     def warm_async(cls, root_dir: str = ".") -> bool:

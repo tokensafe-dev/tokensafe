@@ -380,7 +380,7 @@ def _remember_delivered(abs_path: str, symbol: str, dep_mode: str, content_hash:
         fget("_schedule_delivered_save", _schedule_delivered_save)()
 
 
-def _forget_delivered_for_read(tool_args: Optional[Dict[str, Any]]) -> None:
+def _forget_delivered_for_read(tool_args: Optional[Dict[str, Any]], conversation_id: str = "") -> None:
     """Drop the pointer for a read whose response the guard just folded.
 
     Delivery is recorded before `_shape_result` applies the Zero-Spill cap. If
@@ -422,10 +422,14 @@ def _forget_delivered_for_read(tool_args: Optional[Dict[str, Any]]) -> None:
         # conservative: a later read may re-deliver some bytes, but it can never
         # answer "already delivered" for lines the model did not receive.
         try:
-            key = fget("_window_key", _window_key)(abs_path)
+            real = fget("os", os).path.realpath(abs_path)
+            sess = str(conversation_id or fget("_delivered_session_id", _delivered_session_id)() or "")
+            key = f"{sess}\x00{real}" if sess else real
             with fget("_LAST_READ_WINDOWS_LOCK", _LAST_READ_WINDOWS_LOCK):
-                fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).pop(key, None)
-                fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS).pop(key, None)
+                popped_w = fget("_LAST_READ_WINDOWS", _LAST_READ_WINDOWS).pop(key, None)
+                popped_s = fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS).pop(key, None)
+            if popped_w is not None or popped_s is not None:
+                fget("_schedule_delivered_save", _schedule_delivered_save)()
         except Exception as _ts_exc:
             _ts_record_swallowed('mcp._shared', _ts_exc)
 

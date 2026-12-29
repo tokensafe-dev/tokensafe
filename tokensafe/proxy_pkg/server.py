@@ -187,16 +187,21 @@ def _client_token_ok(headers: Any) -> bool:
     """Whether a request may use the proxy's own provider keys.
 
     No token configured keeps the loopback behaviour; when one is set, every
-    caller must present it (Bearer, x-api-key or x-tokensafe-proxy-token).
+    caller must present it (x-tokensafe-proxy-token, Bearer, or x-api-key).
+    Checking x-tokensafe-proxy-token first allows a caller to send both its
+    own upstream provider key and the proxy auth token together.
     """
     token = _proxy_token()
     if not token:
         return True
     auth = str(headers.get("Authorization") or "")
-    supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    supplied = supplied or str(headers.get("x-api-key") or "").strip()
-    supplied = supplied or str(headers.get("x-tokensafe-proxy-token") or "").strip()
-    return bool(supplied) and hmac.compare_digest(supplied, token)
+    bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    candidates = (
+        str(headers.get("x-tokensafe-proxy-token") or "").strip(),
+        bearer,
+        str(headers.get("x-api-key") or "").strip(),
+    )
+    return any(c and hmac.compare_digest(c, token) for c in candidates)
 
 
 def _validate_bind_security(host: str) -> None:
@@ -562,6 +567,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 while True:
                     try:
                         msg = q.get(timeout=15.0)
+                        if msg is None:
+                            break
                         self.wfile.write(msg.encode("utf-8"))
                         self.wfile.flush()
                     except queue.Empty:
@@ -723,15 +730,17 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 incoming_key = ""
         active_model = str(payload.get("model") or "")
         self._set_log_ctx(model=active_model)
+        hint_url = fget("upstream_hint", upstream_hint)(self.headers)
         custom_url = fget("_apply_route_override", _apply_route_override)(
-            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model,
-            fget("upstream_hint", upstream_hint)(self.headers)
+            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model, hint_url
         )
         unrouted = fget("unrouted_reason", unrouted_reason)(custom_url, incoming_key, active_model)
         if unrouted:
             self._send_json_error(502, unrouted)
             return
-        upstream_url, resolved_key = self._resolve_upstream(fget("_load_proxy_config", _load_proxy_config)(), custom_url)
+        upstream_url, resolved_key = self._resolve_upstream(
+            fget("_load_proxy_config", _load_proxy_config)(), custom_url, from_hint=bool(hint_url)
+        )
         if not _is_http_upstream_url(upstream_url):
             self._send_json_error(502, "TokenSafe proxy: invalid upstream URL scheme")
             return
@@ -741,6 +750,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         if self._detect_provider(upstream_url) != "anthropic":
             self._send_json_error(400, "count_tokens requires an Anthropic-compatible upstream")
             return
+        try:
+            SecretRedactor.redact_payload_report(payload)
+        except Exception as _ts_exc:
+            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
         endpoint = _endpoint_for(upstream_url, "anthropic").rstrip("/") + "/count_tokens"
         self._set_log_ctx(provider="anthropic", upstream=_upstream_label(endpoint))
         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
@@ -824,10 +837,12 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 if chunk_size < 0:
                     raise ValueError("negative chunk size")
                 if chunk_size == 0:
-                    while True:
+                    for _ in range(64):
                         trailer = self.rfile.readline(1024)
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
+                    else:
+                        raise ValueError("too many chunked trailers")
                     break
                 total += chunk_size
                 if total > fget("_MAX_BODY_BYTES", _MAX_BODY_BYTES):
@@ -845,9 +860,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             raise _BodyTooLarge()
         return self.rfile.read(content_len)
 
-    def _send_json_error(self, status_code: int, message: str):
+    def _send_json_error(self, status_code: int, message: str, *, log_detail: str = ""):
         where = f"{getattr(self, 'command', '')} {getattr(self, 'path', '')}".strip()
-        self._log(f"{where} -> {status_code}: {message}")
+        self._log(f"{where} -> {status_code}: {log_detail or message}")
         if getattr(self, "_headers_sent", False):
             # The response has already started (an SSE stream, or a partially
             # written body): a second status line raises CannotSendHeader and
@@ -936,9 +951,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 incoming_key = ""
         active_model = str(payload.get("model") or "")
+        hint_url = fget("upstream_hint", upstream_hint)(self.headers)
         custom_url = fget("_apply_route_override", _apply_route_override)(
-            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model,
-            fget("upstream_hint", upstream_hint)(self.headers)
+            incoming_key, os.environ.get("TOKENSAFE_UPSTREAM_URL", ""), active_model, hint_url
         )
         # A wired proxy that cannot place this request must say so. Falling back
         # to DEFAULT_UPSTREAM (api.deepseek.com) forwards another provider's
@@ -951,7 +966,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
 
         conf_keys = fget("_load_proxy_config", _load_proxy_config)()
 
-        upstream_url, resolved_key = self._resolve_upstream(conf_keys, custom_url)
+        upstream_url, resolved_key = self._resolve_upstream(conf_keys, custom_url, from_hint=bool(hint_url))
         if not _is_http_upstream_url(upstream_url):
             self._send_json_error(502, "TokenSafe proxy: invalid upstream URL scheme")
             return
@@ -1491,7 +1506,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     if len(messages) <= 2 and messages[-1].get("role") == "user":
                         try:
                             from tokensafe.oumv_intent import PREBRIEF_MARKER, build_oumv_prebrief
-                            _all_txt = msg_markers + "\n" + str(payload.get("system") or "")
+                            _u_raw = str(messages[-1].get("content") or "")
+                            _all_txt = msg_markers + "\n" + str(payload.get("system") or "") + "\n" + _u_raw
                             if PREBRIEF_MARKER not in _all_txt:
                                 _u_txt, _ = fget("unwrap_user_prompt", unwrap_user_prompt)(messages[-1])
                                 _pb = build_oumv_prebrief(_u_txt or "", ws_root)
@@ -1500,10 +1516,12 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                     from tokensafe.injection_frame import frame as _frame_pb
                                     _framed_pb = _frame_pb(_pb)
                                     if _framed_pb:
-                                        fget("prepend_system_context", prepend_system_context)(
-                                            payload, messages, lambda _e, _fp=_framed_pb: [_fp],
-                                            shape=getattr(self, "_client_shape", "") or "",
-                                        )
+                                        _msg_u = messages[-1]
+                                        _uc = _msg_u.get("content")
+                                        if isinstance(_uc, str):
+                                            _msg_u["content"] = f"{_framed_pb}\n\n{_uc}" if _uc else _framed_pb
+                                        elif isinstance(_uc, list):
+                                            _msg_u["content"] = [{"type": "text", "text": _framed_pb}] + _uc
                         except Exception:
                             pass
             except Exception as _ts_exc:
@@ -1896,6 +1914,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     # stream_options.include_usage the final OpenAI chunk (or
                     # the trailing Anthropic message_delta) carries the usage.
                     sse_tail = bytearray()
+                    sse_head = bytearray()
                     while True:
                         try:
                             chunk = reader(4096)
@@ -1913,6 +1932,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             break
                         if not chunk:
                             break
+                        if len(sse_head) < 16384:
+                            sse_head.extend(chunk[: 16384 - len(sse_head)])
                         if sse_tail is not None:
                             sse_tail.extend(chunk)
                             if len(sse_tail) > 65536:
@@ -1958,28 +1979,40 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     # chunk too, and skipping it left cache telemetry blind on
                     # exactly the requests it exists to measure.
                     try:
-                        if sse_tail:
+                        if sse_tail or sse_head:
                             tail_text = sse_tail.decode("utf-8", "replace")
+                            head_text = sse_head.decode("utf-8", "replace") if sse_head else ""
                             m_usage = re.search(
                                 r'"usage":\s*\{[^}]*"(?:cache_read_input_tokens|input_tokens|prompt_tokens)":\s*(\d+)',
                                 tail_text,
-                            )
+                            ) or (re.search(
+                                r'"usage":\s*\{[^}]*"(?:cache_read_input_tokens|input_tokens|prompt_tokens)":\s*(\d+)',
+                                head_text,
+                            ) if head_text else None)
                             m_cached = re.search(
                                 r'"(?:cached_tokens|cache_read_input_tokens|prompt_cache_hit_tokens)":\s*(\d+)',
                                 tail_text,
-                            )
+                            ) or (re.search(
+                                r'"(?:cached_tokens|cache_read_input_tokens|prompt_cache_hit_tokens)":\s*(\d+)',
+                                head_text,
+                            ) if head_text else None)
                             if m_cached:
                                 BROADCASTER.publish("cache_stats", {"provider": provider, "cached_tokens": int(m_cached.group(1))})
                             elif m_usage:
                                 BROADCASTER.publish("cache_stats", {"provider": provider, "cached_tokens": 0})
-                            # Cache-stability observation (Anthropic-shape tails):
-                            # input/cache fields live in message_start, which the
-                            # 64KB tail may evict on very long streams — record
-                            # only when at least one real field survived.
-                            m_prompt = re.search(r'"prompt_tokens":\s*(\d+)', tail_text)
-                            m_input = re.search(r'"input_tokens":\s*(\d+)', tail_text)
+                            # Cache-stability observation: Anthropic message_start
+                            # lives at the head of the stream and may be evicted
+                            # from the 64KB tail, so fall back to sse_head.
+                            m_prompt = re.search(r'"prompt_tokens":\s*(\d+)', tail_text) or (
+                                re.search(r'"prompt_tokens":\s*(\d+)', head_text) if head_text else None
+                            )
+                            m_input = re.search(r'"input_tokens":\s*(\d+)', tail_text) or (
+                                re.search(r'"input_tokens":\s*(\d+)', head_text) if head_text else None
+                            )
                             m_out = re.search(r'"(?:completion_tokens|output_tokens)":\s*(\d+)', tail_text)
-                            m_cw = re.search(r'"cache_creation_input_tokens":\s*(\d+)', tail_text)
+                            m_cw = re.search(r'"cache_creation_input_tokens":\s*(\d+)', tail_text) or (
+                                re.search(r'"cache_creation_input_tokens":\s*(\d+)', head_text) if head_text else None
+                            )
                             # Anthropic reports uncached input, OpenAI the total.
                             # Passing the wrong flag makes the cache-hit ratio lie.
                             sse_uncached = bool(m_input and not m_prompt)
@@ -2192,10 +2225,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                     except Exception as _ts_exc:
                         _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
-                # Broadcast live telemetry update to SSE dashboard subscribers
+                # Broadcast live telemetry update only when subscribers or relay exist
                 try:
-                    summary = proxy_tracker.get_summary()
-                    BROADCASTER.publish("stats_update", summary)
+                    if BROADCASTER.has_subscribers():
+                        summary = proxy_tracker.get_summary()
+                        BROADCASTER.publish("stats_update", summary)
                 except Exception as _ts_exc:
                     _ts_record_swallowed('proxy_pkg.server', _ts_exc)
         except urllib.error.HTTPError as e:
@@ -2247,11 +2281,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._log(f"{self.command} {self.path} client disconnected ({type(e).__name__})")
         except Exception as e:
-            # Log the cause server-side (the client must not receive provider
-            # internals), and answer 504 for a timeout instead of a bare 502.
+            # Keep client error free of provider internals; log detail once server-side.
             status = 504 if isinstance(e, TimeoutError) else 502
-            self._log(f"{self.command} {self.path} -> {status}: {type(e).__name__}: {e}")
-            self._send_json_error(status, f"Upstream proxy error ({type(e).__name__})")
+            self._send_json_error(
+                status,
+                f"Upstream proxy error ({type(e).__name__})",
+                log_detail=f"{type(e).__name__}: {e}",
+            )
 
     @staticmethod
     def _detect_provider(upstream_url: str) -> str:
@@ -2280,7 +2316,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         return "generic"
 
     @staticmethod
-    def _resolve_upstream(conf_keys: Dict[str, Any], custom_url: str):
+    def _resolve_upstream(conf_keys: Dict[str, Any], custom_url: str, *, from_hint: bool = False):
+        if from_hint and custom_url:
+            # Never attach server-side API keys when the destination was chosen
+            # by an untrusted client header (x-tokensafe-upstream).
+            return custom_url, ""
         deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "") or conf_keys.get("deepseek_api_key", "")
         openai_key = os.environ.get("OPENAI_API_KEY", "") or conf_keys.get("openai_api_key", "")
         gemini_key = os.environ.get("GEMINI_API_KEY", "") or conf_keys.get("gemini_api_key", "")
@@ -2302,7 +2342,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         except ValueError:
             host = ""
         if _host_matches(host, "openai.com"):
-            return custom_url, (openai_key or generic_upstream_key or deepseek_key)
+            return custom_url, (openai_key or generic_upstream_key)
         if _host_matches(host, "anthropic.com"):
             return custom_url, (anthropic_key or generic_upstream_key)
         if _host_matches(host, "googleapis.com"):
@@ -2319,6 +2359,7 @@ _PROXY_LOG_BACKUPS = 3
 
 
 _last_proxy_log_check = 0.0
+_PROXY_LOG_LOCK = threading.Lock()
 
 
 def _rotate_proxy_log_if_needed() -> None:
@@ -2330,33 +2371,44 @@ def _rotate_proxy_log_if_needed() -> None:
     both stdout and stderr are re-opened onto the fresh file afterwards."""
     global _last_proxy_log_check
     now = time.time()
-    last_check = fget("_last_proxy_log_check", _last_proxy_log_check)
-    if (now - last_check) < 60.0:
-        return
-    _last_proxy_log_check = now
-    fset("_last_proxy_log_check", now)
-    os_mod = fget("os", os)
-    path = os_mod.path.join(fget("resolve_data_dir", resolve_data_dir)(), "proxy.log")
-    try:
-        size = os_mod.path.getsize(path)
-        st = os_mod.stat(path)
-        fst = os_mod.fstat(2)
-        if (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
+    with _PROXY_LOG_LOCK:
+        last_check = fget("_last_proxy_log_check", _last_proxy_log_check)
+        if (now - last_check) < 60.0:
             return
-        if size <= fget("_PROXY_LOG_MAX_BYTES", _PROXY_LOG_MAX_BYTES):
-            return
-        backups = fget("_PROXY_LOG_BACKUPS", _PROXY_LOG_BACKUPS)
-        for index in range(backups - 1, 0, -1):
-            src = f"{path}.{index}"
-            if os_mod.path.exists(src):
-                os_mod.replace(src, f"{path}.{index + 1}")
-        os_mod.replace(path, f"{path}.1")
-        fd = os_mod.open(path, os_mod.O_WRONLY | os_mod.O_CREAT | os_mod.O_APPEND, 0o644)
-        os_mod.dup2(fd, 1)
-        os_mod.dup2(fd, 2)
-        os_mod.close(fd)
-    except OSError:
-        pass
+        _last_proxy_log_check = now
+        fset("_last_proxy_log_check", now)
+        os_mod = fget("os", os)
+        path = os_mod.path.join(fget("resolve_data_dir", resolve_data_dir)(), "proxy.log")
+        try:
+            size = os_mod.path.getsize(path)
+            st = os_mod.stat(path)
+            fst = os_mod.fstat(2)
+            if (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
+                return
+            if size <= fget("_PROXY_LOG_MAX_BYTES", _PROXY_LOG_MAX_BYTES):
+                return
+            backups = fget("_PROXY_LOG_BACKUPS", _PROXY_LOG_BACKUPS)
+            if os_mod.name == "nt":
+                # Windows cannot replace an open fd; copy + truncate instead.
+                import shutil as _shutil
+                for index in range(backups - 1, 0, -1):
+                    src = f"{path}.{index}"
+                    if os_mod.path.exists(src):
+                        os_mod.replace(src, f"{path}.{index + 1}")
+                _shutil.copy2(path, f"{path}.1")
+                os_mod.ftruncate(2, 0)
+            else:
+                for index in range(backups - 1, 0, -1):
+                    src = f"{path}.{index}"
+                    if os_mod.path.exists(src):
+                        os_mod.replace(src, f"{path}.{index + 1}")
+                os_mod.replace(path, f"{path}.1")
+                fd = os_mod.open(path, os_mod.O_WRONLY | os_mod.O_CREAT | os_mod.O_APPEND, 0o644)
+                os_mod.dup2(fd, 1)
+                os_mod.dup2(fd, 2)
+                os_mod.close(fd)
+        except OSError:
+            pass
 
 
 def _warm_graph_background() -> None:

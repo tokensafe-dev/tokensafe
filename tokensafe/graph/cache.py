@@ -383,6 +383,9 @@ class _GraphCacheMixin(_GraphMixinBase):
                 index.sync_text(dirty, deleted)
             ContextIndex.prune(keep_path=index.db_path)
         except Exception as _ts_exc:
+            # Restore dirty/deleted sets so a transient SQLite lock never drops updates.
+            self._dirty_files.update(dirty)
+            self._deleted_files.update(deleted)
             _ts_record_swallowed('graph.cache', _ts_exc)
 
     def add_edge(self, source: str, target: str, provenance: str = "heuristic"):

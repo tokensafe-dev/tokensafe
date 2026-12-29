@@ -1374,9 +1374,9 @@ def _is_write_call(tool_name: str, args: dict) -> bool:
         return str(args.get("action") or "").strip().lower() in fget("_OUMV_WRITE_ACTIONS", _OUMV_WRITE_ACTIONS)
     if tool_name in ("oumv_mutate", "oumv_preview"):
         return True
-    if tool_name == "run_helper" and str(args.get("action") or "").strip().lower() != "dict":
+    if tool_name in ("run_helper", "ops") and str(args.get("action") or "").strip().lower() != "dict":
         return False
-    if tool_name in ("run_helper", "dict_catalog"):
+    if tool_name in ("run_helper", "dict_catalog", "ops"):
         cmd = str(args.get("command") or "")
         return bool(fget("re", re).search(r"(^|\s)apply(\s|$)", cmd)) and "--dry-run" not in cmd
     return False
@@ -1773,7 +1773,7 @@ def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] 
             if isinstance(block, dict)
         )
         if "[TokenSafe folded: #" in text or "TokenSafe Zero-Spill Guard" in text:
-            fget("_forget_delivered_for_read", _forget_delivered_for_read)(tool_args)
+            fget("_forget_delivered_for_read", _forget_delivered_for_read)(tool_args, conversation_id=conversation_id)
     if _footer_piggyback_enabled():
         shaped = _attach_turn_footer(shaped, tool_name, conversation_id)
     return shaped
@@ -2679,10 +2679,10 @@ def _tee_stderr_to_log() -> None:
                     handle.write(tail)
         except OSError:
             pass
-        handle = open(log_path, "a", encoding="utf-8", errors="replace")
         current = fget("sys", sys).stderr
         if isinstance(current, _StderrTee):
             return
+        handle = open(log_path, "a", encoding="utf-8", errors="replace")
         gset("sys", sys).stderr = _StderrTee(current, handle)
     except Exception as _ts_exc:
         _ts_record_swallowed('mcp.protocol', _ts_exc)

@@ -1397,7 +1397,7 @@ class _MetricsAnalyticsMixin:
                                 "SELECT id FROM events WHERE event_type = 'TURN_START'"
                                 " AND (conversation_id = ? OR (conversation_id IS NULL AND session_id = ?))"
                                 " AND id < ? ORDER BY id DESC LIMIT 1",
-                                (conv, conv, int(served_rows[0]["id"])),
+                                (conv, conv, int(served_rows[-1]["id"])),
                             ).fetchone()
                             if prior is not None:
                                 window_id = int(prior["id"])

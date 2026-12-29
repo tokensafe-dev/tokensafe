@@ -464,7 +464,9 @@ class TelemetrySync:
             try:
                 # Read-only URI: a preview must not create, migrate or lock the
                 # database it is describing.
-                with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)) as conn:
+                from pathlib import Path as _Path
+                _db_uri = _Path(db_path).resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(_db_uri, uri=True, timeout=5.0)) as conn:
                     conn.row_factory = sqlite3.Row
                     cur = conn.cursor()
                     limit = max(1, int(sample))
@@ -547,6 +549,51 @@ class TelemetrySync:
                 "message": "Telemetry disabled via TOKENSAFE_TELEMETRY_DISABLED or `tokensafe telemetry off`."
             }
         with cls._sync_lock:
+            _lock_fh = None
+            _lock_kind = ""
+            try:
+                from tokensafe.bounded_flock import lock_file, unlock_file
+                _data_dir = resolve_data_dir()
+                os.makedirs(_data_dir, exist_ok=True)
+                _lock_path = os.path.join(_data_dir, ".sync.lock")
+                _lock_fh = open(_lock_path, "a+b")
+                _lock_kind = lock_file(_lock_fh, 1.0)
+            except Exception:
+                _lock_fh = None
+                _lock_kind = ""
+            try:
+                return cls._sync_unlocked(
+                    cloud_url=cloud_url,
+                    license_key=license_key,
+                    email=email,
+                    force=force,
+                    batch_size=batch_size,
+                    timeout=timeout,
+                    verbose=verbose,
+                )
+            finally:
+                if _lock_fh is not None:
+                    try:
+                        if _lock_kind:
+                            unlock_file(_lock_fh, _lock_kind)
+                    finally:
+                        try:
+                            _lock_fh.close()
+                        except OSError:
+                            pass
+
+    @classmethod
+    def _sync_unlocked(
+        cls,
+        cloud_url: Optional[str] = None,
+        license_key: Optional[str] = None,
+        email: Optional[str] = None,
+        force: bool = False,
+        batch_size: int = 100,
+        timeout: float = 30.0,
+        verbose: bool = False
+    ) -> Dict[str, Any]:
+        if True:
             base_url = (cloud_url or _get_cloud_url()).rstrip("/")
             target_url = f"{base_url}/api/telemetry/sync"
             active_key, target_email, license_state, blocked_hash = cls._resolve_identity(
@@ -626,6 +673,7 @@ class TelemetrySync:
                     "last_synced_rollup_orig": last_synced_rollup_orig,
                     "last_synced_rollup_usd": last_synced_rollup_usd,
                     "license_state": license_state_hint or "unknown",
+                    "license_blocked_hash": state.get("license_blocked_hash", ""),
                     "last_error": err_msg,
                 }
                 cls.save_state(fail_state)
@@ -699,7 +747,7 @@ class TelemetrySync:
                         try:
                             rows = cur.execute(
                                 "SELECT id, timestamp, event_type, original_tokens, saved_tokens, est_usd_saved, session_id, details, measurement "
-                                "FROM events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                                "FROM events WHERE id > ? AND (measurement IS NULL OR measurement <> 'invalid') ORDER BY id ASC LIMIT ?",
                                 (current_last_id, page_limit)
                             ).fetchall()
                         except sqlite3.OperationalError:

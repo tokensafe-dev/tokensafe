@@ -168,7 +168,8 @@ def export_bundle(
     else:
         if not allow_execution:
             raise BundleError("execution_required", "export_bundle requires allow_execution=True or precomputed output")
-        exec_cmd = norm_cmd.replace("{python}", shlex.quote(sys.executable)).replace("{repo}", shlex.quote(ws))
+        _q = (lambda s: subprocess.list2cmdline([s])) if os.name == "nt" else shlex.quote
+        exec_cmd = norm_cmd.replace("{python}", _q(sys.executable)).replace("{repo}", _q(ws))
         proc = subprocess.run(
             exec_cmd,
             shell=True,
@@ -248,7 +249,8 @@ def verify_bundle(
     else:
         if not allow_execution:
             raise BundleError("execution_required", "verify_bundle requires allow_execution=True to run checks")
-        exec_cmd = norm_cmd.replace("{python}", shlex.quote(python_bin or sys.executable)).replace("{repo}", shlex.quote(ws))
+        _q = (lambda s: subprocess.list2cmdline([s])) if os.name == "nt" else shlex.quote
+        exec_cmd = norm_cmd.replace("{python}", _q(python_bin or sys.executable)).replace("{repo}", _q(ws))
         proc = subprocess.run(
             exec_cmd,
             shell=True,

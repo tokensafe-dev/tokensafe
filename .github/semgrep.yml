@@ -38,3 +38,25 @@ rules:
     paths:
       include:
         - "tokensafe/review_*.py"
+
+  - id: py.popen-preexec-fn
+    languages: [python]
+    severity: ERROR
+    message: preexec_fn is unsafe in multithreaded processes (post-fork deadlock risk); apply limits in the child entrypoint instead.
+    pattern: subprocess.Popen(..., preexec_fn=$FN, ...)
+    paths:
+      include:
+        - "tokensafe/**/*.py"
+
+  - id: py.sqlite-context-manager-leak
+    languages: [python]
+    severity: WARNING
+    message: "sqlite3.connect() context manager commits/rolls back but does not close the connection; use try/finally conn.close() or contextlib.closing()."
+    pattern: |
+      with sqlite3.connect(...) as $CONN:
+          ...
+    paths:
+      include:
+        - "tokensafe/**/*.py"
+      exclude:
+        - "tokensafe/web_reader.py"

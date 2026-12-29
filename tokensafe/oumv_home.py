@@ -306,7 +306,7 @@ def _try_reclaim_stale_lock(lock_file: str, stale_sec: float) -> bool:
 def _release_if_owner(lock_file: str, token: str) -> None:
     try:
         info = _read_lock_meta(lock_file)
-        if info is None or info.get("token") == token:
+        if info is not None and info.get("token") == token:
             os.unlink(lock_file)
     except OSError:
         pass
