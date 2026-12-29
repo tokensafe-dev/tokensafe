@@ -162,11 +162,25 @@ class _ChildMCPClient:
             return
         try:
             if proc.poll() is None:
-                proc.terminate()
+                if os.name == "posix":
+                    import signal as _sig
+                    try:
+                        os.killpg(os.getpgid(proc.pid), _sig.SIGTERM)
+                    except OSError:
+                        proc.terminate()
+                else:
+                    proc.terminate()
                 proc.wait(timeout=1.5)
         except Exception:
             try:
-                proc.kill()
+                if os.name == "posix":
+                    import signal as _sig
+                    try:
+                        os.killpg(os.getpgid(proc.pid), _sig.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                else:
+                    proc.kill()
                 proc.wait(timeout=1.0)
             except Exception:
                 pass
@@ -204,19 +218,24 @@ class _ChildMCPClient:
             bufsize=1,
             env=env,
             cwd=cwd,
+            start_new_session=(os.name == "posix"),
         )
         out_q: "queue.Queue[Optional[str]]" = queue.Queue(maxsize=1024)
         self._proc = proc
         self._stdout_q = out_q
         self._initialized = False
-        self._stderr_thread = threading.Thread(
-            target=self._stderr_reader, args=(proc,), daemon=True,
-        )
-        self._stdout_thread = threading.Thread(
-            target=self._stdout_reader, args=(proc, out_q), daemon=True,
-        )
-        self._stderr_thread.start()
-        self._stdout_thread.start()
+        try:
+            self._stderr_thread = threading.Thread(
+                target=self._stderr_reader, args=(proc,), daemon=True,
+            )
+            self._stdout_thread = threading.Thread(
+                target=self._stdout_reader, args=(proc, out_q), daemon=True,
+            )
+            self._stderr_thread.start()
+            self._stdout_thread.start()
+        except Exception:
+            self._cleanup_locked()
+            raise
 
     def _send_locked(self, payload: Dict[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None:
@@ -497,10 +516,19 @@ def wrap_client_config(
         migrated.append(name)
 
     if migrated:
-        kept["tokensafe-gateway"] = {
-            "command": "tokensafe",
-            "args": ["gateway", "serve", "--config", gw_path],
-        }
+        import shutil as _sh
+        _ts_bin = _sh.which("tokensafe")
+        _abs_gw = os.path.abspath(gw_path)
+        if _ts_bin:
+            kept["tokensafe-gateway"] = {
+                "command": _ts_bin,
+                "args": ["gateway", "serve", "--config", _abs_gw],
+            }
+        else:
+            kept["tokensafe-gateway"] = {
+                "command": sys.executable,
+                "args": ["-m", "tokensafe", "gateway", "serve", "--config", _abs_gw],
+            }
 
     result = {
         "dry_run": dry_run,
