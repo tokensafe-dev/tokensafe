@@ -203,7 +203,7 @@ def bump_version(target: str) -> str:
     # 2. pyproject.toml
     replace_in_file(
         "pyproject.toml",
-        r'(version\s*=\s*)"[^"]+"',
+        r'(?m)^(version\s*=\s*)"[^"]+"',
         rf'\g<1>"{new_version}"'
     )
 

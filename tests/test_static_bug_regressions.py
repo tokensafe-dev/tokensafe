@@ -198,6 +198,39 @@ class TestStaticBugRegressions(unittest.TestCase):
         self.assertIn("[mcp_servers.other]", joined)
         self.assertIn('command = "other-mcp"', joined)
 
+    def test_release_pyproject_bump_preserves_python_version(self):
+        import sys
+
+        scripts_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import release
+
+        sample = (
+            "[project]\n"
+            'version = "5.26.5"\n'
+            "[tool.mypy]\n"
+            'python_version = "3.10"\n'
+            "[tool.ty.environment]\n"
+            'python-version = "3.10"\n'
+        )
+        pyproject = os.path.join(self.tmp_dir, "pyproject.toml")
+        with open(pyproject, "w", encoding="utf-8") as fh:
+            fh.write(sample)
+
+        changed = release.replace_in_file(
+            "pyproject.toml",
+            r'(?m)^(version\s*=\s*)"[^"]+"',
+            r'\g<1>"5.26.6"',
+            root_dir=self.tmp_dir,
+        )
+        self.assertTrue(changed)
+        with open(pyproject, "r", encoding="utf-8") as fh:
+            updated = fh.read()
+        self.assertIn('version = "5.26.6"', updated)
+        self.assertIn('python_version = "3.10"', updated)
+        self.assertIn('python-version = "3.10"', updated)
+
 
 if __name__ == "__main__":
     unittest.main()
