@@ -289,7 +289,7 @@ class LicenseManager:
             }
             entries[slot] = payload
             trimmed = dict(list(entries.items())[-cls._QUOTA_CACHE_KEEP:])
-            tmp = f"{path}.tmp.{os.getpid()}"
+            tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({"version": 1, "entries": trimmed}, fh)
             os.replace(tmp, path)
@@ -303,17 +303,22 @@ class LicenseManager:
             return
         try:
             if slot is None:
-                if os.path.exists(path):
+                try:
                     os.unlink(path)
+                except FileNotFoundError:
+                    pass
                 return
             entries = cls._read_quota_cache()
             if slot not in entries:
                 return
             entries.pop(slot, None)
             if not entries:
-                os.unlink(path)
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
                 return
-            tmp = f"{path}.tmp.{os.getpid()}"
+            tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({"version": 1, "entries": entries}, fh)
             os.replace(tmp, path)

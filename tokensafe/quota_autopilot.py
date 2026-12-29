@@ -373,6 +373,19 @@ def _wm_ts_of(entry: Any) -> float:
         return 0.0
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    import math as _math
+    try:
+        n = float(val)
+        if not _math.isfinite(n) or n <= 0:
+            return 0
+        return int(n)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def record_turns_batch(
     rows: List[Mapping[str, Any]],
     *,
@@ -401,10 +414,10 @@ def record_turns_batch(
             if row_ts < cutoff or row_ts > ts_now + 3600.0:
                 continue
             eff_ts = min(row_ts, ts_now)
-        fresh = int(row.get("fresh") or row.get("fresh_tokens") or 0)
-        cache_read = int(row.get("cache_read") or row.get("cache_read_tokens") or 0)
-        cache_write = int(row.get("cache_write") or row.get("cache_write_tokens") or 0)
-        output = int(row.get("output") or row.get("output_tokens") or 0)
+        fresh = _safe_nonneg_int(row.get("fresh")) or _safe_nonneg_int(row.get("fresh_tokens"))
+        cache_read = _safe_nonneg_int(row.get("cache_read")) or _safe_nonneg_int(row.get("cache_read_tokens"))
+        cache_write = _safe_nonneg_int(row.get("cache_write")) or _safe_nonneg_int(row.get("cache_write_tokens"))
+        output = _safe_nonneg_int(row.get("output")) or _safe_nonneg_int(row.get("output_tokens"))
         wqu = compute_wqu(
             fresh,
             cache_read,

@@ -464,6 +464,85 @@ class TestV61AuditFixes(unittest.TestCase):
         # realpath resolves symlink inside workspace; direct O_NOFOLLOW handles TOCTOU swap cleanly.
         self.assertIsNone(err_sym)
 
+    def test_property_and_chaos_audit_fixes(self) -> None:
+        import threading
+        from tokensafe import burn_monitor
+        from tokensafe.license_manager import LicenseManager
+
+        # 1. burn_monitor.estimate_remaining_turns reads usage_sessions.llm_turns (not nonexistent calls).
+        tr = MetricsTracker(self._db_path)
+        try:
+            import sqlite3
+            conn = sqlite3.connect(self._db_path)
+            try:
+                for i in range(5):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO usage_sessions (session_id, updated_at, llm_turns) VALUES (?, ?, ?)",
+                        (f"bm_{i}", "2026-12-30T00:00:00Z", 30),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        finally:
+            tr.close()
+        old_cache = burn_monitor._REM_TURNS_CACHE
+        try:
+            burn_monitor._REM_TURNS_CACHE = (0.0, 16)
+            self.assertEqual(burn_monitor.estimate_remaining_turns(current_turns=5), 25)
+        finally:
+            burn_monitor._REM_TURNS_CACHE = old_cache
+
+        # 2. _is_readonly_db_cmd closes psql trailing/attached flags, multi-c, pg_read_file, sqlite3 -init/PRAGMA/extra positional.
+        for bad in (
+            'psql -c "SELECT 1" -f evil.sql',
+            'psql -c "SELECT 1" --file=evil.sql',
+            'psql -c "SELECT 1" -o /tmp/pwn',
+            'psql -f/tmp/evil.sql -c "SELECT 1"',
+            'psql -o/tmp/pwn -c "SELECT 1"',
+            'psql -c "SELECT 1" -c "DROP TABLE users"',
+            'psql -c "SELECT pg_read_file(1)"',
+            'sqlite3 -init evil.sql app.db "SELECT 1"',
+            'sqlite3 -init=evil.sql app.db "SELECT 1"',
+            'sqlite3 app.db "DROP TABLE users" "SELECT 1"',
+            'sqlite3 app.db "PRAGMA writable_schema=ON"',
+            'sqlite3 app.db "SELECT load_extension(1)"',
+        ):
+            self.assertFalse(CommandSanitizer._is_readonly_db_cmd(bad), msg=bad)
+        for good in (
+            'psql -d mydb -c "SELECT count(*) FROM users"',
+            'sqlite3 -readonly app.db "SELECT * FROM users LIMIT 10"',
+            'sqlite3 app.db "PRAGMA table_info(users)"',
+        ):
+            self.assertTrue(CommandSanitizer._is_readonly_db_cmd(good), msg=good)
+
+        # 3. LicenseManager._write_quota_cache / _drop_quota_cache use thread-unique temp files.
+        swallowed: list[str] = []
+        import tokensafe.license_manager as lm_mod
+        with patch.object(lm_mod, "_ts_record_swallowed", side_effect=lambda _s, e, *a, **k: swallowed.append(f"{type(e).__name__}: {e}")):
+            barrier = threading.Barrier(6)
+            def _race(tid: int) -> None:
+                barrier.wait()
+                for i in range(25):
+                    LicenseManager._write_quota_cache(f"slot_{tid}", {"expires": time.time() + 60, "v": i})
+                    if i % 4 == 0:
+                        LicenseManager._drop_quota_cache(f"slot_{tid}")
+            threads = [threading.Thread(target=_race, args=(t,)) for t in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        self.assertEqual(swallowed, [])
+
+        # 4. quota_autopilot.record_turns_batch ignores non-numeric/bool/non-finite/negative token counts.
+        bad_rows = [
+            {"fresh": "not-an-int", "output": 10},
+            {"fresh": True, "output": False},
+            {"fresh": float("nan"), "output": float("inf")},
+            {"fresh": -500, "output": -10},
+        ]
+        added_bad = quota_autopilot.record_turns_batch(bad_rows, provider="anthropic", session_id="s_bad_tok", now=time.time())
+        self.assertEqual(added_bad, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1851,25 +1851,46 @@ class CommandSanitizer:
         tool = os.path.basename(argv[0]).lower()
         sql = ""
         if tool == "psql":
-            for i, tok in enumerate(argv[1:], start=1):
-                if tok in ("-f", "--file", "-o", "--output") or tok.startswith(("--file=", "--output=")):
+            sql_parts: List[str] = []
+            i = 1
+            while i < len(argv):
+                tok = argv[i]
+                if tok in ("-f", "--file", "-o", "--output", "-L", "--log-file") or tok.startswith(("--file=", "--output=", "--log-file=")):
                     return False
-                if tok in ("-c", "--command") and i + 1 < len(argv):
-                    sql = argv[i + 1]
-                    break
+                if tok.startswith(("-f", "-o", "-L")) and len(tok) > 2:
+                    return False
+                if tok in ("-c", "--command"):
+                    if i + 1 >= len(argv):
+                        return False
+                    sql_parts.append(argv[i + 1])
+                    i += 2
+                    continue
                 if tok.startswith("--command="):
-                    sql = tok.split("=", 1)[1]
-                    break
+                    sql_parts.append(tok.split("=", 1)[1])
+                    i += 1
+                    continue
+                if tok.startswith("-c") and len(tok) > 2:
+                    return False
+                i += 1
+            if len(sql_parts) != 1:
+                return False
+            sql = sql_parts[0]
         elif tool == "sqlite3":
             positionals: List[str] = []
+            end_of_opts = False
             for tok in argv[1:]:
-                if tok in ("-cmd", ".open") or tok.startswith(".") or tok.startswith("-cmd="):
-                    return False
-                if tok.startswith("-"):
+                if not end_of_opts and tok == "--":
+                    end_of_opts = True
                     continue
+                if not end_of_opts:
+                    if tok in ("-cmd", "-init", ".open") or tok.startswith(".") or tok.startswith(("-cmd=", "-init=")):
+                        return False
+                    if tok.startswith("-"):
+                        continue
                 positionals.append(tok)
-            if len(positionals) >= 2:
-                sql = positionals[-1]
+            if len(positionals) != 2:
+                return False
+            sql = positionals[1]
         if not sql or not sql.strip():
             return False
         # Strip leading SQL line/block comments and whitespace.
@@ -1894,6 +1915,13 @@ class CommandSanitizer:
         if re.search(r";\s*\S", cleaned):
             return False
         if re.search(r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|VACUUM|ATTACH|DETACH)\b", cleaned, re.IGNORECASE):
+            return False
+        if tool == "sqlite3":
+            if re.search(r"\bload_extension\s*\(", cleaned, re.IGNORECASE):
+                return False
+            if re.match(r"^PRAGMA\b", cleaned, re.IGNORECASE) and "=" in cleaned:
+                return False
+        if tool == "psql" and re.search(r"\b(?:pg_read_file|pg_read_binary_file|pg_ls_dir|pg_write_file|lo_import|lo_export|dblink|dblink_exec|set_config)\s*\(", cleaned, re.IGNORECASE):
             return False
         return True
 

@@ -155,7 +155,7 @@ def estimate_remaining_turns(session_id: str = "", current_turns: int = 0) -> in
                 conn = sqlite3.connect(db_path, timeout=0.5)
                 try:
                     rows = conn.execute(
-                        "SELECT calls FROM usage_sessions WHERE calls > 1 "
+                        "SELECT llm_turns FROM usage_sessions WHERE llm_turns > 1 "
                         "ORDER BY rowid DESC LIMIT 40"
                     ).fetchall()
                     samples = sorted(int(r[0]) for r in rows if r and r[0])
