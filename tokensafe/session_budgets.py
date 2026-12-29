@@ -262,7 +262,7 @@ def _mark_warned(session_id: str) -> None:
     except Exception:
         lock_handle = None
     try:
-        state = _load_state(path)
+        state = _prune(_load_state(path), time.time())
         row = state.get(str(session_id or ""))
         if isinstance(row, dict):
             row["warned"] = True

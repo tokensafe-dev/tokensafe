@@ -512,25 +512,24 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
             print()
     except Exception:
         pass
-        if "--fix" in args:
-            fixed_perms = EnvironmentAuditor.fix_prod_permissions()
-            for path in fixed_perms:
-                print(f"  \033[32m✔\033[0m chmod 600 {path}")
-        print(EnvironmentAuditor.format_prod_report())
-        # OUMV exposure check (audit §7.3): is /__oumv reachable in the
-        # production build or deploy? --url probes a live instance.
-        try:
-            from tokensafe.prod_doctor import format_report, run_prod_doctor
-            probe_url = None
-            for i, a in enumerate(args):
-                if a == "--url" and i + 1 < len(args):
-                    probe_url = args[i + 1]
-                elif a.startswith("--url="):
-                    probe_url = a.split("=", 1)[1]
-            print(format_report(run_prod_doctor(os.getcwd(), url=probe_url)))
-        except Exception as _ts_exc:
-            _ts_record_swallowed('commands.misc', _ts_exc)
-
+    if "--fix" in args:
+        fixed_perms = EnvironmentAuditor.fix_prod_permissions()
+        for path in fixed_perms:
+            print(f"  \033[32m✔\033[0m chmod 600 {path}")
+    print(EnvironmentAuditor.format_prod_report())
+    # OUMV exposure check (audit §7.3): is /__oumv reachable in the
+    # production build or deploy? --url probes a live instance.
+    try:
+        from tokensafe.prod_doctor import format_report, run_prod_doctor
+        probe_url = None
+        for i, a in enumerate(args):
+            if a == "--url" and i + 1 < len(args):
+                probe_url = args[i + 1]
+            elif a.startswith("--url="):
+                probe_url = a.split("=", 1)[1]
+        print(format_report(run_prod_doctor(os.getcwd(), url=probe_url)))
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.misc', _ts_exc)
     # Honest per-host feature matrix: what is enforced vs merely available.
     try:
         from tokensafe.host_capabilities import matrix_rows

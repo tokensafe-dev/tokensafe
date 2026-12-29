@@ -145,7 +145,7 @@ def append_jsonl_secure(
         except OSError:
             lock_fh = None
             lock_kind = ""
-        if max_bytes > 0 and backup_count > 0:
+        if lock_kind and max_bytes > 0 and backup_count > 0:
             try:
                 if os.path.isfile(path) and os.path.getsize(path) >= max_bytes:
                     for idx in range(backup_count, 0, -1):

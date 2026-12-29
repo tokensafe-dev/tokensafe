@@ -1841,6 +1841,62 @@ class CommandSanitizer:
     _CD_AND_PREFIX_RE = re.compile(r"^(cd\s+[^\n&|;]+?)\s*&&\s*(.+)$")
 
     @classmethod
+    def _is_readonly_db_cmd(cls, s: str) -> bool:
+        try:
+            argv = shlex.split(s)
+        except ValueError:
+            return False
+        if not argv:
+            return False
+        tool = os.path.basename(argv[0]).lower()
+        sql = ""
+        if tool == "psql":
+            for i, tok in enumerate(argv[1:], start=1):
+                if tok in ("-c", "--command") and i + 1 < len(argv):
+                    sql = argv[i + 1]
+                    break
+                if tok.startswith("--command="):
+                    sql = tok.split("=", 1)[1]
+                    break
+        elif tool == "sqlite3":
+            positionals: List[str] = []
+            skip_next = False
+            for tok in argv[1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok in ("-cmd", ".open"):
+                    skip_next = True
+                    continue
+                if tok.startswith("-"):
+                    continue
+                positionals.append(tok)
+            if len(positionals) >= 2:
+                sql = positionals[-1]
+        if not sql or not sql.strip():
+            return False
+        # Strip leading SQL line/block comments and whitespace.
+        cleaned = sql.strip()
+        while cleaned:
+            if cleaned.startswith("--"):
+                nl = cleaned.find("\n")
+                cleaned = cleaned[nl + 1:].strip() if nl >= 0 else ""
+            elif cleaned.startswith("/*"):
+                end_c = cleaned.find("*/")
+                if end_c < 0:
+                    return False
+                cleaned = cleaned[end_c + 2:].strip()
+            else:
+                break
+        if not re.match(r"^(?:SELECT|EXPLAIN|PRAGMA|SHOW|WITH)\b", cleaned, re.IGNORECASE):
+            return False
+        if re.search(r";\s*\S", cleaned):
+            return False
+        if re.search(r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|VACUUM|ATTACH|DETACH)\b", cleaned, re.IGNORECASE):
+            return False
+        return True
+
+    @classmethod
     def _is_wrappable_single_cmd(cls, s: str) -> bool:
         if not s or "tokensafe wrap" in s or "tokensafe tests" in s or cls._is_non_posix_shell(s):
             return False
@@ -1848,10 +1904,12 @@ class CommandSanitizer:
             return False
         if re.search(r"\s(?:-[a-zA-Z]*f[a-zA-Z]*|--follow(?:=\S+)?)(?:\s|$)", s):
             return False
+        if re.search(r"(?:^|\s)(?:--watch(?:All)?(?:=\S+)?|-w)(?:\s|$)", s, re.IGNORECASE):
+            return False
         if not cls._AUTO_WRAP_NOISY_RE.match(s):
             return False
         if re.match(r"^(?:psql|sqlite3)\b", s, re.IGNORECASE):
-            if not re.search(r"['\"]\s*(?:SELECT|EXPLAIN|PRAGMA|SHOW|WITH)\b", s, re.IGNORECASE):
+            if not cls._is_readonly_db_cmd(s):
                 return False
         return True
 
@@ -1866,8 +1924,16 @@ class CommandSanitizer:
         m_cd = cls._CD_AND_PREFIX_RE.match(s)
         if m_cd:
             cd_part, inner = m_cd.group(1).strip(), m_cd.group(2).strip()
+            if any(tok in cd_part for tok in ("$(", "`", ">", "<", "|", "&", ";", "\n", "\r")):
+                return None
+            try:
+                cd_argv = shlex.split(cd_part)
+            except ValueError:
+                return None
+            if len(cd_argv) != 2 or cd_argv[0] != "cd" or not cd_argv[1] or cd_argv[1].startswith("-"):
+                return None
             if cls._is_wrappable_single_cmd(inner) and cls._is_tokensafe_available():
-                return f"{cd_part} && tokensafe wrap {shlex.quote(inner)}"
+                return f"cd {shlex.quote(cd_argv[1])} && tokensafe wrap {shlex.quote(inner)}"
             return None
         if not cls._is_wrappable_single_cmd(s):
             return None

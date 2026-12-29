@@ -1421,6 +1421,172 @@ _COMPACT_SLICE_EXTS = frozenset({
 })
 
 
+def _slice_comment_and_literal_lines(text: str, ext: str, n_lines: int) -> Optional[Tuple[set, set]]:
+    """Return (comment_only_lines, protected_lines) using 0-based line indexes.
+
+    comment_only_lines: lines containing only a real single-line comment (excluding
+        shebangs and `// [` annotations).
+    protected_lines: lines spanned by multiline string/template literals or block comments
+        where blank-line collapsing must not touch content.
+    Returns None when lexing fails so callers can fail closed without corrupting code.
+    """
+    if ext == ".rb":
+        return set(), set()
+    if ext == ".py":
+        import io as _io
+        import tokenize as _tok
+        comment_only: set = set()
+        protected: set = set()
+        lines = text.splitlines()
+        try:
+            for tok in _tok.generate_tokens(_io.StringIO(text).readline):
+                if tok.type == _tok.COMMENT:
+                    row = tok.start[0] - 1
+                    if 0 <= row < n_lines:
+                        stripped = lines[row].strip()
+                        if stripped.startswith("#") and not stripped.startswith("#!"):
+                            comment_only.add(row)
+                elif tok.type == _tok.STRING:
+                    s_row = tok.start[0] - 1
+                    e_row = tok.end[0] - 1
+                    if e_row > s_row:
+                        for r in range(max(0, s_row), min(n_lines, e_row + 1)):
+                            protected.add(r)
+        except (_tok.TokenError, IndentationError):
+            return None
+        return comment_only, protected
+    # C/JS/TS/Go/Rust/Java/C++/C#/PHP/Swift/Kotlin lexer for // comments, /* */, backticks, """ / " / '
+    comment_only = set()
+    protected = set()
+    raw_lines = text.splitlines()
+    length = len(text)
+    idx = 0
+    line_no = 0
+    state = "code"  # code | block | line | backtick | triple | dquote | squote
+    while idx < length:
+        ch = text[idx]
+        nxt = text[idx + 1] if idx + 1 < length else ""
+        if state == "code":
+            if ch == "\n":
+                line_no += 1
+                idx += 1
+                continue
+            if ch == "/" and nxt == "*":
+                state = "block"
+                protected.add(line_no)
+                idx += 2
+                continue
+            if ch == "/" and nxt == "/":
+                if 0 <= line_no < n_lines:
+                    stripped = raw_lines[line_no].strip()
+                    if stripped.startswith("//") and not stripped.startswith("// ["):
+                        comment_only.add(line_no)
+                state = "line"
+                idx += 2
+                continue
+            if ch == "`":
+                state = "backtick"
+                protected.add(line_no)
+                idx += 1
+                continue
+            if ch == '"' and text[idx:idx + 3] == '"""':
+                state = "triple"
+                protected.add(line_no)
+                idx += 3
+                continue
+            if ch == '"':
+                state = "dquote"
+                idx += 1
+                continue
+            if ch == "'":
+                state = "squote"
+                idx += 1
+                continue
+            idx += 1
+            continue
+        if state == "line":
+            if ch == "\n":
+                line_no += 1
+                state = "code"
+            idx += 1
+            continue
+        if state == "block":
+            protected.add(line_no)
+            if ch == "*" and nxt == "/":
+                state = "code"
+                idx += 2
+                continue
+            if ch == "\n":
+                line_no += 1
+            idx += 1
+            continue
+        if state == "backtick":
+            protected.add(line_no)
+            if ch == "\\" and ext != ".go":
+                if nxt == "\n":
+                    line_no += 1
+                    protected.add(line_no)
+                idx += 2
+                continue
+            if ch == "`":
+                state = "code"
+                idx += 1
+                continue
+            if ch == "\n":
+                line_no += 1
+            idx += 1
+            continue
+        if state == "triple":
+            protected.add(line_no)
+            if ch == "\\":
+                if nxt == "\n":
+                    line_no += 1
+                    protected.add(line_no)
+                idx += 2
+                continue
+            if ch == '"' and text[idx:idx + 3] == '"""':
+                state = "code"
+                idx += 3
+                continue
+            if ch == "\n":
+                line_no += 1
+            idx += 1
+            continue
+        if state == "dquote":
+            if ch == "\\":
+                if nxt == "\n":
+                    line_no += 1
+                    protected.add(line_no)
+                idx += 2
+                continue
+            if ch == '"':
+                state = "code"
+                idx += 1
+                continue
+            if ch == "\n":
+                line_no += 1
+                state = "code"
+            idx += 1
+            continue
+        if state == "squote":
+            if ch == "\\":
+                if nxt == "\n":
+                    line_no += 1
+                    protected.add(line_no)
+                idx += 2
+                continue
+            if ch == "'":
+                state = "code"
+                idx += 1
+                continue
+            if ch == "\n":
+                line_no += 1
+                state = "code"
+            idx += 1
+            continue
+    return comment_only, protected
+
+
 def _compact_raw_slice(text: str, ext: str, start_line: int) -> Tuple[str, bool]:
     """Compact blank-line runs and long comment-only blocks in a RAW_SLICE.
 
@@ -1432,7 +1598,11 @@ def _compact_raw_slice(text: str, ext: str, start_line: int) -> Tuple[str, bool]
     lines = (text or "").splitlines()
     if len(lines) < 60:
         return text, False
-    comment_prefix = "#" if ext in (".py", ".rb") else "//"
+    lexed = _slice_comment_and_literal_lines(text, ext, len(lines))
+    if lexed is None:
+        return text, False
+    comment_only, protected = lexed
+    comment_prefix = "#" if ext == ".py" else "//"
     out: List[str] = []
     blank_run = 0
     i = 0
@@ -1440,20 +1610,20 @@ def _compact_raw_slice(text: str, ext: str, start_line: int) -> Tuple[str, bool]
         ln = lines[i]
         stripped = ln.strip()
         if not stripped:
-            blank_run += 1
-            if blank_run <= 1:
-                out.append("")
+            if i in protected:
+                blank_run = 0
+                out.append(ln)
+            else:
+                blank_run += 1
+                if blank_run <= 1:
+                    out.append("")
             i += 1
             continue
         blank_run = 0
-        if stripped.startswith(comment_prefix) and not stripped.startswith(("#!", "// [")):
+        if i in comment_only and i not in protected:
             j = i + 1
-            while j < len(lines):
-                sj = lines[j].strip()
-                if sj.startswith(comment_prefix) and not sj.startswith(("#!", "// [")):
-                    j += 1
-                else:
-                    break
+            while j < len(lines) and j in comment_only and j not in protected:
+                j += 1
             if (j - i) >= 5:
                 a = start_line + i
                 b = start_line + j - 1
@@ -1594,14 +1764,22 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
                 _el = min(_total_ln, int(_raw_el) if _raw_el is not None else _total_ln)
                 from tokensafe import delta_read as _dr
                 _dr.record_delivered_slice(_sid, _abs_pre, _full_src, _sl, _el)
-            if _root_pre and not _is_folded_or_skel and len(_txt_pub) > 80 and not _raw_sym:
+            _is_raw_slice = (
+                _txt_pub.startswith("// [TOCP Raw Slice:")
+                and "[TokenSafe folded:" not in _txt_pub
+                and "not delivered (response budget)" not in _txt_pub[-300:]
+            )
+            if _root_pre and (not _is_folded_or_skel or _is_raw_slice) and len(_txt_pub) > 80 and not _raw_sym:
                 from tokensafe import shared_workset as _sw
                 if _is_partial_args:
                     _rsl = _args.get("start_line")
                     _rel = _args.get("end_line")
                     if _rsl is not None and _rel is not None:
-                        _isl, _iel = int(_rsl), int(_rel)
-                        if (_iel - _isl + 1) >= 40:
+                        try:
+                            _isl, _iel = int(_rsl), int(_rel)
+                        except (TypeError, ValueError):
+                            _isl, _iel = 0, -1
+                        if _isl > 0 and (_iel - _isl + 1) >= 40:
                             _sw.publish_fact(
                                 _root_pre, _abs_pre, session_id=_sid,
                                 digest=_make_workset_digest(_txt_pub),
@@ -1617,7 +1795,7 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
             if isinstance(content, list) and content and isinstance(content[0], dict):
                 txt = str(content[0].get("text") or "")
                 raw_p = str((args or {}).get("path") or "").strip()
-                if raw_p and "// test:" not in txt[:300] and txt and not txt.startswith("// [TS: unchanged"):
+                if raw_p and not txt.lstrip().startswith("// test:") and txt and not txt.startswith("// [TS: unchanged"):
                     root = str((args or {}).get("root") or (args or {}).get("cwd") or fget("_workspace_root", _workspace_root)() or "")
                     if root:
                         abs_p = raw_p if os.path.isabs(raw_p) else os.path.join(root, raw_p)

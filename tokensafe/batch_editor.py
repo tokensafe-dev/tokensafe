@@ -1336,11 +1336,10 @@ def _normalize_hunks(
                 and not edit.get("op")
                 and not edit.get("overwrite")
                 and (
-                    edit.get("target") is not None
-                    or edit.get("old") is not None
+                    any(edit.get(k) is not None for k in ("target", "old", "old_text", "search"))
                     or (edit.get("start_line") is not None and edit.get("end_line") is not None)
                 )
-                and (edit.get("replacement") is not None or edit.get("new") is not None)
+                and any(edit.get(k) is not None for k in ("replacement", "new", "new_text", "replace", "replacement_file"))
             ):
                 _lifted = {}
                 for _lk in ("target", "old", "old_text", "search", "replacement", "new", "new_text", "replace", "start_line", "end_line", "match_whitespace", "replace_all", "replacement_file"):
@@ -1393,13 +1392,6 @@ def _normalize_hunks(
                     hunk[key] = _normalize_hunk_text(hunk[key])
             if not file_path:
                 continue
-            if current is not None and not placeholder and current != "":
-                if warnings is not None:
-                    warnings.append({
-                        "message": REPLACEMENT_FILE_WINS,
-                        "path": rel,
-                        "code": "REPLACEMENT_FILE_WINS",
-                    })
             effective_base = os.path.realpath(base_dir or os.getcwd())
             raw_path = file_path if os.path.isabs(file_path) else os.path.join(effective_base, file_path)
             real_rep = os.path.realpath(raw_path)
@@ -1413,8 +1405,12 @@ def _normalize_hunks(
                 from tokensafe.mcp.read_tools import is_sensitive_credential_basename
                 if is_sensitive_credential_basename(real_rep) or is_sensitive_credential_basename(file_path):
                     return f"replacement_file '{file_path}' refuses sensitive credential file."
-            except Exception:
-                pass
+            except ImportError:
+                _low_names = (os.path.basename(real_rep).lower(), os.path.basename(file_path).lower())
+                _sens_exact = (".env", "id_rsa", "id_ed25519", "id_ecdsa", ".npmrc", ".pypirc", ".netrc", "credentials", "credentials.json")
+                _sens_ext = (".pem", ".key", ".p12", ".pfx")
+                if any(n in _sens_exact or n.startswith(".env.") or n.endswith(_sens_ext) for n in _low_names):
+                    return f"replacement_file '{file_path}' refuses sensitive credential file."
             try:
                 import stat as _stat
                 st_rep = os.stat(real_rep)
@@ -1427,6 +1423,16 @@ def _normalize_hunks(
             if len(data) > MAX_REPLACEMENT_FILE_BYTES:
                 return (f"replacement_file '{file_path}' is larger than "
                         f"{MAX_REPLACEMENT_FILE_BYTES} bytes; split the edit.")
+            _had_nonempty = (
+                (isinstance(current, str) and bool(current.strip()))
+                or (isinstance(current, list) and any(isinstance(x, str) and bool(x.strip()) for x in current))
+            )
+            if _had_nonempty and warnings is not None:
+                warnings.append({
+                    "message": REPLACEMENT_FILE_WINS,
+                    "path": rel,
+                    "code": "REPLACEMENT_FILE_WINS",
+                })
             hunk["replacement"] = data
     return None
 

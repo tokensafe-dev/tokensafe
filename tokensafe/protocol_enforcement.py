@@ -47,6 +47,7 @@ WIDE_READ_EXTS = CODE_EXTS | {".css", ".scss", ".sass", ".less"}
 DOC_DATA_EXTS = frozenset({".md", ".txt", ".log", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv"})
 LARGE_DOC_MIN_LINES = 250
 LARGE_DOC_MIN_BYTES = 16000
+LARGE_DOC_HARD_BYTES = 64000
 
 # Modern MCP surface plus the legacy FULL_TOOLS names. Bare ambiguous host
 # names (list_dir, grep, glob) are deliberately excluded: a host's native
@@ -523,7 +524,7 @@ def read_facts(tool_input: Dict[str, Any], cwd: str = "",
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             lines = sum(1 for _ in f)
         if lines < min_lines:
-            if not (repeat and lines >= REPEAT_READ_MIN_LINES):
+            if not ((is_doc_data and size >= LARGE_DOC_HARD_BYTES) or (repeat and lines >= REPEAT_READ_MIN_LINES)):
                 return None
         return {
             "path": path,
@@ -1232,7 +1233,7 @@ def audit_footer(tracker: Optional[Any], conversation_id: str,
         if final_text is not None:
             if not str(final_text).strip():
                 return None
-            if _FOOTER_MARK in str(final_text):
+            if re.search(r"(?m)^\s*(?:[-*•>]\s*)?⚡\s*\*\*TokenSafe\*\*\s*:", str(final_text)):
                 # Printed is a different fact from served: the tool returning a
                 # footer proves nothing about it reaching the user, so the audit
                 # records the printed case as its own once-per-turn event.
@@ -1282,7 +1283,15 @@ def audit_footer(tracker: Optional[Any], conversation_id: str,
 
 _EVENT_TURN_STEP = "TURN_STEP"
 _EVENT_TURN_STEP_REMINDER = "TURN_STEP_REMINDER"
-TURN_STEP_REMINDER_EVERY = int(os.environ.get("TOKENSAFE_TURN_STEP_REMINDER_EVERY", "30") or 30)
+def _safe_positive_int(raw: Any, default: int = 30) -> int:
+    try:
+        val = int(str(raw).strip()) if raw is not None else default
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
+
+
+TURN_STEP_REMINDER_EVERY = _safe_positive_int(os.environ.get("TOKENSAFE_TURN_STEP_REMINDER_EVERY"), 30)
 TURN_STEP_REMINDER_TEXT = (
     "[TokenSafe footer] {steps} tool calls in this turn without a turn boundary{mix}: when the work is done, "
     "call session_context(action='turn') and quote the ⚡ **TokenSafe** line from its footer field; "
@@ -1304,7 +1313,7 @@ def turn_step_reminder(tracker: Optional[Any], session_id: str, tool: str = "", 
     tr = _tracker(tracker)
     if tr is None or not session_id:
         return ""
-    every = int(every or TURN_STEP_REMINDER_EVERY or 30)
+    every = _safe_positive_int(every, 0) or _safe_positive_int(TURN_STEP_REMINDER_EVERY, 30)
     try:
         tr.record_event(
             session_id=session_id,

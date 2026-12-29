@@ -75,7 +75,7 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
         _qa = _qa_eval(provider="" if host_agent == "auto" else host_agent)
         if _qa.enabled and _qa.gear >= 1:
             gear_limit = min(limit or int(_qa.epoch_ceiling), int(_qa.epoch_ceiling))
-            if gear_limit > 0 and gear_limit < limit:
+            if gear_limit > 0 and (limit <= 0 or gear_limit < limit):
                 limit = gear_limit
                 budget_pct = round(used * 100.0 / max(1, limit), 1)
                 if budget_pct >= 95.0:
@@ -112,11 +112,12 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
         if not (band == "critical" and cur_pct >= 150.0 and int(cur_pct // 50) > int(prev_pct // 50)):
             return {}
     escalated = band == "critical" and cur_pct >= 150.0
+    safe_tp = str(transcript_path or "").replace("\r", "").replace("\n", "")
     if host_agent == "antigravity" and not _proxy_active():
         compact_note = (
-            f" Optional: session_context(action='compact', transcript_path='{transcript_path}') "
+            f" Optional: session_context(action='compact', transcript_path={safe_tp!r}) "
             "builds a resumable digest and resets read deltas, but does not evict host history."
-            if transcript_path
+            if safe_tp
             else " Note: session_context(action='compact') only builds a digest/resets read deltas "
             "and does not evict host history."
         )
@@ -131,10 +132,10 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
                 "Context is large; consider /compact or delegating independent subtasks to a "
                 "subagent before continuing." + compact_note
             )
-    elif transcript_path:
+    elif safe_tp:
         prefix = "URGENT: " if escalated else ""
         action = (f"{prefix}Call tokensafe:session_context(action='compact', "
-                  f"transcript_path='{transcript_path}') now to fold past turns before continuing.")
+                  f"transcript_path={safe_tp!r}) now to fold past turns before continuing.")
     else:
         action = str(budget.get("recommendation") or "")
     window = int(budget.get("window_tokens") or 0)

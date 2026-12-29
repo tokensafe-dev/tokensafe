@@ -183,6 +183,9 @@ def _parse_zcode_session_record(line: Dict[str, Any]) -> Optional[Dict[str, Any]
         if not (inp or out or cache_read):
             return None
     time_block = data.get("time") if isinstance(data.get("time"), dict) else {}
+    _t_raw = (
+        time_block.get("completed") if time_block.get("completed") is not None else time_block.get("started")
+    ) if time_block else None
     return {
         "input": inp,
         "cache_read": cache_read,
@@ -195,7 +198,7 @@ def _parse_zcode_session_record(line: Dict[str, Any]) -> Optional[Dict[str, Any]
         "visible_chars": visible_chars,
         "tool_calls": tool_calls,
         "model": _model_name(data.get("modelId") or data.get("model") or line.get("model")),
-        "ts": _ms_epoch_to_iso(data.get("time", {}).get("completed") if isinstance(data.get("time"), dict) else line.get("time_created")),
+        "ts": _ms_epoch_to_iso(_t_raw if _t_raw is not None else line.get("time_created")),
     }
 
 
@@ -494,7 +497,10 @@ def update_from_transcript(
                 import time as _time
                 from tokensafe.paths import resolve_data_dir
                 _pm = os.path.join(resolve_data_dir(), ".proxy_active")
-                _proxy_live = os.path.exists(_pm) and (_time.time() - os.path.getmtime(_pm) < 120.0)
+                try:
+                    _proxy_live = (_time.time() - os.path.getmtime(_pm) < 120.0)
+                except OSError:
+                    _proxy_live = False
             if not _proxy_live:
                 from tokensafe.quota_autopilot import record_turns_batch as _qa_batch
                 _qa_batch(turn_rows, provider=agent, session_id=session_id)

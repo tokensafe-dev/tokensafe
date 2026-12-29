@@ -339,12 +339,16 @@ def record_turn(
     return wqu
 
 
-def _parse_iso_ts(raw: Any, fallback: float) -> float:
+def _parse_iso_ts(raw: Any) -> Optional[float]:
+    if isinstance(raw, bool):
+        return None
     if isinstance(raw, (int, float)):
-        return float(raw)
+        import math as _math
+        val = float(raw)
+        return val if _math.isfinite(val) else None
     s = str(raw or "").strip()
     if not s:
-        return fallback
+        return None
     try:
         import datetime as _dt
         if s.endswith("Z"):
@@ -354,7 +358,19 @@ def _parse_iso_ts(raw: Any, fallback: float) -> float:
             dt = dt.replace(tzinfo=_dt.timezone.utc)
         return float(dt.timestamp())
     except (TypeError, ValueError):
-        return fallback
+        return None
+
+
+def _wm_ts_of(entry: Any) -> float:
+    if isinstance(entry, dict):
+        try:
+            return float(entry.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        return float(entry or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def record_turns_batch(
@@ -374,26 +390,34 @@ def record_turns_batch(
         return 0
     ts_now = float(now if now is not None else time.time())
     cutoff = ts_now - WINDOW_7D_S
-    by_bucket: Dict[str, List[Tuple[float, float, str]]] = {}
+    by_bucket: Dict[str, List[Tuple[Optional[float], float, str, str]]] = {}
     for row in rows:
         if not isinstance(row, Mapping):
             continue
         row_model = str(row.get("model") or "")
-        row_ts = _parse_iso_ts(row.get("ts"), ts_now)
-        if row_ts < cutoff or row_ts > ts_now + 60.0:
-            continue
+        row_ts = _parse_iso_ts(row.get("ts"))
+        eff_ts: Optional[float] = None
+        if row_ts is not None:
+            if row_ts < cutoff or row_ts > ts_now + 3600.0:
+                continue
+            eff_ts = min(row_ts, ts_now)
+        fresh = int(row.get("fresh") or row.get("fresh_tokens") or 0)
+        cache_read = int(row.get("cache_read") or row.get("cache_read_tokens") or 0)
+        cache_write = int(row.get("cache_write") or row.get("cache_write_tokens") or 0)
+        output = int(row.get("output") or row.get("output_tokens") or 0)
         wqu = compute_wqu(
-            int(row.get("fresh") or row.get("fresh_tokens") or 0),
-            int(row.get("cache_read") or row.get("cache_read_tokens") or 0),
-            int(row.get("cache_write") or row.get("cache_write_tokens") or 0),
-            int(row.get("output") or row.get("output_tokens") or 0),
+            fresh,
+            cache_read,
+            cache_write,
+            output,
             model=row_model,
             provider=provider,
         )
         if wqu <= 0:
             continue
+        fp = f"{row.get('turn_index', '')}:{row_model}:{fresh}:{cache_read}:{cache_write}:{output}"
         bkey = _bucket_key(normalize_provider(provider, row_model), account_fp)
-        by_bucket.setdefault(bkey, []).append((row_ts, wqu, row_model))
+        by_bucket.setdefault(bkey, []).append((eff_ts, wqu, row_model, fp))
     if not by_bucket:
         return 0
     sid_key = str(session_id or "default")[:96]
@@ -406,30 +430,65 @@ def record_turns_batch(
             watermarks = bucket.get("transcript_watermarks")
             if not isinstance(watermarks, dict):
                 watermarks = {}
-            try:
-                prev_wm = float(watermarks.get(sid_key) or 0.0)
-            except (TypeError, ValueError):
-                prev_wm = 0.0
-            new_wm = prev_wm
+            raw_wm = watermarks.get(sid_key)
+            if isinstance(raw_wm, dict):
+                prev_ts = _wm_ts_of(raw_wm)
+                at_ts_fps = [str(x) for x in (raw_wm.get("at_ts_fps") or []) if x][-64:]
+                no_ts_fps = [str(x) for x in (raw_wm.get("no_ts_fps") or []) if x][-64:]
+            else:
+                prev_ts = _wm_ts_of(raw_wm)
+                at_ts_fps = []
+                no_ts_fps = []
             events = _prune_events(bucket.get("events") or [], ts_now)
             last_model = str(bucket.get("last_model") or "")
-            for row_ts, wqu, row_model in sorted(items, key=lambda x: x[0]):
-                if row_ts <= prev_wm:
+            dirty = False
+            had_no_ts_added = False
+            ordered_items = sorted(items, key=lambda x: (x[0] is None, x[0] if x[0] is not None else 0.0))
+            for eff_ts, wqu, row_model, fp in ordered_items:
+                if eff_ts is None:
+                    if fp in no_ts_fps:
+                        continue
+                    events.append([ts_now, wqu])
+                    no_ts_fps.append(fp)
+                    if len(no_ts_fps) > 64:
+                        no_ts_fps = no_ts_fps[-64:]
+                    had_no_ts_added = True
+                    dirty = True
+                elif eff_ts < prev_ts:
                     continue
-                events.append([row_ts, wqu])
-                new_wm = max(new_wm, row_ts)
+                elif eff_ts == prev_ts:
+                    if fp in at_ts_fps:
+                        continue
+                    events.append([eff_ts, wqu])
+                    at_ts_fps.append(fp)
+                    if len(at_ts_fps) > 64:
+                        at_ts_fps = at_ts_fps[-64:]
+                    dirty = True
+                else:
+                    events.append([eff_ts, wqu])
+                    prev_ts = eff_ts
+                    at_ts_fps = [fp]
+                    dirty = True
                 if row_model:
                     last_model = row_model
                 added += 1
-            if new_wm > prev_wm:
-                watermarks[sid_key] = new_wm
+            if dirty:
+                watermarks[sid_key] = {
+                    "ts": prev_ts,
+                    "at_ts_fps": at_ts_fps[-64:],
+                    "no_ts_fps": no_ts_fps[-64:],
+                }
                 if len(watermarks) > 64:
-                    ordered = sorted(watermarks.items(), key=lambda kv: float(kv[1] or 0.0), reverse=True)
+                    ordered = sorted(watermarks.items(), key=lambda kv: _wm_ts_of(kv[1]), reverse=True)
                     watermarks = dict(ordered[:64])
                 bucket["transcript_watermarks"] = watermarks
             bucket["events"] = _prune_events(events, ts_now)
             bucket["last_model"] = last_model
-            bucket["last_seen"] = max(float(bucket.get("last_seen") or 0.0), new_wm)
+            bucket["last_seen"] = max(
+                float(bucket.get("last_seen") or 0.0),
+                prev_ts,
+                ts_now if had_no_ts_added else 0.0,
+            )
         return added
 
     added_total = int(_with_state_lock(True, _mutate) or 0)
@@ -523,7 +582,7 @@ def record_rate_limit_signal(
 
     res = _with_state_lock(True, _mutate)
     with _MEM_LOCK:
-        for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p")]:
+        for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p") or k.startswith("auto:")]:
             _CACHED_DECISION.pop(_k, None)
     return res
 
@@ -567,7 +626,7 @@ def set_budget(
 
     res = _with_state_lock(True, _mutate)
     with _MEM_LOCK:
-        for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p")]:
+        for _k in [k for k in _CACHED_DECISION if k == bkey or k.startswith(bkey + ":p") or k.startswith("auto:")]:
             _CACHED_DECISION.pop(_k, None)
     return {"bucket": bkey, "override": res}
 
@@ -602,6 +661,106 @@ def _window_time_remaining(events: List[List[Any]], now: float, window_s: float)
     if oldest_in_win is None:
         return window_s
     return max(60.0, (oldest_in_win + window_s) - now)
+
+
+def _evaluate_bucket_from_state(
+    state: Dict[str, Any],
+    norm_p: str,
+    model: str,
+    account_fp: str,
+    par: int,
+    ts: float,
+) -> AutopilotDecision:
+    bkey = _bucket_key(norm_p, account_fp)
+    bucket = (state.get("buckets") or {}).get(bkey) or {}
+    ov = (state.get("overrides") or {}).get(bkey) or {}
+    events = _prune_events(bucket.get("events") or [], ts)
+    plan = str(ov.get("plan") or infer_plan(norm_p, model))
+    if plan == "auto" or plan not in PLAN_PRESETS:
+        plan = infer_plan(norm_p, model)
+    preset_5h, preset_7d = PLAN_PRESETS.get(plan, PLAN_PRESETS["custom"])
+    _ov_b5 = ov.get("budget_5h_wqu")
+    _ov_b7 = ov.get("budget_7d_wqu")
+    _cal_b5 = bucket.get("calibrated_5h_wqu")
+    _cal_b7 = bucket.get("calibrated_7d_wqu")
+    calibrated = bool(_cal_b5 or _cal_b7)
+    b5 = float(_ov_b5 if _ov_b5 is not None else (_cal_b5 if _cal_b5 is not None else preset_5h))
+    b7 = float(_ov_b7 if _ov_b7 is not None else (_cal_b7 if _cal_b7 is not None else preset_7d))
+    b5 = max(1.0, b5)
+    b7 = max(1.0, b7)
+
+    used_5h = sum(w for t, w in events if t >= ts - WINDOW_5H_S)
+    used_7d = sum(w for t, w in events if t >= ts - WINDOW_7D_S)
+    u5 = used_5h / b5
+    u7 = used_7d / b7
+
+    # EWMA-like blended short (15m) and medium (60m) burn rate in WQU/sec.
+    burn_15m = sum(w for t, w in events if t >= ts - EWMA_SHORT_S) / EWMA_SHORT_S
+    burn_60m = sum(w for t, w in events if t >= ts - EWMA_LONG_S) / EWMA_LONG_S
+    burn_7d = used_7d / WINDOW_7D_S
+    eff_burn_5h = max(burn_15m * 0.65 + burn_60m * 0.35, 0.0)
+    eff_burn_7d = max(burn_60m * 0.35 + burn_7d * 0.65, 0.0)
+    if par > 1:
+        # Parallel windows accelerate consumption pressure proportionally.
+        par_factor = min(3.0, 1.0 + 0.25 * (par - 1))
+        eff_burn_5h *= par_factor
+
+    t_rem_5h = _window_time_remaining(events, ts, WINDOW_5H_S)
+    t_rem_7d = _window_time_remaining(events, ts, WINDOW_7D_S)
+    r_safe_5h = max(1e-6, (b5 - used_5h) / t_rem_5h) if used_5h < b5 else 1e-6
+    r_safe_7d = max(1e-6, (b7 - used_7d) / t_rem_7d) if used_7d < b7 else 1e-6
+
+    p5 = (eff_burn_5h / r_safe_5h) if eff_burn_5h > 0 else 0.0
+    p7 = (eff_burn_7d / r_safe_7d) if eff_burn_7d > 0 else 0.0
+    pressure = max(p5, p7, u5, u7)
+
+    # Gear selection (Reserve Shield keeps final 10% intact when >15m left in window).
+    if (u5 >= 0.90 and t_rem_5h > RESERVE_SHIELD_MIN_REMAINING_S) or (u7 >= 0.90 and t_rem_7d > RESERVE_SHIELD_MIN_REMAINING_S):
+        gear = 3
+    elif pressure >= 0.90 or u5 >= 0.75 or u7 >= 0.75:
+        gear = 2
+    elif pressure >= 0.65 or u5 >= 0.50 or u7 >= 0.50:
+        gear = 1
+    else:
+        gear = 0
+
+    import datetime as _dt
+    peak_active = norm_p == "zai" and is_zai_peak_hour(_dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc))
+    if peak_active and u5 >= 0.35 and gear < 3:
+        gear += 1
+
+    eta_5h_h = round((max(0.0, b5 - used_5h) / eff_burn_5h) / 3600.0, 2) if eff_burn_5h > 0 else None
+    eta_7d_d = round((max(0.0, b7 - used_7d) / eff_burn_7d) / 86400.0, 2) if eff_burn_7d > 0 else None
+
+    pol = _GEAR_POLICY[gear]
+    return AutopilotDecision(
+        enabled=True,
+        provider=norm_p,
+        account_key=bkey,
+        plan=plan,
+        gear=gear,
+        gear_name=pol["name"],
+        pressure=round(pressure, 3),
+        util_5h=round(u5, 4),
+        util_7d=round(u7, 4),
+        used_5h_wqu=round(used_5h, 2),
+        budget_5h_wqu=round(b5, 2),
+        used_7d_wqu=round(used_7d, 2),
+        budget_7d_wqu=round(b7, 2),
+        eta_5h_hours=eta_5h_h,
+        eta_7d_days=eta_7d_d,
+        epoch_ceiling=int(pol["epoch_ceiling"]),
+        mcp_response_budget_bytes=int(pol["mcp_response_budget_bytes"]),
+        thinking_cap_tokens=pol["thinking_cap_tokens"],
+        effort_cap=pol["effort_cap"],
+        offload_policy=str(pol["offload_policy"]),
+        max_parallel_subagents=int(pol["max_parallel_subagents"]),
+        handoff_threshold_tokens=int(pol["handoff_threshold_tokens"]),
+        calibrated=calibrated,
+        peak_active=peak_active,
+        parallel_sessions=par,
+        hud_line=_format_hud(u5, u7, eta_5h_h, eta_7d_d, gear),
+    )
 
 
 def evaluate_autopilot(
@@ -646,126 +805,39 @@ def evaluate_autopilot(
             hud_line="Quota Autopilot: OFF",
         )
 
+    def _read_all_state(state: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "buckets": dict(state.get("buckets") or {}),
+            "overrides": dict(state.get("overrides") or {}),
+        }
+
+    snapshot = _with_state_lock(False, _read_all_state) or {"buckets": {}, "overrides": {}}
     if is_auto_bucket:
-        def _active_buckets(state: Dict[str, Any]) -> List[Tuple[str, str]]:
-            cutoff_5h = ts - WINDOW_5H_S
-            found: List[Tuple[str, str]] = []
-            for k, b in (state.get("buckets") or {}).items():
-                if not isinstance(b, dict):
-                    continue
-                evs = _prune_events(b.get("events") or [], ts)
-                if any(t >= cutoff_5h for t, _w in evs):
-                    p_part, _, a_part = k.partition(":")
-                    found.append((p_part, a_part or "default"))
-            return found
+        cutoff_5h = ts - WINDOW_5H_S
+        best: Optional[AutopilotDecision] = None
+        for k, b in snapshot["buckets"].items():
+            if not isinstance(b, dict):
+                continue
+            p_part, _, a_part = k.partition(":")
+            if not p_part.strip():
+                continue
+            evs = _prune_events(b.get("events") or [], ts)
+            if not any(t >= cutoff_5h for t, _w in evs):
+                continue
+            cand = _evaluate_bucket_from_state(
+                snapshot, normalize_provider(p_part, ""), "", a_part or "default", par, ts,
+            )
+            if best is None or (cand.gear, max(cand.util_5h, cand.util_7d)) > (best.gear, max(best.util_5h, best.util_7d)):
+                best = cand
+        if best is not None:
+            if use_cache and now is None:
+                with _MEM_LOCK:
+                    if len(_CACHED_DECISION) >= 256:
+                        _CACHED_DECISION.clear()
+                    _CACHED_DECISION[_ck] = (ts, best)
+            return best
 
-        active = _with_state_lock(False, _active_buckets) or []
-        if active:
-            best: Optional[AutopilotDecision] = None
-            for p_part, a_part in active:
-                cand = evaluate_autopilot(
-                    p_part, "", account_fp=a_part, parallel_sessions=par, now=ts, use_cache=False,
-                )
-                if best is None or (cand.gear, max(cand.util_5h, cand.util_7d)) > (best.gear, max(best.util_5h, best.util_7d)):
-                    best = cand
-            if best is not None:
-                if use_cache and now is None:
-                    with _MEM_LOCK:
-                        if len(_CACHED_DECISION) >= 256:
-                            _CACHED_DECISION.clear()
-                        _CACHED_DECISION[_ck] = (ts, best)
-                return best
-
-    def _read(state: Dict[str, Any]) -> Tuple[List[List[Any]], Dict[str, Any], Dict[str, Any]]:
-        bucket = state["buckets"].get(bkey) or {}
-        ov = state["overrides"].get(bkey) or {}
-        return _prune_events(bucket.get("events") or [], ts), dict(bucket), dict(ov)
-
-    events, bucket, ov = _with_state_lock(False, _read)
-    plan = str(ov.get("plan") or infer_plan(norm_p, model))
-    if plan == "auto" or plan not in PLAN_PRESETS:
-        plan = infer_plan(norm_p, model)
-    preset_5h, preset_7d = PLAN_PRESETS.get(plan, PLAN_PRESETS["custom"])
-    calibrated = bool(bucket.get("calibrated_5h_wqu") or bucket.get("calibrated_7d_wqu"))
-    _has_explicit_plan = bool(ov.get("plan") and ov.get("plan") in PLAN_PRESETS and ov.get("plan") != "auto")
-    b5 = float(ov.get("budget_5h_wqu") or (preset_5h if _has_explicit_plan else (bucket.get("calibrated_5h_wqu") or preset_5h)))
-    b7 = float(ov.get("budget_7d_wqu") or (preset_7d if _has_explicit_plan else (bucket.get("calibrated_7d_wqu") or preset_7d)))
-    b5 = max(1.0, b5)
-    b7 = max(1.0, b7)
-
-    used_5h = sum(w for t, w in events if t >= ts - WINDOW_5H_S)
-    used_7d = sum(w for t, w in events if t >= ts - WINDOW_7D_S)
-    u5 = used_5h / b5
-    u7 = used_7d / b7
-
-    # EWMA-like blended short (15m) and medium (60m) burn rate in WQU/sec.
-    burn_15m = sum(w for t, w in events if t >= ts - EWMA_SHORT_S) / EWMA_SHORT_S
-    burn_60m = sum(w for t, w in events if t >= ts - EWMA_LONG_S) / EWMA_LONG_S
-    burn_7d = used_7d / WINDOW_7D_S
-    eff_burn_5h = max(burn_15m * 0.65 + burn_60m * 0.35, 0.0)
-    eff_burn_7d = max(burn_60m * 0.35 + burn_7d * 0.65, 0.0)
-    par = max(1, int(parallel_sessions or 1))
-    if par > 1:
-        # Parallel windows accelerate consumption pressure proportionally.
-        par_factor = min(3.0, 1.0 + 0.25 * (par - 1))
-        eff_burn_5h *= par_factor
-
-    t_rem_5h = _window_time_remaining(events, ts, WINDOW_5H_S)
-    t_rem_7d = _window_time_remaining(events, ts, WINDOW_7D_S)
-    r_safe_5h = max(1e-6, (b5 - used_5h) / t_rem_5h) if used_5h < b5 else 1e-6
-    r_safe_7d = max(1e-6, (b7 - used_7d) / t_rem_7d) if used_7d < b7 else 1e-6
-
-    p5 = (eff_burn_5h / r_safe_5h) if eff_burn_5h > 0 else 0.0
-    p7 = (eff_burn_7d / r_safe_7d) if eff_burn_7d > 0 else 0.0
-    pressure = max(p5, p7, u5, u7)
-
-    # Gear selection (Reserve Shield keeps final 10% intact when >15m left in window).
-    if (u5 >= 0.90 and t_rem_5h > RESERVE_SHIELD_MIN_REMAINING_S) or (u7 >= 0.90 and t_rem_7d > RESERVE_SHIELD_MIN_REMAINING_S):
-        gear = 3
-    elif pressure >= 0.90 or u5 >= 0.75 or u7 >= 0.75:
-        gear = 2
-    elif pressure >= 0.65 or u5 >= 0.50 or u7 >= 0.50:
-        gear = 1
-    else:
-        gear = 0
-
-    import datetime as _dt
-    peak_active = norm_p == "zai" and is_zai_peak_hour(_dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc))
-    if peak_active and u5 >= 0.35 and gear < 3:
-        gear += 1
-
-    eta_5h_h = round((max(0.0, b5 - used_5h) / eff_burn_5h) / 3600.0, 2) if eff_burn_5h > 0 else None
-    eta_7d_d = round((max(0.0, b7 - used_7d) / eff_burn_7d) / 86400.0, 2) if eff_burn_7d > 0 else None
-
-    pol = _GEAR_POLICY[gear]
-    decision = AutopilotDecision(
-        enabled=True,
-        provider=norm_p,
-        account_key=bkey,
-        plan=plan,
-        gear=gear,
-        gear_name=pol["name"],
-        pressure=round(pressure, 3),
-        util_5h=round(u5, 4),
-        util_7d=round(u7, 4),
-        used_5h_wqu=round(used_5h, 2),
-        budget_5h_wqu=round(b5, 2),
-        used_7d_wqu=round(used_7d, 2),
-        budget_7d_wqu=round(b7, 2),
-        eta_5h_hours=eta_5h_h,
-        eta_7d_days=eta_7d_d,
-        epoch_ceiling=int(pol["epoch_ceiling"]),
-        mcp_response_budget_bytes=int(pol["mcp_response_budget_bytes"]),
-        thinking_cap_tokens=pol["thinking_cap_tokens"],
-        effort_cap=pol["effort_cap"],
-        offload_policy=str(pol["offload_policy"]),
-        max_parallel_subagents=int(pol["max_parallel_subagents"]),
-        handoff_threshold_tokens=int(pol["handoff_threshold_tokens"]),
-        calibrated=calibrated,
-        peak_active=peak_active,
-        parallel_sessions=par,
-        hud_line=_format_hud(u5, u7, eta_5h_h, eta_7d_d, gear),
-    )
+    decision = _evaluate_bucket_from_state(snapshot, norm_p, model, account_fp, par, ts)
     if use_cache and now is None:
         with _MEM_LOCK:
             if len(_CACHED_DECISION) >= 256:

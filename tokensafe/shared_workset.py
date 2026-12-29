@@ -14,19 +14,33 @@ import json
 import os
 import threading
 import time
+import weakref
 from typing import Any, Dict, List, Optional
 
+
+class _WeakLock:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+    def __enter__(self) -> threading.Lock:
+        self.lock.acquire()
+        return self.lock
+
+    def __exit__(self, *exc: Any) -> None:
+        self.lock.release()
+
+
 _WS_LOCKS_GUARD = threading.Lock()
-_WS_LOCKS: Dict[str, threading.Lock] = {}
+_WS_LOCKS: "weakref.WeakValueDictionary[str, _WeakLock]" = weakref.WeakValueDictionary()
 
 
-def _ws_lock_for(path: str) -> threading.Lock:
+def _ws_lock_for(path: str) -> _WeakLock:
     with _WS_LOCKS_GUARD:
         lk = _WS_LOCKS.get(path)
         if lk is None:
-            if len(_WS_LOCKS) >= 256:
-                _WS_LOCKS.clear()
-            lk = threading.Lock()
+            lk = _WeakLock()
             _WS_LOCKS[path] = lk
         return lk
 
