@@ -79,10 +79,11 @@ class MiddlewarePinTest(unittest.TestCase):
     """
 
     def test_every_pin_is_a_sha256(self):
-        self.assertEqual(set(auto_inject._MIDDLEWARE), {"spring", "php"})
-        for kind, (rel_source, filename, expected) in auto_inject._MIDDLEWARE.items():
-            self.assertEqual(os.path.basename(rel_source), filename, kind)
-            self.assertRegex(expected, r"^[0-9a-f]{64}$", kind)
+        for group_name, mapping in (("sidecar", auto_inject._SIDECARS), ("middleware", auto_inject._MIDDLEWARE)):
+            self.assertEqual(set(mapping), {"spring", "php"}, group_name)
+            for kind, (rel_source, filename, expected) in mapping.items():
+                self.assertEqual(os.path.basename(rel_source), filename, f"{group_name}/{kind}")
+                self.assertRegex(expected, r"^[0-9a-f]{64}$", f"{group_name}/{kind}")
 
     def test_pins_match_the_checkout_at_the_release_tag(self):
         backend = os.path.abspath(
@@ -107,12 +108,13 @@ class MiddlewarePinTest(unittest.TestCase):
         if BACKEND_RELEASE_TAG not in tags:
             label = ", ".join(sorted(tags)) or "no tag"
             self.skipTest(f"backend checkout is at {label}, not {BACKEND_RELEASE_TAG}")
-        for kind, (rel_source, _, expected) in auto_inject._MIDDLEWARE.items():
-            path = os.path.join(backend, rel_source)
-            self.assertTrue(os.path.isfile(path), f"{kind}: {rel_source} is missing")
-            with open(path, "rb") as handle:
-                actual = hashlib.sha256(handle.read()).hexdigest()
-            self.assertEqual(actual, expected, f"{kind}: pin does not match {BACKEND_RELEASE_TAG}")
+        for group_name, mapping in (("sidecar", auto_inject._SIDECARS), ("middleware", auto_inject._MIDDLEWARE)):
+            for kind, (rel_source, _, expected) in mapping.items():
+                path = os.path.join(backend, rel_source)
+                self.assertTrue(os.path.isfile(path), f"{group_name}/{kind}: {rel_source} is missing")
+                with open(path, "rb") as handle:
+                    actual = hashlib.sha256(handle.read()).hexdigest()
+                self.assertEqual(actual, expected, f"{group_name}/{kind}: pin does not match {BACKEND_RELEASE_TAG}")
 
 
 if __name__ == "__main__":
