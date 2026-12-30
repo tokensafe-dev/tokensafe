@@ -860,13 +860,18 @@ def record_review_run(
                 measurement=measurement,
             )
 
+        empty_dry_run = (
+            mode == "dry_run"
+            and orig == 0
+            and str(diff_hash or "") == "e3b0c44298fc1c14"
+        )
         _emit("REVIEW_GATE_RUN", entry)
-        if tier == "tier_0" and gate_passed:
+        if tier == "tier_0" and gate_passed and not empty_dry_run:
             _emit(
                 "REVIEW_TIER_0_ELIGIBLE",
                 {**entry, "estimated_minutes_saved": _EST_MINUTES_BY_TIER.get("tier_0", 15)},
             )
-        if str(source).startswith("hook_"):
+        if str(source).startswith("hook_") and not empty_dry_run:
             _emit("REVIEW_AGENT_LOOPBACK", {**entry, "agent": str(source)[5:]})
     except Exception as _ts_exc:
         _ts_record_swallowed('review_policy', _ts_exc)

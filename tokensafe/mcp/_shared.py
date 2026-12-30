@@ -1095,16 +1095,32 @@ def _input_error(
 
 def _apply_edit_miss_kind(error: str) -> str:
     """Class of one failed apply_edits hunk, for the meter."""
+    low = (error or "").lower()
     if "whitespace_only" in error:
         return "whitespace_only"
     if "content_differs" in error:
         return "content_differs"
     if "occurs" in error or "places" in error:
         return "ambiguous"
-    if "not found" in error:
+    if "received null" in low or "arrived as a string" in low or "not a valid dictionary" in low:
+        return "json_parse"
+    if "conflict_detected" in low:
+        return "conflict"
+    if "output guard" in low or "re-emits ~" in low:
+        return "overwrite_guard"
+    if "security guard" in low:
+        return "security_guard"
+    if "already exists" in low:
+        return "exists"
+    if "must specify either" in low or "needs 'replacement'" in low or "must be a string or an array" in low:
+        return "bad_schema"
+    if "out of range" in low or "exceeds file length" in low or "invalid line" in low:
+        return "bad_range"
+    if "does not exist" in low or "no such file" in low:
+        return "missing_file"
+    if "not found" in low:
         return "not_found"
     return "other"
-
 
 def _dict_error(message: str) -> dict:
     """An error of run_helper(action='dict') that does not point at a raw read.
@@ -1501,17 +1517,32 @@ def _slice_dedup_response(path: str, start: Any, end: Any) -> Optional[str]:
     """A pointer (or just the uncovered remainder) for an overlapping slice.
 
     An agent can read one 1,700-line file as 17 overlapping windows; each one
-    looks like new work. Above 80% coverage the response names the delivered
-    ranges and returns only the gaps; an exact duplicate is a pure pointer.
+    looks like new work. Above 80% coverage (or >=35% and >=15 lines under
+    Quota Autopilot Gear >= 1) the response names the delivered ranges and
+    returns only the gaps; an exact duplicate is a pure pointer.
     `force_full=true` bypasses this, so recovering from compaction stays possible.
     """
+    if start is None and end is not None:
+        start = 1
+    if start is None or end is None:
+        return None
     # Read deduplication must only reuse slices delivered to THIS conversation,
     # never global FileState ranges recorded by another session.
     covered, requested = fget("_slice_coverage", _slice_coverage)(path, start, end, include_global=False)
     if not covered or not requested:
         return None
     covered_lines = sum(hi - lo + 1 for lo, hi in covered)
-    if covered_lines < requested * 0.8:
+    min_ratio = 0.8
+    min_lines = 1
+    try:
+        from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+        _qa = _qa_eval()
+        if _qa.enabled and _qa.gear >= 1:
+            min_ratio = 0.35
+            min_lines = 15
+    except Exception:
+        pass
+    if covered_lines < requested * min_ratio or covered_lines < min_lines:
         return None
     name = fget("os", os).path.basename(path)
     ranges = ", ".join(f"{lo}-{hi}" for lo, hi in covered)

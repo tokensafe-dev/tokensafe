@@ -596,20 +596,21 @@ def consume_digest(
     marker = take_pending(session_id)
     path = str((marker or {}).get("transcript_path") or transcript_path or "")
     cp_step = _latest_checkpoint_step(path) if path else None
-    if marker is None:
-        if cp_step is None or not session_id:
+    if (marker is None or marker.get("reason") == "context_drop"):
+        if marker is None and (cp_step is None or not session_id):
             return None
-        try:
-            from tokensafe.metrics import MetricsTracker
-            last_rec = MetricsTracker().get_last_event(session_id, "COMPACTION_RECOVERY")
-            last_details = (last_rec or {}).get("details") if isinstance(last_rec, dict) else {}
-            if isinstance(last_details, str):
-                last_details = json.loads(last_details)
-            prev_step = (last_details or {}).get("boundary_step")
-            if prev_step is not None and int(prev_step) >= int(cp_step):
-                return None
-        except Exception as _ts_exc:
-            _ts_record_swallowed('compaction_recovery', _ts_exc)
+        if cp_step is not None and session_id:
+            try:
+                from tokensafe.metrics import MetricsTracker
+                last_rec = MetricsTracker().get_last_event(session_id, "COMPACTION_RECOVERY")
+                last_details = (last_rec or {}).get("details") if isinstance(last_rec, dict) else {}
+                if isinstance(last_details, str):
+                    last_details = json.loads(last_details)
+                prev_step = (last_details or {}).get("boundary_step")
+                if prev_step is not None and int(prev_step) >= int(cp_step):
+                    return None
+            except Exception as _ts_exc:
+                _ts_record_swallowed('compaction_recovery', _ts_exc)
     if not path:
         return None
     root = str(cwd or (marker or {}).get("cwd") or "")
