@@ -11,7 +11,8 @@ surfaces that in one line instead of guesswork.
 import json
 import os
 import re
-from typing import Optional
+import shlex
+from typing import Optional, Tuple
 
 _NUM_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
@@ -39,10 +40,10 @@ def _package_version(path: str) -> str:
     return str(data.get("version") or "")
 
 
-def checkout_version(root: str) -> str:
-    """Version of the TokenSafe checkout directly under `root`, or ""."""
+def checkout_info(root: str) -> Tuple[str, str]:
+    """(version, checkout_dir) of the TokenSafe checkout under `root`, or ("", "")."""
     if not root:
-        return ""
+        return "", ""
     for candidate in (
         os.path.join(root, "package.json"),
         os.path.join(root, "tokensafe", "package.json"),
@@ -50,8 +51,13 @@ def checkout_version(root: str) -> str:
         if os.path.isfile(candidate):
             version = _package_version(candidate)
             if version:
-                return version
-    return ""
+                return version, os.path.dirname(candidate)
+    return "", ""
+
+
+def checkout_version(root: str) -> str:
+    """Version of the TokenSafe checkout directly under `root`, or ""."""
+    return checkout_info(root)[0]
 
 
 def notice(serving_version: str, root: str) -> Optional[str]:
@@ -59,12 +65,16 @@ def notice(serving_version: str, root: str) -> Optional[str]:
     serving = parse_version(serving_version)
     if not serving or not root:
         return None
-    checkout = checkout_version(root)
+    checkout, checkout_dir = checkout_info(root)
     local = parse_version(checkout)
     if not local or local <= serving:
         return None
+    quoted_dir = (
+        f'"{checkout_dir}"' if (" " in checkout_dir and os.name == "nt")
+        else (shlex.quote(checkout_dir) if os.name != "nt" else checkout_dir)
+    )
     return (
         f"the serving TokenSafe engine is v{serving_version}, but this workspace holds a "
         f"v{checkout} checkout; the checkout's fixes are not active until the host restarts "
-        f"with it installed (`npm i -g .` in the checkout, then restart the host)"
+        f"with it installed (`cd {quoted_dir} && npm i -g .`, then restart the host)"
     )

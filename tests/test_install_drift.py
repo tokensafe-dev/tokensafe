@@ -56,7 +56,18 @@ class TestNotice(unittest.TestCase):
         self.assertTrue(line)
         self.assertIn("v5.16.19", line)
         self.assertIn("v5.17.1", line)
+        self.assertIn(f"cd {root} && npm i -g .", line)
         self.assertIn("restart", line)
+
+    def test_warns_with_nested_checkout_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            nested = os.path.join(root, "tokensafe")
+            os.makedirs(nested)
+            with open(os.path.join(nested, "package.json"), "w", encoding="utf-8") as handle:
+                json.dump({"name": "tokensafe", "version": "5.17.1"}, handle)
+            line = notice("5.16.19", root)
+            self.assertTrue(line)
+            self.assertIn(f"cd {nested} && npm i -g .", line)
 
     def test_silent_without_a_checkout_or_version(self):
         self.assertIsNone(notice("5.16.19", ""))
