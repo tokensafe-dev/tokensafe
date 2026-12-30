@@ -655,7 +655,7 @@ class TelemetrySync:
             current_last_id = last_id
             headers = {
                 "Content-Type": "application/json",
-                "User-Agent": "TokenSafe-Sync/6.0.5"
+                "User-Agent": "TokenSafe-Sync/6.0.6"
             }
             if active_key:
                 headers["Authorization"] = f"Bearer {active_key}"
