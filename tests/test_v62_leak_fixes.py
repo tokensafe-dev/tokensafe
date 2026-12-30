@@ -216,7 +216,8 @@ class TestV62LeakFixes(unittest.TestCase):
         tracker = MetricsTracker()
         fake_g2 = MagicMock(enabled=True, gear=2)
         with patch.dict(os.environ, {"TOKENSAFE_COMPACT_RAW_SLICE": ""}, clear=False), \
-             patch("tokensafe.quota_autopilot.evaluate_autopilot", return_value=fake_g2):
+             patch("tokensafe.quota_autopilot.evaluate_autopilot", return_value=fake_g2), \
+             patch.object(read_tools, "_raw_slice_symbol_hint", return_value=""):
             res = read_tools.handle_smart_read_file(
                 "smart_read_file", {"path": path, "start_line": 1, "end_line": 50}, tracker, {}, False
             )
