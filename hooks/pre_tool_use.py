@@ -107,7 +107,9 @@ def _image_read_policy(path: str, session_id: str = "") -> tuple:
                 state[hashes_key] = hashes
             state[key] = count + 1
             if len(state) > 500:
+                saved_meta = {k: state[k] for k in (total_key, hashes_key) if k in state}
                 state = dict(list(state.items())[-500:])
+                state.update(saved_meta)
             write_text_atomic(state_path, json.dumps(state), fsync=False)
             if dup_name:
                 return 384, dup_name
@@ -251,11 +253,41 @@ def _handle(payload: dict) -> dict:
                     for item in node:
                         _walk(item)
 
-            _walk(args)
-            raw_path = str(args.get("Path") or args.get("path") or "")
-            sec = guard_file_content(raw_path, "\n".join(chunks), "antigravity", conversation_id)
-            if sec["decision"] == "deny":
-                return {"decision": "deny", "reason": sec["reason"]}
+            per_file_entries: list[tuple[str, str]] = []
+            raw_edits = args.get("edits")
+            if isinstance(raw_edits, list):
+                for entry in raw_edits:
+                    if not isinstance(entry, dict):
+                        continue
+                    ep = str(entry.get("path") or entry.get("Path") or entry.get("file_path") or entry.get("FilePath") or "")
+                    if not ep:
+                        continue
+                    echunks: list[str] = []
+                    def _walk_entry(node, out):
+                        if isinstance(node, dict):
+                            for k, v in node.items():
+                                if k.lower() in ("replacement", "new_string", "new_str",
+                                                 "content", "file_text", "replacementtext"):
+                                    if isinstance(v, str):
+                                        out.append(v)
+                                else:
+                                    _walk_entry(v, out)
+                        elif isinstance(node, list):
+                            for item in node:
+                                _walk_entry(item, out)
+                    _walk_entry(entry, echunks)
+                    per_file_entries.append((ep, "\n".join(echunks)))
+            if per_file_entries:
+                for ep, etxt in per_file_entries:
+                    sec = guard_file_content(ep, etxt, "antigravity", conversation_id)
+                    if sec["decision"] == "deny":
+                        return {"decision": "deny", "reason": sec["reason"]}
+            else:
+                _walk(args)
+                raw_path = str(args.get("Path") or args.get("path") or "")
+                sec = guard_file_content(raw_path, "\n".join(chunks), "antigravity", conversation_id)
+                if sec["decision"] == "deny":
+                    return {"decision": "deny", "reason": sec["reason"]}
         except Exception:
             pass
         batch = multi_edit_verdict(tool_name, args, workspace=hook_cwd,

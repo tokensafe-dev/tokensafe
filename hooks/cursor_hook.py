@@ -193,7 +193,7 @@ def main():
         if not isinstance(payload, dict):
             payload = {}
     except Exception:
-        print(json.dumps({}))
+        print(json.dumps(_allow("")))
         return
     event = ""
     try:

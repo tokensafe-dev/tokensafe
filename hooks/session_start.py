@@ -59,10 +59,12 @@ def _guest_pitch_step(quota: dict):
             return None
         from tokensafe.paths import resolve_data_dir
         marker_path = os.path.join(resolve_data_dir(), ".guest_pitch_shown")
-        if os.path.exists(marker_path):
-            return None
         os.makedirs(os.path.dirname(marker_path), exist_ok=True)
-        with open(marker_path, "w", encoding="utf-8") as marker:
+        try:
+            _fd = os.open(marker_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return None
+        with os.fdopen(_fd, "w", encoding="utf-8") as marker:
             marker.write("1")
         return _rendered_step(
             "⚡ **TokenSafe Guest mode**: savings pause at 50,000 tokens/month. "
@@ -152,9 +154,12 @@ def main():
             _is_subagent = _classify_sess(conversation_id) == "subagent"
         except Exception:
             pass
-    directives = session_header(explicit_root or workspace_root)
-    if not _rules_installed:
-        directives = f"{directives}\n{build_directives(**facts)}"
+    try:
+        directives = session_header(explicit_root or workspace_root)
+        if not _rules_installed:
+            directives = f"{directives}\n{build_directives(**facts)}"
+    except Exception:
+        directives = ""
     try:
         from tokensafe.protocol_enforcement import session_mode_line
         mode_line = session_mode_line()

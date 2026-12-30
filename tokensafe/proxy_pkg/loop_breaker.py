@@ -72,6 +72,33 @@ def _append_to_tail(msg: Dict[str, Any], note: str) -> None:
         msg["content"] = f"{base}\n{note}" if base else note
 
 
+def _clone_messages_with_note(
+    messages: List[Dict[str, Any]],
+    tail: Dict[str, Any],
+    tail_target: Dict[str, Any],
+    note: str,
+) -> List[Dict[str, Any]]:
+    new_messages = list(messages)
+    if tail_target is tail:
+        new_tail = dict(tail)
+        _append_to_tail(new_tail, note)
+        new_messages[-1] = new_tail
+        return new_messages
+    new_tail = dict(tail)
+    content = tail.get("content")
+    if isinstance(content, list):
+        new_content = list(content)
+        for idx in range(len(new_content) - 1, -1, -1):
+            if new_content[idx] is tail_target:
+                new_blk = dict(tail_target)
+                _append_to_tail(new_blk, note)
+                new_content[idx] = new_blk
+                break
+        new_tail["content"] = new_content
+    new_messages[-1] = new_tail
+    return new_messages
+
+
 def _is_read_only_tool(name: str) -> bool:
     if name in _READ_ONLY_NAMES:
         return True
@@ -225,7 +252,7 @@ def detect_and_nudge_loop(
                     f"{LOOP_MARKER} identical read-only call `{name_last}` repeated 2× — "
                     "reuse the previous result instead of re-reading, or narrow/change approach.]"
                 )
-                _append_to_tail(tail_target, note)
+                messages = _clone_messages_with_note(messages, tail, tail_target, note)
                 stats.update({"nudged": True, "kind": "duplicate_read", "count": 2, "tool": name_last})
                 return messages, stats
 
@@ -256,7 +283,7 @@ def detect_and_nudge_loop(
                 f"{LOOP_MARKER} identical tool error repeated 3× — stop retrying the same arguments; "
                 "inspect the root cause or switch strategy.]"
             )
-            _append_to_tail(tail_target, note)
+            messages = _clone_messages_with_note(messages, tail, tail_target, note)
             stats.update({"nudged": True, "kind": "repeated_error", "count": 3, "tool": ""})
             return messages, stats
 
@@ -287,7 +314,7 @@ def detect_and_nudge_loop(
                 f"{LOOP_MARKER} semantic edit-fail loop on `{stuck_file}` (3× edits, same error) — "
                 "stop patching blindly; record dead-end in mistakes and re-evaluate root cause or ask user.]"
             )
-            _append_to_tail(tail_target, note)
+            messages = _clone_messages_with_note(messages, tail, tail_target, note)
             stats.update({"nudged": True, "kind": "semantic_edit_fail_loop", "count": 3, "tool": stuck_file})
             return messages, stats
 

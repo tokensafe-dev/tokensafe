@@ -118,7 +118,10 @@ def _load_cache_locked() -> None:
             if not isinstance(k, str):
                 continue
             if isinstance(v, list) and len(v) == 2 and isinstance(v[1], str):
-                ts = float(v[0] or 0)
+                try:
+                    ts = float(v[0] or 0)
+                except (TypeError, ValueError):
+                    continue
                 if now - ts <= CACHE_TTL_S:
                     _CACHE[k] = (ts, v[1])
             elif isinstance(v, str):
@@ -136,12 +139,12 @@ def _persist_cache_locked(force: bool = False) -> None:
     now = time.time()
     if not force and (now - _LAST_PERSIST_TS) < 2.0:
         return
-    _LAST_PERSIST_TS = now
     try:
         path = _cache_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         payload = {"entries": {k: [ts, val] for k, (ts, val) in _CACHE.items()}}
         write_text_atomic(path, json.dumps(payload, ensure_ascii=False))
+        _LAST_PERSIST_TS = now
     except Exception as exc:
         _ts_record_swallowed("proxy_pkg.ingress_compactor", exc)
 
@@ -430,7 +433,8 @@ def compact_ingress_tool_results(
     min_c = _min_chars()
     call_map: Dict[str, Tuple[str, Dict[str, Any]]] = {}
 
-    for idx, msg in enumerate(messages):
+    orig_messages = messages
+    for idx, msg in enumerate(orig_messages):
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
@@ -446,7 +450,11 @@ def compact_ingress_tool_results(
             tool_name, tool_args = call_map.get(call_id, ("", {}))
             new_text = _compact_raw_result(raw_text, tool_name, tool_args, frozen_here, min_c, stats)
             if new_text is not None:
-                _set_result_text(msg, new_text)
+                msg_copy = dict(msg)
+                _set_result_text(msg_copy, new_text)
+                if messages is orig_messages:
+                    messages = list(messages)
+                messages[idx] = msg_copy
             continue
         if role == "user" and isinstance(msg.get("content"), list):
             content_list = msg["content"]
@@ -465,7 +473,11 @@ def compact_ingress_tool_results(
                     _set_result_text(nb, new_text)
                     new_blocks[bi] = nb
             if new_blocks is not None:
-                msg["content"] = new_blocks
+                msg_copy = dict(msg)
+                msg_copy["content"] = new_blocks
+                if messages is orig_messages:
+                    messages = list(messages)
+                messages[idx] = msg_copy
 
     if stats["compacted"] and record_metrics:
         try:

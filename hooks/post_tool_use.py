@@ -365,7 +365,10 @@ def main():
                     try:
                         from tokensafe.project_memory import ProjectMemory
                         hook_cwd = _payload_root(payload)
-                        eff_rc = int(exit_code) if exit_code is not None else (1 if is_failed else 0)
+                        try:
+                            eff_rc = int(exit_code) if exit_code is not None else (1 if is_failed else 0)
+                        except (TypeError, ValueError):
+                            eff_rc = 1 if is_failed else 0
                         ProjectMemory(hook_cwd).record_command(
                             cmd,
                             cwd=hook_cwd,

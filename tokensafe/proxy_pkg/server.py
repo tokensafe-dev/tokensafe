@@ -1926,7 +1926,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             _strip_anthropic_side_channels(payload)
                         fget("_ensure_stream_usage", _ensure_stream_usage)(payload, provider)
                         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
-                        if provider == "anthropic":
+                        if provider == "local":
+                            _slm_key = os.environ.get("TOKENSAFE_LOCAL_SLM_API_KEY", "").strip()
+                            if _slm_key:
+                                headers["Authorization"] = f"Bearer {_slm_key}"
+                        elif provider == "anthropic":
                             headers.update(_anthropic_upstream_headers(self.headers, auth_header, resolved_key))
                         elif auth_header:
                             headers["Authorization"] = auth_header
@@ -2165,18 +2169,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             ).encode("utf-8")
                         except Exception as _ts_exc:
                             _ts_record_swallowed('proxy_pkg.server', _ts_exc)
-                    elif client_anthropic and provider != "anthropic":
-                        try:
-                            raw_json = json.loads(resp_data.decode("utf-8"))
-                            resp_data = json.dumps(
-                                _translate_openai_json_to_anthropic(raw_json, str(payload.get("model") or "")),
-                                ensure_ascii=False,
-                            ).encode("utf-8")
-                        except Exception as _ts_exc:
-                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     if _mux_allowed_names:
-                        # Unwrap ts_tool_invoke BEFORE wire_guard & Responses translation so
-                        # security screening inspects the real tool call and Responses gets real names.
+                        # Unwrap ts_tool_invoke in OpenAI shape BEFORE wire_guard and
+                        # Anthropic/Responses translation so security screening inspects
+                        # the real tool call and translated clients receive real names.
                         try:
                             from tokensafe.proxy_pkg.tool_compressor import demultiplex_tool_calls
                             _raw_mux = json.loads(resp_data.decode("utf-8"))
@@ -2184,20 +2180,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 resp_data = json.dumps(_raw_mux, ensure_ascii=False).encode("utf-8")
                         except Exception as _ts_exc:
                             _ts_record_swallowed('proxy_pkg.server', _ts_exc)
-                    if client_responses:
-                        # The pipeline answered in chat shape (Anthropic upstreams
-                        # were converted just above); rebuild it as a Responses object.
-                        try:
-                            raw_json = json.loads(resp_data.decode("utf-8"))
-                            resp_data = json.dumps(
-                                _translate_openai_completion_to_responses(
-                                    raw_json, str(payload.get("model") or ""),
-                                ),
-                                ensure_ascii=False,
-                            ).encode("utf-8")
-                        except Exception as _ts_exc:
-                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     if wire_active:
+                        # Screen BEFORE OpenAI -> Anthropic / Responses translation so
+                        # screen_response always receives OpenAI chat or direct Anthropic shape.
                         try:
                             from tokensafe.wire_guard import screen_response
                             raw_wg = json.loads(resp_data.decode("utf-8"))
@@ -2219,6 +2204,28 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                     )
                                 except Exception as _ts_exc:
                                     _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+                    if client_anthropic and provider != "anthropic":
+                        try:
+                            raw_json = json.loads(resp_data.decode("utf-8"))
+                            resp_data = json.dumps(
+                                _translate_openai_json_to_anthropic(raw_json, str(payload.get("model") or "")),
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+                    elif client_responses:
+                        # The pipeline answered in chat shape (Anthropic upstreams
+                        # were converted just above); rebuild it as a Responses object.
+                        try:
+                            raw_json = json.loads(resp_data.decode("utf-8"))
+                            resp_data = json.dumps(
+                                _translate_openai_completion_to_responses(
+                                    raw_json, str(payload.get("model") or ""),
+                                ),
+                                ensure_ascii=False,
+                            ).encode("utf-8")
                         except Exception as _ts_exc:
                             _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     self.send_header("Content-Length", str(len(resp_data)))

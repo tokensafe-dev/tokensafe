@@ -276,9 +276,11 @@ def _clip_to_tokens(text: str, max_tokens: int) -> str:
         return text
     # Approximate cut refined proportionally to stay under budget.
     ratio = max_tokens / max(1, count_tokens(text))
-    cut = max(80, int(len(text) * ratio * 0.92))
+    cut = max(1, int(len(text) * ratio * 0.92))
     if cut >= len(text):
         return text
+    if cut < 80:
+        return text[:cut]
     head = int(cut * 0.72)
     tail = cut - head
     return f"{text[:head].rstrip()}\n... [micro-context trimmed] ...\n{text[-tail:].lstrip()}"

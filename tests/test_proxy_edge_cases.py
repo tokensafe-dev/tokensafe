@@ -184,7 +184,7 @@ class LoopBreakerAndIngressEdgeTests(unittest.TestCase):
             {"role": "assistant", "content": [{"type": "tool_use", "id": "tu2", "name": "read_file", "input": {"path": "x.py"}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu2", "content": "data"}]},
         ]
-        _, s1 = loop_breaker.detect_and_nudge_loop(dup)
+        dup, s1 = loop_breaker.detect_and_nudge_loop(dup)
         self.assertTrue(s1["nudged"])
         self.assertEqual(s1["kind"], "duplicate_read")
         self.assertIn(loop_breaker.LOOP_MARKER, dup[-1]["content"][0]["content"])
@@ -197,7 +197,7 @@ class LoopBreakerAndIngressEdgeTests(unittest.TestCase):
             {"role": "assistant", "content": [{"type": "tool_use", "id": "e3", "name": "bash", "input": {"cmd": "x"}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e3", "is_error": True, "content": "boom timeout"}]},
         ]
-        _, s2 = loop_breaker.detect_and_nudge_loop(errs)
+        errs, s2 = loop_breaker.detect_and_nudge_loop(errs)
         self.assertTrue(s2["nudged"])
         self.assertEqual(s2["kind"], "repeated_error")
         self.assertIn(loop_breaker.LOOP_MARKER, errs[-1]["content"][0]["content"])

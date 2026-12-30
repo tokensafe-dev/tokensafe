@@ -294,7 +294,10 @@ def handle(event: str, payload: dict) -> dict:
                 pass
             # `decision: block` replaced output the model never saw. PostToolUse
             # `additionalContext` adds a summary beside the real output instead.
-            from tokensafe.injection_frame import frame as _frame
+            try:
+                from tokensafe.injection_frame import frame as _frame
+            except Exception:
+                _frame = lambda s: s
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PostToolUse",

@@ -162,14 +162,17 @@ def main():
                         audit_footer(tracker, conversation_id, final_text=final_text or None)
                     except Exception:
                         pass
-                    from tokensafe.adapter_core import record_turn_end
-                    record_turn_end(
-                        tracker,
-                        conversation_id,
-                        agent="antigravity",
-                        terminationReason=termination_reason or None,
-                        fullyIdle=fully_idle,
-                    )
+                    try:
+                        from tokensafe.adapter_core import record_turn_end
+                        record_turn_end(
+                            tracker,
+                            conversation_id,
+                            agent="antigravity",
+                            terminationReason=termination_reason or None,
+                            fullyIdle=fully_idle,
+                        )
+                    except Exception:
+                        pass
                     try:
                         from tokensafe.host_session import clear_conversation
                         clear_conversation(conversation_id)
