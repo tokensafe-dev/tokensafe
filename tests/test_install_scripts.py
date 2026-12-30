@@ -496,6 +496,18 @@ class InstallerBootstrapTest(unittest.TestCase):
         self.assertNotIn("src/installer.py", text)
         self.assertIn('"$INSTALL_DIR/bin/tokensafe" install', text)
 
+    def test_platform_key_maps_windows_arm64(self):
+        for uname_s in ("MINGW64_NT-10.0-26100", "MSYS_NT-10.0-26100", "CYGWIN_NT-10.0-26100"):
+            for uname_m in ("aarch64", "arm64"):
+                with self.subTest(uname_s=uname_s, uname_m=uname_m):
+                    write_executable(
+                        self.bin / "uname",
+                        f'#!/bin/sh\n[ "$1" = "-m" ] && echo {uname_m} || echo {uname_s}\n',
+                    )
+                    result = self.run_block("ts_platform_key")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), "win32-arm64")
+
 
 if __name__ == "__main__":
     unittest.main()

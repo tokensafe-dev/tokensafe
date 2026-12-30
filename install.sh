@@ -190,6 +190,7 @@ ts_platform_key() {
         Linux/x86_64) printf 'linux-x64' ;;
         Linux/aarch64|Linux/arm64) printf 'linux-arm64' ;;
         MINGW*/x86_64|MSYS*/x86_64|CYGWIN*/x86_64) printf 'win32-x64' ;;
+        MINGW*/aarch64|MINGW*/arm64|MSYS*/aarch64|MSYS*/arm64|CYGWIN*/aarch64|CYGWIN*/arm64) printf 'win32-arm64' ;;
         *) return 1 ;;
     esac
 }

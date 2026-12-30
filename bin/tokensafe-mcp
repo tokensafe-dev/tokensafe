@@ -78,15 +78,17 @@ ts_find_python() {
     return 1
   fi
 
-  if [ -x "$ts_home/venv/bin/python3" ] && ts_venv_ok "$ts_home/venv"; then
-    PY=$ts_home/venv/bin/python3
-    return 0
-  fi
+  for ts_venv_py in "$ts_home/venv/bin/python3" "$ts_home/venv/Scripts/python.exe"; do
+    if [ -x "$ts_venv_py" ] && ts_venv_ok "$ts_home/venv"; then
+      PY=$ts_venv_py
+      return 0
+    fi
+  done
 
   ts_best=""; ts_best_name=""
   for ts_dir in "$ts_home"/runtime/*; do
     [ -f "$ts_dir/.complete" ] || continue
-    for ts_exe in "$ts_dir/python/bin/python3" "$ts_dir/bin/python3"; do
+    for ts_exe in "$ts_dir/python/bin/python3" "$ts_dir/python/python.exe" "$ts_dir/bin/python3"; do
       [ -x "$ts_exe" ] || continue
       ts_name=${ts_dir##*/}
       if ts_runtime_newer "$ts_name" "$ts_best_name"; then
