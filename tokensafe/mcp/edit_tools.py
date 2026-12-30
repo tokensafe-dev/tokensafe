@@ -760,6 +760,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     try:
                         from tokensafe.file_state import FileState
                         FileState.record_seen(_abs_path)
+                        from tokensafe.protocol_enforcement import clear_apply_edit_json_parse_fail
+                        clear_apply_edit_json_parse_fail(_abs_path)
                     except Exception as _ts_exc:
                         _ts_record_swallowed('mcp.edit_tools', _ts_exc)
                     # The diff baseline must describe the bytes the client will
@@ -827,11 +829,19 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             _ctx_win_re = re.compile(r"Context \(L(\d+)-L(\d+)\):")
             for failed in res.get("failed_files") or []:
                 error = str(failed.get("error") or "")
-                kinds.add(fget("_apply_edit_miss_kind", _apply_edit_miss_kind)(error))
+                miss_kind = fget("_apply_edit_miss_kind", _apply_edit_miss_kind)(error)
+                kinds.add(miss_kind)
+                _f_rel = str(failed.get("path") or "").strip()
+                if miss_kind == "json_parse" and _f_rel:
+                    try:
+                        from tokensafe.protocol_enforcement import record_apply_edit_json_parse_fail
+                        _f_abs_jp = os.path.realpath(_f_rel if os.path.isabs(_f_rel) else os.path.join(cwd, _f_rel))
+                        record_apply_edit_json_parse_fail(_f_abs_jp)
+                    except Exception:
+                        pass
                 # Self-healing window registration: if the miss included a numbered
                 # context window, allow an immediate targetless retry on those lines.
                 _m_win = _ctx_win_re.search(error)
-                _f_rel = str(failed.get("path") or "").strip()
                 if _m_win and _f_rel:
                     try:
                         _lo, _hi = int(_m_win.group(1)), int(_m_win.group(2))

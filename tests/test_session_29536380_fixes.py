@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tokensafe.budget_warn import budget_warning
 from tokensafe.mcp import _shared, protocol, read_tools
@@ -82,7 +83,8 @@ class TestSession29536380Fixes(unittest.TestCase):
         read_tools._RAW_SLICE_HINT_SHOWN.clear()
         read_tools._SYMBOL_USED_SESSIONS.clear()
         try:
-            with tempfile.TemporaryDirectory() as tmp:
+            with tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, {"TOKENSAFE_QUOTA_AUTOPILOT": "0"}, clear=False):
                 path = os.path.join(tmp, "mod.py")
                 with open(path, "w", encoding="utf-8") as fh:
                     fh.write("def fn_a():\n    return 1\n\n" + "".join(f"x_{i} = {i}\n" for i in range(1, 80)))

@@ -271,7 +271,9 @@ def _orientation(records: Sequence[Dict[str, Any]]) -> Dict[str, str]:
             _extract_step_tool_calls,
         )
 
-        read_files, edited_files, commands = set(), set(), []
+        read_order: List[str] = []
+        edited_order: List[str] = []
+        commands: List[str] = []
         for rec in records:
             if not isinstance(rec, dict):
                 continue
@@ -284,23 +286,33 @@ def _orientation(records: Sequence[Dict[str, Any]]) -> Dict[str, str]:
                 if name in _READ_TOOLS:
                     path = _arg_value(args, _PATH_KEYS)
                     if path:
-                        read_files.add(os.path.basename(path))
+                        b = os.path.basename(path)
+                        if b in read_order:
+                            read_order.remove(b)
+                        read_order.append(b)
                 elif name in _EDIT_TOOLS:
                     path = _arg_value(args, _PATH_KEYS)
                     if path:
-                        edited_files.add(os.path.basename(path))
+                        b = os.path.basename(path)
+                        if b in edited_order:
+                            edited_order.remove(b)
+                        edited_order.append(b)
                 elif name in _COMMAND_TOOLS:
                     command = _arg_value(args, _COMMAND_KEYS)
                     if command:
                         head = command.split()[0] if command.split() else command
                         if head not in commands:
                             commands.append(head)
+        read_files = set(read_order)
+        edited_files = set(edited_order)
         _text, digest = HistoryCompactor.build_orientation_digest(
             list(records), read_files, edited_files, commands
         )
         if not isinstance(digest, dict):
             return {}
-        merged_files = sorted(edited_files) + [f for f in sorted(read_files) if f not in edited_files]
+        merged_files = list(reversed(edited_order)) + [
+            f for f in reversed(read_order) if f not in edited_files
+        ]
         if merged_files:
             digest = dict(digest)
             digest["_files"] = merged_files[:6]

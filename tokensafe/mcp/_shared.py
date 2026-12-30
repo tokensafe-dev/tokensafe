@@ -1537,7 +1537,10 @@ def _slice_dedup_response(path: str, start: Any, end: Any) -> Optional[str]:
     try:
         from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
         _qa = _qa_eval()
-        if _qa.enabled and _qa.gear >= 1:
+        if _qa.enabled and _qa.gear >= 2:
+            min_ratio = 0.15
+            min_lines = 10
+        elif _qa.enabled and _qa.gear >= 1:
             min_ratio = 0.35
             min_lines = 15
     except Exception:

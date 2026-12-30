@@ -269,23 +269,43 @@ def validate_verify_command(
         # mvnw/gradlew, vendor/bin/phpunit). Both are proven by realpath
         # containment; the allowlist check below then sees the basename.
         real_base = os.path.realpath(os.path.abspath(base_dir or "."))
-        candidate = os.path.realpath(
+        raw_abs = os.path.abspath(
             raw_exe if os.path.isabs(raw_exe) else os.path.join(real_base, raw_exe)
         )
+        raw_dir_real = os.path.realpath(os.path.dirname(raw_abs))
+        candidate = os.path.realpath(raw_abs)
         runner = os.path.basename(candidate).lower()
         if runner.endswith(".exe"):
             runner = runner[:-4]
-        local_bin = os.path.join(real_base, "node_modules", ".bin")
+        raw_runner = os.path.basename(raw_abs).lower()
+        for _suf in (".exe", ".cmd", ".bat"):
+            if raw_runner.endswith(_suf):
+                raw_runner = raw_runner[: -len(_suf)]
+                break
+        node_modules_root = os.path.join(real_base, "node_modules")
+        local_bin = os.path.join(node_modules_root, ".bin")
         inside = candidate == real_base or candidate.startswith(real_base + os.sep)
+        inside_node_modules = (
+            candidate == node_modules_root
+            or candidate.startswith(node_modules_root + os.sep)
+        )
         # node_modules and .git are dependency/VCS trees, not the project's own
         # scripts; everything else inside the workspace is project code the
         # project itself would run (same trust level as the `make` target).
-        excluded = (os.path.join(real_base, "node_modules"), os.path.join(real_base, ".git"))
+        excluded = (node_modules_root, os.path.join(real_base, ".git"))
         inside_project = inside and not any(
             candidate == root or candidate.startswith(root + os.sep) for root in excluded
         )
         executable = os.name == "nt" or os.access(candidate, os.X_OK)
-        node_runner = os.path.dirname(candidate) == local_bin and runner in _VERIFY_LOCAL_RUNNERS
+        # Symlinked runners in node_modules/.bin/ (e.g. vitest -> ../vitest/vitest.mjs)
+        # resolve outside .bin, so check raw_dir_real against local_bin (handles
+        # /var -> /private/var on macOS) while pinning the real target inside node_modules.
+        node_runner = (
+            (raw_dir_real == local_bin or os.path.dirname(candidate) == local_bin)
+            and inside_node_modules
+            and os.path.isfile(candidate)
+            and (raw_runner in _VERIFY_LOCAL_RUNNERS or runner in _VERIFY_LOCAL_RUNNERS)
+        )
         workspace_script = inside_project and os.path.isfile(candidate) and executable
         workspace_runner = workspace_script and (
             runner in _VERIFY_PYTHON_RUNNERS

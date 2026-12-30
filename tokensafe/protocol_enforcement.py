@@ -868,6 +868,78 @@ def _native_edit_ready_payload(payload: Dict[str, Any], path: str) -> str:
     return " Ready payload (call apply_edits with): edits=" + json.dumps(ready, ensure_ascii=False)
 
 
+_EDIT_FALLBACK_FILENAME = "edit_fallback.json"
+_EDIT_FALLBACK_TTL_S = 120.0
+_EDIT_FALLBACK_THRESHOLD = 2
+
+
+def _edit_fallback_path() -> str:
+    from tokensafe.paths import resolve_data_dir
+    return os.path.join(resolve_data_dir(), _EDIT_FALLBACK_FILENAME)
+
+
+def _load_edit_fallback(path: str, now: float) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {}
+        return {
+            k: v for k, v in data.items()
+            if isinstance(v, dict) and (now - float(v.get("ts") or 0.0)) <= _EDIT_FALLBACK_TTL_S
+        }
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_edit_fallback(path: str, data: Dict[str, Any]) -> None:
+    try:
+        from tokensafe.atomic_io import write_text_atomic
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        write_text_atomic(path, json.dumps(data), fsync=False)
+    except Exception:
+        pass
+
+
+def record_apply_edit_json_parse_fail(abs_path: str) -> int:
+    """Count consecutive json_parse drops in apply_edits for one file (120s TTL)."""
+    if not abs_path:
+        return 0
+    now = time.time()
+    key = os.path.realpath(abs_path)
+    fb_path = _edit_fallback_path()
+    data = _load_edit_fallback(fb_path, now)
+    prev = data.get(key) if isinstance(data.get(key), dict) else {}
+    count = int(prev.get("count") or 0) + 1
+    data[key] = {"count": count, "ts": now}
+    _save_edit_fallback(fb_path, data)
+    return count
+
+
+def clear_apply_edit_json_parse_fail(abs_path: str) -> None:
+    """Clear the native edit fallback marker once apply_edits succeeds for a file."""
+    if not abs_path:
+        return
+    now = time.time()
+    key = os.path.realpath(abs_path)
+    fb_path = _edit_fallback_path()
+    data = _load_edit_fallback(fb_path, now)
+    if key in data:
+        data.pop(key, None)
+        _save_edit_fallback(fb_path, data)
+
+
+def allow_native_edit_fallback(abs_path: str) -> bool:
+    """True when apply_edits dropped hunks with json_parse >=2x in the last 120s."""
+    if not abs_path:
+        return False
+    now = time.time()
+    key = os.path.realpath(abs_path)
+    data = _load_edit_fallback(_edit_fallback_path(), now)
+    entry = data.get(key)
+    return isinstance(entry, dict) and int(entry.get("count") or 0) >= _EDIT_FALLBACK_THRESHOLD
+
+
 def native_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
                         workspace: str = "", session_id: str = "",
                         tracker: Optional[Any] = None) -> Dict[str, Any]:
@@ -897,8 +969,12 @@ def native_edit_verdict(tool_name: str, tool_input: Dict[str, Any] = None,
         if isinstance(val, str) and val.strip():
             path = val.strip()
             break
-    if path and not _in_workspace(os.path.abspath(os.path.join(workspace or os.getcwd(), path)), workspace):
-        return _allow()
+    if path:
+        abs_edit_path = os.path.abspath(os.path.join(workspace or os.getcwd(), path))
+        if not _in_workspace(abs_edit_path, workspace):
+            return _allow()
+        if allow_native_edit_fallback(abs_edit_path):
+            return _allow()
     reason = (
         "[TokenSafe MCP enforcement] Native edit blocked. Use "
         "tokensafe:apply_edits(edits=[{path, hunks:[{target, replacement}]}]) or "

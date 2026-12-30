@@ -597,8 +597,14 @@ def _handle(payload: dict) -> dict:
                 _qa = _qa_eval(provider="antigravity")
                 if _qa.enabled and _qa.gear >= 2:
                     _last_qa = recent_events.get("QUOTA_AUTOPILOT_NUDGE")
-                    _prev_gear = (last_d.get("gear") if isinstance((last_d := (_last_qa.get("details") if isinstance(_last_qa, dict) else None)), dict) else None)
-                    if is_new_turn or _prev_gear != _qa.gear:
+                    _raw_qa_d = _last_qa.get("details") if isinstance(_last_qa, dict) else None
+                    if isinstance(_raw_qa_d, str):
+                        try:
+                            _raw_qa_d = json.loads(_raw_qa_d)
+                        except (ValueError, TypeError):
+                            _raw_qa_d = None
+                    _prev_gear = _raw_qa_d.get("gear") if isinstance(_raw_qa_d, dict) else None
+                    if _prev_gear != _qa.gear:
                         inject_steps.append({
                             "systemMessage": {
                                 "systemMessage": f"[TokenSafe Quota Autopilot Gear {_qa.gear} ({_qa.gear_name})]: keep answers concise, prefer compact slices/AST ops, handoff threshold {_qa.handoff_threshold_tokens // 1000}k.",

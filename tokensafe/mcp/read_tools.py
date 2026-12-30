@@ -1305,7 +1305,15 @@ def _raw_slice_symbol_hint(path: str, delivered: str) -> str:
             return ""
         count = _RAW_SLICE_COUNTS.get(session, 0) + 1
         _RAW_SLICE_COUNTS[session] = count
-        if count < 4:
+        _threshold = 4
+        try:
+            from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval
+            _qa_h = _qa_eval()
+            if _qa_h.enabled and _qa_h.gear >= 2:
+                _threshold = 1 if len((delivered or "").splitlines()) >= 120 else 2
+        except Exception:
+            pass
+        if count < _threshold:
             return ""
         base = fget("os", os).path.basename(path)
         tip = (
