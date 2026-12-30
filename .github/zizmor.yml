@@ -6,6 +6,11 @@ rules:
     ignore:
       - install-e2e.yml
       - release.yml
+  # install-e2e.yml uses workflow_run solely on tag-push Release / Windows
+  # installer runs (never pull_request / fork code) with contents: read.
+  dangerous-triggers:
+    ignore:
+      - install-e2e.yml
   superfluous-actions:
     ignore:
       - release.yml

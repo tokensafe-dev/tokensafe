@@ -6,24 +6,42 @@ name: Install & update E2E
 #   exe  : install the previous Setup silently, `tokensafe update --yes`, expect HEAD
 # The installer workflow already covers a fresh .exe install/uninstall; this one
 # covers the upgrade path (including the self-update added in 5.9.3).
+# Triggered via workflow_run after Release (for npm/pip) and Windows installer
+# (for exe-upgrade) succeed on a v* tag push — eliminating the parallel polling
+# race and wasted runner minutes. Manual workflow_dispatch stays available.
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - 'v*'
+    inputs:
+      tag:
+        description: 'Release tag to verify (e.g. v6.0.5). Leave empty for the current ref.'
+        required: false
+        default: ''
+  workflow_run:
+    workflows:
+      - 'Release'
+      - 'Windows installer'
+    types:
+      - completed
 
 permissions:
   contents: read
 
 jobs:
   npm-update:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.name == 'Release' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: windows-latest
-    # The wait loop below allows ci-gate (~6m) plus npm validation queue (up to 65m);
-    # the job timeout must outlast it or the run cancels its own proof.
-    timeout-minutes: 85
+    # Release has already verified npm tarball + latest dist-tag before this
+    # job starts; keep a bounded budget for CDN edge propagation only.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.tag || github.ref }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -54,9 +72,10 @@ jobs:
           # downloads.
           $ready = $false
           $tarball = "https://registry.npmjs.org/tokensafe/-/tokensafe-$version.tgz"
-          # ci-gate (~6 min) plus npm's validation queue (~60 min) can take over an hour;
-          # do not fail the upgrade proof because the gate or registry is still running.
-          for ($i = 0; $i -lt 280; $i++) {
+          # Release already verified the tarball and moved `latest`, so this
+          # normally breaks on the first attempt; keep a 15-minute ceiling for
+          # npm CDN edge lag.
+          for ($i = 0; $i -lt 60; $i++) {
             $latest = npm view tokensafe dist-tags.latest 2>$null
             if ($latest -eq $version) {
               try {
@@ -66,7 +85,7 @@ jobs:
             }
             Start-Sleep -Seconds 15
           }
-          if (-not $ready) { throw "npm latest/tarball for $version not installable after 60 minutes" }
+          if (-not $ready) { throw "npm latest/tarball for $version not installable after 15 minutes" }
           $env:TOKENSAFE_HOME = Join-Path $env:RUNNER_TEMP 'ts-home-npm'
           $env:TOKENSAFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'ts-data-npm'
           $env:TOKENSAFE_TELEMETRY_DISABLED = '1'
@@ -87,12 +106,20 @@ jobs:
           npm uninstall -g tokensafe
 
   pip-update:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.name == 'Release' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: windows-latest
-    # PyPI publishes after ci-gate (~6m) + npm validation queue (up to 65m).
-    timeout-minutes: 95
+    # Release has already published to PyPI before this job starts; keep a
+    # bounded budget for simple-index and pip CDN edge propagation only.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.tag || github.ref }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -122,12 +149,12 @@ jobs:
           # release (v5.9.11 E2E: upload began 21:15:0x, wheel landed 21:15:25).
           # Wait for the wheel on the same index pip reads.
           $ready = $false
-          for ($i = 0; $i -lt 300; $i++) {
+          for ($i = 0; $i -lt 60; $i++) {
             $page = (Invoke-WebRequest -Uri 'https://pypi.org/simple/tokensafe/' -UseBasicParsing -TimeoutSec 20).Content
             if ($page.Contains("tokensafe-$version-py3-none-any.whl")) { $ready = $true; break }
             Start-Sleep -Seconds 15
           }
-          if (-not $ready) { throw "PyPI $version wheel not on the simple index after 75 minutes" }
+          if (-not $ready) { throw "PyPI $version wheel not on the simple index after 15 minutes" }
           # ...and wait until PIP's own edge serves it: v5.9.13 uploaded at
           # 21:52:50, the page above already listed it, yet pip 25 s later still
           # resolved 5.9.12 from a lagging CDN edge. This is the same client pip
@@ -160,11 +187,18 @@ jobs:
           python -m pip uninstall -y tokensafe
 
   exe-upgrade:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.name == 'Windows installer' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.tag || github.ref }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
