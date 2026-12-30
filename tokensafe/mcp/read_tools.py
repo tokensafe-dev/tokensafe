@@ -1615,14 +1615,17 @@ def _compact_raw_slice(text: str, ext: str, start_line: int, *, gear: int = 1) -
     """Compact blank-line runs and long comment-only blocks in a RAW_SLICE.
 
     Pure stdlib; never modifies code lines, strings, or indentation. Returns
-    (compacted_text, changed). Gear >= 2 lowers the minimum to 40 lines / 8%
-    savings; Gear 0-1 keeps 60 lines / 10%.
+    (compacted_text, changed). Gear >= 2 compacts 3+ comment lines, trims
+    trailing whitespace outside protected literals, and lowers the minimum to
+    30 lines / 5% savings; Gear 0-1 keeps 60 lines / 10% / 5+ comment lines.
     """
     if ext not in _COMPACT_SLICE_EXTS:
         return text, False
     lines = (text or "").splitlines()
-    min_lines = 40 if gear >= 2 else 60
-    keep_ratio = 0.92 if gear >= 2 else 0.90
+    min_lines = 30 if gear >= 2 else 60
+    keep_ratio = 0.95 if gear >= 2 else 0.90
+    min_comment_run = 3 if gear >= 2 else 5
+    trim_trailing = gear >= 2
     if len(lines) < min_lines:
         return text, False
     lexed = _slice_comment_and_literal_lines(text, ext, len(lines))
@@ -1651,13 +1654,15 @@ def _compact_raw_slice(text: str, ext: str, start_line: int, *, gear: int = 1) -
             j = i + 1
             while j < len(lines) and j in comment_only and j not in protected:
                 j += 1
-            if (j - i) >= 5:
+            if (j - i) >= min_comment_run:
                 a = start_line + i
                 b = start_line + j - 1
                 indent = ln[:len(ln) - len(ln.lstrip())]
                 out.append(f"{indent}{comment_prefix} ... [L{a}-L{b}: {j - i} comment lines omitted]")
                 i = j
                 continue
+        if trim_trailing and i not in protected:
+            ln = ln.rstrip(" \t")
         out.append(ln)
         i += 1
     candidate = "\n".join(out)
@@ -1668,7 +1673,6 @@ def _compact_raw_slice(text: str, ext: str, start_line: int, *, gear: int = 1) -
     if new_tok >= raw_tok * keep_ratio:
         return text, False
     return candidate, True
-
 
 def _make_workset_digest(text: str) -> str:
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("// [")]

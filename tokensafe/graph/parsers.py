@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import bisect
+import warnings
 import glob
 import json
 import os
@@ -750,7 +751,9 @@ class _GraphParsersMixin(_GraphMixinBase):
 
     def _parse_python(self, code: str, rel_path: str, file_node: str):
         try:
-            tree = ast.parse(code)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(code)
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             # ValueError: NUL bytes (Python < 3.12); RecursionError/MemoryError:
             # pathologically nested code. The file stays an empty node.

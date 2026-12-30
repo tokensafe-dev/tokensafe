@@ -8,6 +8,7 @@ from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 import os
 import re
 import ast
+import warnings
 from typing import List, Dict, Tuple, Optional, Any
 from tokensafe.tokenizer import count_tokens
 
@@ -102,7 +103,9 @@ class DependencyPrefetcher:
         """Extracts relative/local imports in Python."""
         results = []
         try:
-            tree = ast.parse(code)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(code)
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     module = node.module or ""
@@ -193,7 +196,9 @@ class DependencyPrefetcher:
 
         if is_python:
             try:
-                tree = ast.parse(code)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    tree = ast.parse(code)
                 for node in ast.walk(tree):
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                         if node.name in symbols:

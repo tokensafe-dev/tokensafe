@@ -162,6 +162,27 @@ def _rel_segments(path: str, base: str) -> List[str]:
     return [part for part in rel.replace("\\", "/").split("/") if part and part != "."]
 
 
+_CONV_ID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
+
+
+def _is_allowed_agent_scratch_file(real_rep: str) -> bool:
+    """Allow replacement_file inside ~/.gemini/antigravity/brain/<conv_id>/scratch/."""
+    try:
+        brain_root = os.path.realpath(
+            os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "brain")
+        )
+        if os.path.commonpath([brain_root, real_rep]) != brain_root:
+            return False
+        rel = os.path.relpath(real_rep, brain_root)
+        parts = rel.split(os.sep)
+        if len(parts) < 3:
+            return False
+        conv_id, subdir = parts[0], parts[1]
+        return subdir == "scratch" and bool(_CONV_ID_RE.match(conv_id))
+    except (OSError, ValueError):
+        return False
+
+
 def _vcs_segment(path: str, base: str) -> str:
     for part in _rel_segments(path, base):
         if part in _VCS_STATE_SEGMENTS:
@@ -1399,8 +1420,12 @@ def _normalize_hunks(
                 inside = os.path.commonpath([effective_base, real_rep]) == effective_base
             except ValueError:
                 inside = False
-            if not inside:
-                return f"replacement_file '{file_path}' escapes workspace root '{effective_base}'."
+            if not inside and not _is_allowed_agent_scratch_file(real_rep):
+                return (
+                    f"replacement_file '{file_path}' escapes workspace root '{effective_base}'. "
+                    "Write the snippet inside the workspace (e.g. '.tokensafe_tmp_patch.txt') "
+                    "or your conversation scratch/ directory and pass that path."
+                )
             try:
                 from tokensafe.mcp.read_tools import is_sensitive_credential_basename
                 if is_sensitive_credential_basename(real_rep) or is_sensitive_credential_basename(file_path):
@@ -1944,9 +1969,10 @@ def _execute_batch_edits_impl(
                         f"Hunk #{hunk_idx+1} is not a valid dictionary "
                         "(received null — host/JSON parse drop or malformed hunk). "
                         "Next: do NOT resend backslash/regex-heavy text inline — write the "
-                        "replacement snippet to a temp file and pass replacement_file with "
-                        "start_line/end_line (or use delete_range/move_range/rename_symbol "
-                        "when no replacement text is needed)."
+                        "replacement snippet to a temporary file inside the workspace "
+                        "(e.g. '.tokensafe_tmp_patch.txt') or your conversation scratch/ directory "
+                        "and pass replacement_file with start_line/end_line "
+                        "(or use delete_range/move_range/rename_symbol when no replacement text is needed)."
                     )
                 else:
                     msg = f"Hunk #{hunk_idx+1} is not a valid dictionary (got {type(hunk).__name__})."

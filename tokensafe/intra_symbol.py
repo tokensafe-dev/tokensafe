@@ -10,6 +10,7 @@ Kill switch: `TOKENSAFE_INTRA_SYMBOL_FOLD=0`.
 from __future__ import annotations
 
 import ast
+import warnings
 import os
 import re
 from typing import List, Optional, Set, Tuple
@@ -49,7 +50,9 @@ def outline_python_class(
     if not intra_symbol_fold_enabled() or not code or "." in class_name:
         return None
     try:
-        tree = ast.parse(code)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(code)
     except SyntaxError:
         return None
     target: Optional[ast.ClassDef] = None

@@ -21,6 +21,11 @@ _EVENT = "BUDGET_WARNING"
 # Agents whose transcript parser knows where the provider's usage block is.
 _KNOWN_AGENTS = ("claude_code", "claude", "kimi", "kimi_code", "zcode")
 
+# Bare Layer-1 Antigravity sessions already open at ~23k-26k tokens (system
+# prompt + skills + MCP schemas). Keep Gear 2/3 autopilot ceilings at or above
+# this floor when no L2 proxy is active so turn 1 never starts at >150% critical.
+_MIN_L1_AUTOPILOT_CEILING = 45_000
+
 
 def _proxy_active() -> bool:
     try:
@@ -76,6 +81,8 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
         _qa = _qa_eval(provider="" if host_agent == "auto" else host_agent)
         if _qa.enabled and _qa.gear >= 1 and _qa.epoch_ceiling is not None:
             _ceil = int(_qa.epoch_ceiling)
+            if not _proxy_active():
+                _ceil = max(_ceil, _MIN_L1_AUTOPILOT_CEILING)
             gear_limit = min(limit or _ceil, _ceil)
             if gear_limit > 0 and (limit <= 0 or gear_limit < limit):
                 limit = gear_limit
@@ -101,11 +108,27 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     except Exception:
         already = {}
     details = already.get("details") if isinstance(already, dict) else {}
-    prev_band = str(details.get("band") or "") if isinstance(details, dict) else ""
+    if isinstance(details, str):
+        try:
+            import json as _json
+            details = _json.loads(details)
+        except (ValueError, TypeError):
+            details = {}
+    if not isinstance(details, dict):
+        details = {}
+    prev_band = str(details.get("band") or "")
     try:
-        prev_pct = float(details.get("budget_pct") or 0.0) if isinstance(details, dict) else 0.0
+        prev_pct = float(details.get("budget_pct") or 0.0)
     except (TypeError, ValueError):
         prev_pct = 0.0
+    try:
+        prev_turn_id = int(details.get("turn_id") or 0)
+    except (TypeError, ValueError):
+        prev_turn_id = 0
+    try:
+        prev_used = int(details.get("used_tokens") or 0)
+    except (TypeError, ValueError):
+        prev_used = 0
     try:
         cur_pct = float(budget_pct)
     except (TypeError, ValueError):
@@ -113,6 +136,10 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     if prev_band == band:
         if not (band == "critical" and cur_pct >= 150.0 and int(cur_pct // 50) > int(prev_pct // 50)):
             return {}
+        if prev_used > 0:
+            min_growth = 60_000 if (turn_id > 0 and prev_turn_id == turn_id) else 40_000
+            if (used - prev_used) < min_growth:
+                return {}
     escalated = band == "critical" and cur_pct >= 150.0
     safe_tp = str(transcript_path or "").replace("\r", "").replace("\n", "")
     if host_agent == "antigravity" and not _proxy_active():
@@ -155,6 +182,7 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
             details={
                 "used_pct": budget.get("used_pct"),
                 "budget_pct": budget_pct,
+                "used_tokens": int(used),
                 "effective_limit": budget.get("effective_limit_tokens"),
                 "window": budget.get("window_tokens"),
                 "band": band,

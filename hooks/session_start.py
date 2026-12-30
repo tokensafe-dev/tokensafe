@@ -122,31 +122,6 @@ def main():
     except Exception:
         pass
 
-    # Routing brief first: its verdicts decide which conditional directive
-    # bullets apply, and the block states the workspace it describes so a
-    # replayed payload is inert.
-    routing = ""
-    facts = {"oumv": True, "multi_root": True, "catalogs": True}
-    try:
-        from tokensafe.paths import is_plugin_or_system_dir as _is_system_dir
-        from tokensafe.session_brief import (
-            build_workspace_brief as _build_brief,
-            workspace_roots_from_env as _roots_from_env,
-        )
-        if explicit_root and os.path.isdir(explicit_root) and not _is_system_dir(explicit_root):
-            _extra_roots = workspace_paths[1:] + _roots_from_env()
-            routing = _build_brief(explicit_root, include_live=True, extra_workspaces=_extra_roots)
-            from tokensafe.workspace_facts import directive_facts
-            facts = directive_facts(routing, explicit_root, _extra_roots)
-    except Exception:
-        pass
-    # Rules dedup: the installed ~/.gemini/GEMINI.md already carries the
-    # protocol for an Antigravity install; only the dynamic state follows.
-    try:
-        from tokensafe.rule_marker import rule_block_current, rule_block_major_current
-        _rules_installed = rule_block_current("gemini") or rule_block_major_current("gemini")
-    except Exception:
-        _rules_installed = False
     _is_subagent = bool(payload.get("isSubagent") or payload.get("parentConversationId"))
     if not _is_subagent and conversation_id:
         try:
@@ -154,6 +129,33 @@ def main():
             _is_subagent = _classify_sess(conversation_id) == "subagent"
         except Exception:
             pass
+
+    # Routing brief first: its verdicts decide which conditional directive
+    # bullets apply, and the block states the workspace it describes so a
+    # replayed payload is inert.
+    routing = ""
+    facts = {"oumv": True, "multi_root": True, "catalogs": True}
+    if not _is_subagent:
+        try:
+            from tokensafe.paths import is_plugin_or_system_dir as _is_system_dir
+            from tokensafe.session_brief import (
+                build_workspace_brief as _build_brief,
+                workspace_roots_from_env as _roots_from_env,
+            )
+            if explicit_root and os.path.isdir(explicit_root) and not _is_system_dir(explicit_root):
+                _extra_roots = workspace_paths[1:] + _roots_from_env()
+                routing = _build_brief(explicit_root, include_live=True, extra_workspaces=_extra_roots)
+                from tokensafe.workspace_facts import directive_facts
+                facts = directive_facts(routing, explicit_root, _extra_roots)
+        except Exception:
+            pass
+    # Rules dedup: the installed ~/.gemini/GEMINI.md already carries the
+    # protocol for an Antigravity install; only the dynamic state follows.
+    try:
+        from tokensafe.rule_marker import rule_block_current, rule_block_major_current
+        _rules_installed = rule_block_current("gemini") or rule_block_major_current("gemini")
+    except Exception:
+        _rules_installed = False
     try:
         directives = session_header(explicit_root or workspace_root)
         if not _rules_installed:
@@ -224,7 +226,7 @@ def main():
     except Exception:
         pass
     try:
-        if explicit_root and os.path.isdir(explicit_root):
+        if not _is_subagent and explicit_root and os.path.isdir(explicit_root):
             from tokensafe.session_handoff import latest_capsule_banner
             _cap = latest_capsule_banner(explicit_root)
             if _cap:
@@ -243,10 +245,11 @@ def main():
         pass
 
     try:
-        from tokensafe.adapter_core import format_cumulative_banner
-        cum_banner = format_cumulative_banner()
-        if cum_banner:
-            system_sections.append(cum_banner)
+        if not _is_subagent:
+            from tokensafe.adapter_core import format_cumulative_banner
+            cum_banner = format_cumulative_banner()
+            if cum_banner:
+                system_sections.append(cum_banner)
     except Exception:
         pass
 

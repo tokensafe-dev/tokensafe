@@ -270,7 +270,10 @@ def ast_digest(path: str, content: str) -> str:
     if ext == ".py":
         try:
             import ast as _ast
-            tree = _ast.parse(text)
+            import warnings as _warnings
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("ignore", SyntaxWarning)
+                tree = _ast.parse(text)
             for node in _ast.walk(tree):
                 if isinstance(node, (_ast.Module, _ast.ClassDef, _ast.FunctionDef, _ast.AsyncFunctionDef)):
                     body = getattr(node, "body", None)

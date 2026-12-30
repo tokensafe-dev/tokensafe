@@ -292,6 +292,33 @@ def main():
                     record_from_hook(payload, agent="antigravity")
             except Exception:
                 pass
+            if not call_failed and tool_name in ("invoke_subagent", "swarm", "Agent", "Task"):
+                try:
+                    _tr_sub = (
+                        payload.get("toolResponse")
+                        or payload.get("tool_result")
+                        or payload.get("result")
+                        or payload.get("response")
+                    )
+                    _sub_cids = []
+                    if isinstance(_tr_sub, dict):
+                        _cid_val = _tr_sub.get("conversationId") or _tr_sub.get("sessionId")
+                        if isinstance(_cid_val, str) and _cid_val.strip():
+                            _sub_cids.append(_cid_val.strip())
+                        _tr_parts = [str(_tr_sub.get(k) or "") for k in ("output", "content", "text", "message")]
+                        _tr_text = "\n".join(_tr_parts) + "\n" + json.dumps(_tr_sub)
+                    else:
+                        _tr_text = json.dumps(_tr_sub) if isinstance(_tr_sub, list) else str(_tr_sub or "")
+                    for _m_cid in re.findall(r'\\?"conversationId\\?"\s*:\s*\\?"([0-9a-fA-F-]{8,64})\\?"', _tr_text):
+                        if _m_cid not in _sub_cids:
+                            _sub_cids.append(_m_cid)
+                    if _sub_cids:
+                        from tokensafe.session_budgets import mark_subagent as _mark_sub
+                        _parent_id = str(payload.get("conversationId") or payload.get("sessionId") or "")
+                        for _sc in _sub_cids:
+                            _mark_sub(_sc, parent_id=_parent_id)
+                except Exception:
+                    pass
 
             # Auto-resolve file-bound mistakes after a successful native edit/write
             if not call_failed and tool_name in (

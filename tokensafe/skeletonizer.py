@@ -8,6 +8,7 @@ from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 import os
 import re
 import ast
+import warnings
 import hashlib
 import json
 from typing import List, Optional, Tuple, Set
@@ -407,7 +408,9 @@ class Skeletonizer:
           a single comment line.
         """
         try:
-            tree = ast.parse(code)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(code)
             keep_docs = os.environ.get("TOKENSAFE_KEEP_SKELETON_DOCS", "0").strip().lower() in ("1", "true", "yes", "on")
             focused_slice = os.environ.get("TOKENSAFE_FOCUSED_CLASS_SLICE", "1").strip().lower() not in ("0", "false", "no", "off")
 

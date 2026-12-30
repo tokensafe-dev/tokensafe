@@ -413,6 +413,7 @@ def _handle(payload: dict) -> dict:
     # 4. Adaptive Protocol Enforcement Reminder (Guard-triggered or fresh fold only)
     recent_guard = recent_events.get("GUARD_RAW_CODE_SEARCH")
     guard_unreminded = False
+    rem_dict: dict = {}
     if isinstance(recent_guard, dict):
         last_remind = recent_events.get("PROTOCOL_REMINDER")
         is_valid_remind = isinstance(last_remind, dict) and last_remind.get("event_type") == "PROTOCOL_REMINDER"
@@ -420,6 +421,11 @@ def _handle(payload: dict) -> dict:
             guard_unreminded = True
         else:
             rem_details = last_remind.get("details")
+            if isinstance(rem_details, str):
+                try:
+                    rem_details = json.loads(rem_details)
+                except (ValueError, TypeError):
+                    rem_details = {}
             rem_dict = rem_details if isinstance(rem_details, dict) else {}
             try:
                 reminded_id = int(rem_dict.get("guard_id", 0) or 0)
@@ -458,8 +464,12 @@ def _handle(payload: dict) -> dict:
                     optimized_tokens=0,
                     details=_rem_payload,
                 )
-            except Exception:
-                pass
+            except Exception as _rem_exc:
+                try:
+                    from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
+                    _ts_record_swallowed("hooks.pre_invocation", _rem_exc)
+                except Exception:
+                    pass
 
     # 4b. MCP bypass reminder: a raw read/search/edit slipped past the MCP
     # tools in the previous step. One compact note per new bypass; the dedup
@@ -606,7 +616,20 @@ def _handle(payload: dict) -> dict:
                         except Exception:
                             pass
                 try:
-                    from tokensafe.session_budgets import subagent_gear_advisory as _sub_adv
+                    from tokensafe.session_budgets import (
+                        classify_session as _classify_sess,
+                        is_antigravity_subagent_transcript as _is_ag_sub_tr,
+                        mark_subagent as _mark_sub,
+                        subagent_gear_advisory as _sub_adv,
+                    )
+                    if (
+                        conversation_id
+                        and transcript_path
+                        and int(invocation_num or 0) <= 2
+                        and _classify_sess(conversation_id) != "subagent"
+                        and _is_ag_sub_tr(transcript_path)
+                    ):
+                        _mark_sub(conversation_id)
                     _sg_msg = _sub_adv(
                         conversation_id,
                         context_tokens=int(history_mass or 0),

@@ -35,11 +35,126 @@ def state_path() -> str:
     return os.path.join(resolve_data_dir(), STATE_FILENAME)
 
 
+_SUBAGENT_STATE_CACHE: Dict[str, Any] = {"path": "", "mtime_ns": -1, "data": {}}
+
+
+def _cached_load_state(path: str) -> Dict[str, Any]:
+    """mtime-keyed read of session_budgets.json so classify_session stays cheap."""
+    try:
+        st = os.stat(path)
+        mtime_ns = st.st_mtime_ns
+    except OSError:
+        return {}
+    if _SUBAGENT_STATE_CACHE["path"] == path and _SUBAGENT_STATE_CACHE["mtime_ns"] == mtime_ns:
+        return _SUBAGENT_STATE_CACHE["data"]
+    loaded = _load_state(path)
+    _SUBAGENT_STATE_CACHE["path"] = path
+    _SUBAGENT_STATE_CACHE["mtime_ns"] = mtime_ns
+    _SUBAGENT_STATE_CACHE["data"] = loaded
+    return loaded
+
+
+def _update_state_cache(path: str, state: Dict[str, Any]) -> None:
+    try:
+        mtime_ns = os.stat(path).st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+    _SUBAGENT_STATE_CACHE["path"] = path
+    _SUBAGENT_STATE_CACHE["mtime_ns"] = mtime_ns
+    _SUBAGENT_STATE_CACHE["data"] = state
+
+
+def mark_subagent(session_id: str, parent_id: str = "") -> None:
+    """Persistently tag a child session id (e.g. Antigravity UUID) as a subagent."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now = time.time()
+    path = state_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    lock_handle = None
+    lock_kind = ""
+    try:
+        lock_handle = open(path + ".lock", "a+", encoding="utf-8")
+        lock_kind = lock_file(lock_handle, 2.0)
+    except Exception:
+        lock_handle = None
+    try:
+        state = _prune(_load_state(path), now)
+        row = state.get(sid)
+        if not isinstance(row, dict):
+            row = {"calls": 0, "est_tokens": 0, "kind": "subagent",
+                   "started": now, "last_seen": now, "warned": False}
+        row["kind"] = "subagent"
+        row["is_subagent"] = True
+        if parent_id:
+            row["parent_id"] = str(parent_id)
+        row["last_seen"] = now
+        state[sid] = row
+        try:
+            write_text_atomic(path, json.dumps(state), fsync=False)
+            _update_state_cache(path, state)
+        except Exception as _ts_exc:
+            _ts_record_swallowed('session_budgets', _ts_exc)
+    finally:
+        if lock_handle is not None:
+            unlock_file(lock_handle, lock_kind)
+            try:
+                lock_handle.close()
+            except Exception:
+                pass
+
+
+def is_antigravity_subagent_transcript(transcript_path: str) -> bool:
+    """Detect an Antigravity child transcript from its head records (fail-open False).
+
+    Subagent transcripts never open with USER_INPUT; they receive their brief via
+    a SYSTEM_MESSAGE (source="SYSTEM") containing "[Message]" and "sender=".
+    """
+    tp = str(transcript_path or "").strip()
+    if not tp or not os.path.isfile(tp):
+        return False
+    try:
+        with open(tp, "rb") as fh:
+            chunk = fh.read(16384)
+    except OSError:
+        return False
+    saw_parent_msg = False
+    seen = 0
+    for raw_ln in chunk.splitlines():
+        line = raw_ln.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line.decode("utf-8", errors="replace"))
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        seen += 1
+        rtype = str(rec.get("type") or "")
+        if rtype == "USER_INPUT":
+            return False
+        if rtype == "SYSTEM_MESSAGE" and str(rec.get("source") or "") == "SYSTEM":
+            content = str(rec.get("content") or "")
+            if "[Message]" in content and "sender=" in content:
+                saw_parent_msg = True
+        if seen >= 6:
+            break
+    return saw_parent_msg
+
+
 def classify_session(session_id: str) -> str:
     """'subagent' for child session ids, 'main' otherwise."""
-    sid = str(session_id or "").lower()
+    sid_raw = str(session_id or "")
+    sid = sid_raw.lower()
     if re.search(r"(?:^|[:_\-/])subagents?(?:$|[:_\-/])", sid) or "/subagents/agent-" in sid:
         return "subagent"
+    if sid_raw:
+        entry = _cached_load_state(state_path()).get(sid_raw)
+        if isinstance(entry, dict) and entry.get("is_subagent"):
+            if time.time() - _safe_last_seen(entry.get("last_seen")) <= TTL_SECONDS:
+                return "subagent"
     return "main"
 
 
