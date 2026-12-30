@@ -2453,22 +2453,35 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             deduped = fget("_slice_dedup_response", _slice_dedup_response)(path, start_line, end_line)
             if deduped is not None:
                 try:
-                    _full_s, _err_s = fget("_read_line_slice", _read_line_slice)(path, start_line, end_line)
-                    _orig_dt = fget("count_tokens", count_tokens)(_full_s or "") if not _err_s else 0
-                    _opt_dt = fget("count_tokens", count_tokens)(swap_note + deduped)
-                    if _orig_dt > _opt_dt:
-                        tracker.record_event(
-                            session_id=fget("_mcp_session_id", _mcp_session_id)(),
-                            event_type="READ_DEDUPE",
-                            original_tokens=_orig_dt,
-                            optimized_tokens=_opt_dt,
-                            details={
-                                "file": fget("os", os).path.basename(path),
-                                "lines": f"{start_line or 1}-{end_line or ''}",
-                                "kind": "slice_dedup",
-                            },
-                            measurement="measured",
-                        )
+                    _first_d = 1 if start_line is None or start_line < 1 else int(start_line)
+                    _last_d = int(end_line) if end_line is not None else None
+                    _snap_lines = None
+                    if _last_d is not None and _last_d >= _first_d:
+                        try:
+                            _dkey = _shared._window_key(path)
+                        except OSError:
+                            _dkey = fget("os", os).path.abspath(path)
+                        with _shared._LAST_READ_WINDOWS_LOCK:
+                            _dsnap = _shared._READ_SNAPSHOTS.get(_dkey)
+                            if _dsnap is not None:
+                                _snap_lines = _dsnap[1]
+                    if _snap_lines is not None and _last_d is not None:
+                        _full_s = "\n".join(_snap_lines[_first_d - 1:_last_d])
+                        _orig_dt = fget("count_tokens", count_tokens)(_full_s)
+                        _opt_dt = fget("count_tokens", count_tokens)(swap_note + deduped)
+                        if _orig_dt > _opt_dt:
+                            tracker.record_event(
+                                session_id=fget("_mcp_session_id", _mcp_session_id)(),
+                                event_type="READ_DEDUPE",
+                                original_tokens=_orig_dt,
+                                optimized_tokens=_opt_dt,
+                                details={
+                                    "file": fget("os", os).path.basename(path),
+                                    "lines": f"{_first_d}-{_last_d}",
+                                    "kind": "slice_dedup",
+                                },
+                                measurement="measured",
+                            )
                 except Exception as _ts_exc:
                     _ts_record_swallowed('mcp.read_tools', _ts_exc)
                 return {"content": [{"type": "text", "text": swap_note + deduped}]}
@@ -2531,18 +2544,19 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         continuation = ""
         if cut:
             continuation = fget("_slice_continuation", _slice_continuation)(cut, requested_last, range_hash)
-        _raw_orig_tok = fget("count_tokens", count_tokens)(page_text)
+        _raw_page_text = page_text
         _slice_compacted = False
         if not force_full and page_text:
             _do_compact, _comp_gear = _raw_slice_compact_gear()
             if _do_compact:
                 _ext_s = fget("os", os).path.splitext(path)[1].lower()
                 page_text, _slice_compacted = _compact_raw_slice(page_text, _ext_s, slice_first, gear=_comp_gear)
+        _r_base = fget("os", os).path.basename(path)
+        _r_hdr_plain = f"// [TOCP Raw Slice: lines {range_label} of {_r_base}]\n"
+        _r_hdr = f"// [TOCP Raw Slice: lines {range_label} of {_r_base} · compacted]\n" if _slice_compacted else _r_hdr_plain
         delivered = (
             (prefetch_block or "")
-            + f"// [TOCP Raw Slice: lines {range_label} of {fget('os', os).path.basename(path)}"
-            + (" · compacted" if _slice_compacted else "")
-            + "]\n"
+            + _r_hdr
             + page_text
             + continuation
         )
@@ -2551,9 +2565,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             continuation = fget("_slice_continuation", _slice_continuation)(cut, requested_last)
             delivered = (
                 (prefetch_block or "")
-                + f"// [TOCP Raw Slice: lines {range_label} of {fget('os', os).path.basename(path)}"
-                + (" · compacted" if _slice_compacted else "")
-                + "]\n"
+                + _r_hdr
                 + page_text
                 + continuation
             )
@@ -2565,7 +2577,15 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         if _sym_tip:
             delivered += _sym_tip
         delivered_tokens = fget("count_tokens", count_tokens)(delivered)
-        _slice_orig_tok = max(delivered_tokens, _raw_orig_tok) if _slice_compacted else delivered_tokens
+        if _slice_compacted:
+            _slice_orig_tok = max(
+                delivered_tokens,
+                fget("count_tokens", count_tokens)(
+                    (prefetch_block or "") + _r_hdr_plain + _raw_page_text + continuation + (_sym_tip or "")
+                ),
+            )
+        else:
+            _slice_orig_tok = delivered_tokens
         tracker.record_event(
             session_id=fget("_mcp_session_id", _mcp_session_id)(),
             event_type="RAW_SLICE",
@@ -2799,7 +2819,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     _pf, page_text, cut = fget("_page_range_slice", _page_range_slice)(
                         "", fget("os", os).path.basename(path), 1, raw_content, range_hash
                     )
-                _raw_fb_orig_tok = fget("count_tokens", count_tokens)(page_text)
+                _raw_fb_page = page_text
                 _fb_compacted = False
                 if not force_full and page_text:
                     _do_compact, _comp_gear = _raw_slice_compact_gear()
@@ -2808,11 +2828,11 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                         page_text, _fb_compacted = _compact_raw_slice(page_text, _ext_s, 1, gear=_comp_gear)
                 last_line = (cut - 1) if cut else total_lines
                 fget("_remember_read_window", _remember_read_window)(path, 1, last_line)
+                _fb_base = fget("os", os).path.basename(path)
+                _fb_hdr_plain = f"// [TOCP Raw Slice: lines 1-{last_line} of {_fb_base}]\n"
                 header = (
-                    f"// [TOCP Raw Slice: lines 1-{last_line} of "
-                    f"{fget('os', os).path.basename(path)}"
-                    + (" · compacted" if _fb_compacted else "")
-                    + "]\n"
+                    f"// [TOCP Raw Slice: lines 1-{last_line} of {_fb_base} · compacted]\n"
+                    if _fb_compacted else _fb_hdr_plain
                 )
                 tail = fget("_slice_continuation", _slice_continuation)(cut, total_lines, range_hash) if cut else ""
                 delivered = header + page_text + tail
@@ -2820,7 +2840,13 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                     tail = fget("_slice_continuation", _slice_continuation)(cut, total_lines)
                     delivered = header + page_text + tail
                 delivered_tokens = fget("count_tokens", count_tokens)(delivered)
-                _fb_orig_tok = max(delivered_tokens, _raw_fb_orig_tok) if _fb_compacted else delivered_tokens
+                if _fb_compacted:
+                    _fb_orig_tok = max(
+                        delivered_tokens,
+                        fget("count_tokens", count_tokens)(_fb_hdr_plain + _raw_fb_page + tail),
+                    )
+                else:
+                    _fb_orig_tok = delivered_tokens
                 tracker.record_event(
                     session_id=fget("_mcp_session_id", _mcp_session_id)(),
                     event_type="RAW_SLICE",

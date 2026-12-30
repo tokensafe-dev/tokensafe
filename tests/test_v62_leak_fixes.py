@@ -174,6 +174,101 @@ class TestV62LeakFixes(unittest.TestCase):
         ev = tracker.get_last_event(read_tools._mcp_session_id(), "RAW_SLICE")
         self.assertIsNotNone(ev)
         self.assertGreater(int(ev["saved_tokens"]), 0)
+        # Counterfactual must include uncompacted header + raw page + tail (apples-to-apples).
+        self.assertGreater(int(ev["original_tokens"]), int(ev["optimized_tokens"]))
+
+    def test_slice_dedup_uses_snapshot_without_rereading_disk(self) -> None:
+        path = os.path.join(self._tmp.name, "snap.py")
+        body = "\n".join(f"item_{i} = {i}" for i in range(1, 51))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        with _shared._LAST_READ_WINDOWS_LOCK:
+            _shared._LAST_READ_WINDOWS.clear()
+            _shared._READ_SNAPSHOTS.clear()
+        _shared._remember_read_window(path, 1, 40)
+        tracker = MetricsTracker()
+        orig_fget = read_tools.fget
+        def _fail_reread(name, fb):
+            if name == "_read_line_slice":
+                raise AssertionError("slice_dedup must not re-read file from disk")
+            return orig_fget(name, fb)
+        with patch.object(read_tools, "fget", side_effect=_fail_reread):
+            res = read_tools.handle_smart_read_file(
+                "smart_read_file", {"path": path, "start_line": 1, "end_line": 40}, tracker, {}, False
+            )
+        text = res["content"][0]["text"]
+        self.assertIn("already delivered this session", text)
+        ev = tracker.get_last_event(read_tools._mcp_session_id(), "READ_DEDUPE")
+        self.assertIsNotNone(ev)
+        self.assertGreater(int(ev["saved_tokens"]), 0)
+
+    def test_raw_slice_compaction_counterfactual_includes_framing(self) -> None:
+        path = os.path.join(self._tmp.name, "framed.py")
+        lines = ["def f():"]
+        for i in range(6):
+            lines.append(f"    # redundant comment line number {i} explaining nothing")
+        lines.extend(["", "", "", "    return 1"])
+        for i in range(40):
+            lines.append(f"v_{i} = {i}")
+        body = "\n".join(lines)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        tracker = MetricsTracker()
+        fake_g2 = MagicMock(enabled=True, gear=2)
+        with patch.dict(os.environ, {"TOKENSAFE_COMPACT_RAW_SLICE": ""}, clear=False), \
+             patch("tokensafe.quota_autopilot.evaluate_autopilot", return_value=fake_g2):
+            res = read_tools.handle_smart_read_file(
+                "smart_read_file", {"path": path, "start_line": 1, "end_line": 50}, tracker, {}, False
+            )
+        text = res["content"][0]["text"]
+        self.assertIn("compacted", text)
+        ev = tracker.get_last_event(read_tools._mcp_session_id(), "RAW_SLICE")
+        self.assertIsNotNone(ev)
+        self.assertGreater(int(ev["saved_tokens"]), 0)
+        raw_slice_text = "\n".join(lines[:50]) + "\n"
+        expected_plain = f"// [TOCP Raw Slice: lines 1-50 of {os.path.basename(path)}]\n{raw_slice_text}"
+        self.assertEqual(int(ev["original_tokens"]), read_tools.count_tokens(expected_plain))
+
+    def test_pre_tool_use_scans_list_of_strings_replacement_for_secrets(self) -> None:
+        import subprocess
+        import sys
+        from pathlib import Path
+        hook_path = Path(__file__).resolve().parent.parent / "hooks" / "pre_tool_use.py"
+        # Build secret dynamically so static scanners do not flag this test file.
+        fake_tok = "sk-" + "proj-" + ("A1b2C3d4" * 6)
+        payload = {
+            "conversationId": "test-list-secret",
+            "workspacePaths": [self._tmp.name],
+            "toolCall": {
+                "name": "multi_replace_file_content",
+                "args": {
+                    "edits": [
+                        {
+                            "path": os.path.join(self._tmp.name, "cfg.py"),
+                            "hunks": [
+                                {
+                                    "target": "x = 1",
+                                    "replacement": ["x = 1", f"API_KEY = '{fake_tok}'"],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+        env = dict(os.environ)
+        env["TOKENSAFE_DATA_DIR"] = self._tmp.name
+        proc = subprocess.run(
+            [sys.executable, str(hook_path)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out.get("decision"), "deny", msg=out)
 
 if __name__ == "__main__":
     unittest.main()

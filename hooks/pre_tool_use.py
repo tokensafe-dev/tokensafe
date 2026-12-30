@@ -240,18 +240,24 @@ def _handle(payload: dict) -> dict:
             from tokensafe.adapter_core import guard_file_content
             chunks = []
 
-            def _walk(node):
+            def _collect_str_values(val, out):
+                if isinstance(val, str):
+                    out.append(val)
+                elif isinstance(val, list):
+                    for item in val:
+                        _collect_str_values(item, out)
+
+            def _walk_chunks(node, out):
                 if isinstance(node, dict):
                     for key, value in node.items():
                         if key.lower() in ("replacement", "new_string", "new_str",
                                            "content", "file_text", "replacementtext"):
-                            if isinstance(value, str):
-                                chunks.append(value)
+                            _collect_str_values(value, out)
                         else:
-                            _walk(value)
+                            _walk_chunks(value, out)
                 elif isinstance(node, list):
                     for item in node:
-                        _walk(item)
+                        _walk_chunks(item, out)
 
             per_file_entries: list[tuple[str, str]] = []
             raw_edits = args.get("edits")
@@ -263,19 +269,7 @@ def _handle(payload: dict) -> dict:
                     if not ep:
                         continue
                     echunks: list[str] = []
-                    def _walk_entry(node, out):
-                        if isinstance(node, dict):
-                            for k, v in node.items():
-                                if k.lower() in ("replacement", "new_string", "new_str",
-                                                 "content", "file_text", "replacementtext"):
-                                    if isinstance(v, str):
-                                        out.append(v)
-                                else:
-                                    _walk_entry(v, out)
-                        elif isinstance(node, list):
-                            for item in node:
-                                _walk_entry(item, out)
-                    _walk_entry(entry, echunks)
+                    _walk_chunks(entry, echunks)
                     per_file_entries.append((ep, "\n".join(echunks)))
             if per_file_entries:
                 for ep, etxt in per_file_entries:
@@ -283,7 +277,7 @@ def _handle(payload: dict) -> dict:
                     if sec["decision"] == "deny":
                         return {"decision": "deny", "reason": sec["reason"]}
             else:
-                _walk(args)
+                _walk_chunks(args, chunks)
                 raw_path = str(args.get("Path") or args.get("path") or "")
                 sec = guard_file_content(raw_path, "\n".join(chunks), "antigravity", conversation_id)
                 if sec["decision"] == "deny":
