@@ -95,23 +95,24 @@ class MiddlewarePinTest(unittest.TestCase):
         if not os.path.isdir(backend):
             self.skipTest("tokensafe-backend checkout not available")
         try:
-            tag = subprocess.run(
-                ["git", "-C", backend, "describe", "--tags", "--exact-match", "HEAD"],
+            tags = subprocess.run(
+                ["git", "-C", backend, "tag", "--points-at", "HEAD"],
                 capture_output=True,
                 text=True,
                 check=True,
                 timeout=10,
-            ).stdout.strip()
+            ).stdout.splitlines()
         except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
             self.skipTest("backend checkout is not at a release tag")
-        if tag != BACKEND_RELEASE_TAG:
-            self.skipTest(f"backend checkout is at {tag}, not {BACKEND_RELEASE_TAG}")
+        if BACKEND_RELEASE_TAG not in tags:
+            label = ", ".join(sorted(tags)) or "no tag"
+            self.skipTest(f"backend checkout is at {label}, not {BACKEND_RELEASE_TAG}")
         for kind, (rel_source, _, expected) in auto_inject._MIDDLEWARE.items():
             path = os.path.join(backend, rel_source)
             self.assertTrue(os.path.isfile(path), f"{kind}: {rel_source} is missing")
             with open(path, "rb") as handle:
                 actual = hashlib.sha256(handle.read()).hexdigest()
-            self.assertEqual(actual, expected, f"{kind}: pin does not match {tag}")
+            self.assertEqual(actual, expected, f"{kind}: pin does not match {BACKEND_RELEASE_TAG}")
 
 
 if __name__ == "__main__":
