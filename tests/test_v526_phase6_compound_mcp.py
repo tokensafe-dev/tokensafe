@@ -38,8 +38,8 @@ class Phase6CompoundMcpTests(unittest.TestCase):
         hprops = props["hunks"]["items"]["properties"]
         self.assertEqual(hprops["target"]["type"], ["string", "array"])
         self.assertEqual(hprops["replacement"]["type"], ["string", "array"])
-        self.assertEqual(props["op"]["enum"], ["delete", "move", "rename", "rename_workspace"])
-        self.assertLess(count_tokens(json.dumps(ae)), 920)
+        self.assertEqual(props["op"]["enum"], ["delete", "move", "rename"])
+        self.assertLess(count_tokens(json.dumps(ae)), 560)
 
     def test_adaptive_output_guard_scales_with_ctx_pct(self):
         _output_guard.set_adaptive_ctx_used_pct(20.0)
@@ -147,7 +147,7 @@ class Phase6CompoundMcpTests(unittest.TestCase):
         by_name = {t["name"]: t for t in protocol.TOOLS}
         for tool_name in ("scoped_search", "repo_map", "oumv"):
             props = by_name[tool_name]["inputSchema"]["properties"]
-            self.assertEqual(props.get("force_full", {}).get("type"), "boolean", tool_name)
+            self.assertEqual(props.get("force_full"), {"type": "boolean"}, tool_name)
 
         ws_a = os.path.join(self.tmp, "ws_a")
         ws_b = os.path.join(self.tmp, "ws_b")
