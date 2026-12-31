@@ -817,13 +817,77 @@ class TokenSafeGuard:
             r"""(?:^|[\s'"=(,/\\])((?:\.env(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]+\.env|\.npmrc|\.pypirc|\.netrc|\.pgpass|\.git-credentials|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|secrets\.(?:json|ya?ml|toml)))(?:$|[\s'")\]};,])""",
             re.IGNORECASE,
         )
-        for stage in stages:
+        def _stage_emits_env_names_only(next_stage: str) -> bool:
+            """Return True strictly when next_stage strips values and prints only env key names."""
+            try:
+                toks = shlex.split(next_stage.strip())
+            except ValueError:
+                return False
+            if not toks:
+                return False
+            prog = os.path.basename(toks[0])
+            args = toks[1:]
+            if prog == "cut":
+                # Accept `-d= -f1`, `-d = -f 1`, `-f1 -d=` (reject `-f2`, `-f1,2`, `-f1-`, etc.).
+                delim = None
+                fields = None
+                i = 0
+                while i < len(args):
+                    t = args[i]
+                    if t in ("-d", "--delimiter") and i + 1 < len(args):
+                        delim = args[i + 1]
+                        i += 2
+                    elif t.startswith("-d") and len(t) > 2:
+                        delim = t[2:]
+                        i += 1
+                    elif t.startswith("--delimiter="):
+                        delim = t.split("=", 1)[1]
+                        i += 1
+                    elif t in ("-f", "--fields") and i + 1 < len(args):
+                        fields = args[i + 1]
+                        i += 2
+                    elif t.startswith("-f") and len(t) > 2:
+                        fields = t[2:]
+                        i += 1
+                    elif t.startswith("--fields="):
+                        fields = t.split("=", 1)[1]
+                        i += 1
+                    else:
+                        return False
+                return delim == "=" and fields == "1"
+            if prog in ("awk", "gawk", "mawk"):
+                if len(args) == 2 and args[0] in ("-F=", "--field-separator=="):
+                    return re.sub(r"\s+", "", args[1]) == "{print$1}"
+                if len(args) == 3 and args[0] == "-F" and args[1] == "=":
+                    return re.sub(r"\s+", "", args[2]) == "{print$1}"
+                return False
+            if prog == "sed":
+                expr = args[0] if len(args) == 1 else (args[1] if len(args) == 2 and args[0] == "-e" else "")
+                return expr in ("s/=.*//", "s/=.*//g")
+            return False
+
+        for stage_idx, stage in enumerate(stages):
             # Catch bare `env` / `env | grep SECRET` / `env > out` BEFORE _stage_cmd_tokens strips `env`.
             raw_stage_toks = stage.strip().split()
             if raw_stage_toks and os.path.basename(raw_stage_toks[0].strip("'\"")) == "env":
                 rest = [t for t in raw_stage_toks[1:] if t]
-                has_exec = any(not t.startswith("-") and "=" not in t for t in rest)
-                if not has_exec:
+                has_redir = ">" in stage
+                _pre_redir = []
+                for _t in rest:
+                    if ">" in _t:
+                        break
+                    _pre_redir.append(_t)
+                has_exec = any(not t.startswith("-") and "=" not in t for t in _pre_redir)
+                names_only = False
+                if not rest and not has_redir and stage_idx + 1 < len(stages):
+                    nxt = stages[stage_idx + 1].strip()
+                    if _stage_emits_env_names_only(nxt):
+                        # Require an actual single pipe `|` (reject `&&`, `;`, `||`).
+                        pipe_re = re.compile(
+                            re.escape(stage.strip()) + r"\s*\|\s*(?!\|)" + re.escape(nxt)
+                        )
+                        names_only = bool(pipe_re.search(cmd))
+                if not has_exec and not names_only:
                     return GuardResult(
                         blocked=True,
                         check_name="SECRET_FILE_READ",

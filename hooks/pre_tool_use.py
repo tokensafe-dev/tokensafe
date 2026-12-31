@@ -49,7 +49,42 @@ def _read_image_reads_state(state_path: str) -> dict:
         return {}
 
 
-def _image_read_policy(path: str, session_id: str = "") -> tuple:
+def _note_native_edit_count(path: str, session_id: str = "") -> int:
+    """Increment and return how many times native edit_file touched `path` this session."""
+    if not path or not session_id:
+        return 0
+    try:
+        from contextlib import ExitStack
+        from tokensafe.atomic_io import write_text_atomic
+        from tokensafe.bounded_flock import lock_file as _lf_lock, unlock_file as _lf_unlock
+        from tokensafe.paths import resolve_data_dir
+
+        state_path = os.path.join(resolve_data_dir(), "native_edits.json")
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        with ExitStack() as stack:
+            lock_fh = stack.enter_context(open(state_path + ".lock", "a+b"))
+            _lk = _lf_lock(lock_fh, 1.0)
+            if _lk:
+                stack.callback(_lf_unlock, lock_fh, _lk)
+            try:
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    state = json.load(fh)
+                if not isinstance(state, dict):
+                    state = {}
+            except (OSError, ValueError):
+                state = {}
+            key = f"{session_id}::{os.path.realpath(path)}"
+            count = int(state.get(key) or 0) + 1
+            state[key] = count
+            if len(state) > 500:
+                state = dict(list(state.items())[-500:])
+            write_text_atomic(state_path, json.dumps(state), fsync=False)
+            return count
+    except Exception:
+        return 0
+
+
+def _image_read_policy(path: str, session_id: str = "", return_reread: bool = False) -> tuple:
     """Adaptive edge policy: re-reads -> 512, duplicate pixels -> 384, ramp 1024->768->512."""
     env_override = os.environ.get("TOKENSAFE_IMAGE_MAX_EDGE", "").strip()
     if env_override:
@@ -112,16 +147,16 @@ def _image_read_policy(path: str, session_id: str = "") -> tuple:
                 state.update(saved_meta)
             write_text_atomic(state_path, json.dumps(state), fsync=False)
             if dup_name:
-                return 384, dup_name
+                return (384, dup_name, True) if return_reread else (384, dup_name)
             if count > 0:
-                return 512, None
+                return (512, None, True) if return_reread else (512, None)
             if total <= 2:
-                return 1024, None
+                return (1024, None, False) if return_reread else (1024, None)
             if total <= 6:
-                return 768, None
-            return 512, None
+                return (768, None, False) if return_reread else (768, None)
+            return (512, None, False) if return_reread else (512, None)
     except Exception:
-        return 1024, None
+        return (1024, None, False) if return_reread else (1024, None)
 
 
 def _image_read_edge(path: str, session_id: str = "") -> int:
@@ -300,6 +335,18 @@ def _handle(payload: dict) -> dict:
         if enforcement["decision"] == "deny":
             _trigger_bg_sync()
             return {"decision": "deny", "reason": enforcement["reason"]}
+        _ne_path = _resolve_hook_path(
+            str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or ""),
+            hook_cwd,
+        )
+        _ne_count = _note_native_edit_count(_ne_path, conversation_id)
+        if _ne_count >= 3:
+            _prev_r = str(response.get("reason") or "")
+            _ne_note = (
+                f"TokenSafe: edit #{_ne_count} to {os.path.basename(_ne_path)} via native {tool_name} — "
+                "batch subsequent edits into one tokensafe:apply_edits call."
+            )
+            response["reason"] = f"{_prev_r} | {_ne_note}" if _prev_r else _ne_note
 
     tracker = MetricsTracker()
     quota = LicenseManager.check_quota(tracker)
@@ -534,11 +581,13 @@ def _handle(payload: dict) -> dict:
         if path and os.path.exists(path) and is_image_file(path):
             try:
                 from tokensafe.image_downscale import ImageDownscaler
-                edge, dup_name = _image_read_policy(path, conversation_id)
+                edge, dup_name, is_reread = _image_read_policy(path, conversation_id, return_reread=True)
                 opt_res = ImageDownscaler.optimize(path, max_edge=edge)
                 if opt_res.get("success") and opt_res.get("was_downscaled"):
                     response["overwrite"] = {path_key: opt_res["optimized_path"]}
-                    dup_note = f" — identical pixel content to earlier screenshot '{dup_name}'" if dup_name else ""
+                    dup_note = f" — identical pixel content to earlier screenshot '{dup_name}'" if dup_name else (
+                        " (re-read of unchanged image — reuse earlier findings if pixels are unchanged)" if is_reread else ""
+                    )
                     response["reason"] = f"Token Optimizer: Downscaled image to {opt_res['new_dimensions']} (Saved ~{opt_res['saved_tokens']} vision tokens){dup_note}"
                     tracker.record_event(
                         session_id=conversation_id,
@@ -553,7 +602,12 @@ def _handle(payload: dict) -> dict:
                         }
                     )
                 else:
-                    response["reason"] = "Token Optimizer: image read passed through (text slicing skipped)"
+                    if dup_name:
+                        response["reason"] = f"Token Optimizer: duplicate image matching '{dup_name}' — reuse earlier visual findings to save vision tokens"
+                    elif is_reread:
+                        response["reason"] = "Token Optimizer: re-read of previously viewed image — reuse earlier visual findings to save vision tokens"
+                    else:
+                        response["reason"] = "Token Optimizer: image read passed through (text slicing skipped)"
             except Exception:
                 pass
             return _read_done()
@@ -788,12 +842,13 @@ def _handle(payload: dict) -> dict:
         except Exception:
             pass
         if guard_res.blocked:
+            _guard_orig = 0 if guard_res.check_name == "SECRET_FILE_READ" else count_tokens(cmd)
             tracker.record_event(
                 session_id=conversation_id,
                 event_type=f"GUARD_{guard_res.check_name}",
-                original_tokens=count_tokens(cmd),
+                original_tokens=_guard_orig,
                 optimized_tokens=0,
-                details={"cmd": cmd[:100], "reason": guard_res.reason}
+                details={"cmd": cmd[:200], "reason": guard_res.reason}
             )
             _trigger_bg_sync()
             return {"decision": "deny", "reason": f"🛡️ TokenSafe Guard: {guard_res.reason}"}
@@ -884,8 +939,8 @@ def _handle(payload: dict) -> dict:
                 original_tokens=est_saved + 50,
                 optimized_tokens=50,
                 details={
-                    "original_cmd": cmd[:50],
-                    "sanitized_cmd": new_cmd[:50],
+                    "original_cmd": cmd[:200],
+                    "sanitized_cmd": new_cmd[:200],
                     "reason": reason,
                     "rule_class": rep_class if repaired else 0,
                 }

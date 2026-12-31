@@ -9,7 +9,7 @@ UNIFIED_TOKENSAFE_RULE = """
 5. Tests: Run tests via 'tokensafe tests [cmd]' or 'tokensafe wrap "<cmd>"' (no watch mode); audit via 'tokensafe doctor --audit-recent'.
 6. Context: `session_context` — harness warns at fold threshold (`budget` on demand); `compact` on `warning`/`critical`; `remember`/`recall`/`mistakes`/`prune`.
 7. Secrets: no hardcoded fallbacks in `os.environ.get`/`os.getenv`/`process.env`.
-8. Footer (English): append last `⚡ **TokenSafe**` line verbatim (or `session_context(action='turn')`); print "MCP not attached" only if absent from tool list.
+8. Footer (English, only if a TokenSafe MCP tool ran this turn): append last `⚡ **TokenSafe**` line verbatim (never call `session_context(action='turn')` solely for the footer); print "MCP not attached" only if absent from tool list.
 9. OUMV: `oumv` `status` (no target), `brief(target)`, `understand(query='impact')`; `tokensafe dev --detach` starts live Vite bridge.
 10. String Catalogs: never read whole catalogs; use `tokensafe dict lint --locale <l> --base en --json` and `dict apply --dry-run`.
 """

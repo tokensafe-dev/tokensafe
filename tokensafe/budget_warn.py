@@ -137,7 +137,12 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
         if not (band == "critical" and cur_pct >= 150.0 and int(cur_pct // 50) > int(prev_pct // 50)):
             return {}
         if prev_used > 0:
-            min_growth = 60_000 if (turn_id > 0 and prev_turn_id == turn_id) else 40_000
+            window_for_growth = int(budget.get("window_tokens") or 0)
+            win_pct_cur = float(budget.get("used_pct") or 0.0)
+            if window_for_growth >= 500_000 and win_pct_cur < 30.0 and prev_pct >= 200.0:
+                min_growth = 80_000
+            else:
+                min_growth = 60_000 if (turn_id > 0 and prev_turn_id == turn_id) else 40_000
             if (used - prev_used) < min_growth:
                 return {}
     escalated = band == "critical" and cur_pct >= 150.0
@@ -168,10 +173,12 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
     else:
         action = str(budget.get("recommendation") or "")
     window = int(budget.get("window_tokens") or 0)
+    win_pct = budget.get("used_pct")
+    win_label = f"window {window:,} ({win_pct}%)" if win_pct is not None and window > 0 else f"window {window:,}"
     lead = "🚨 **Context Budget (URGENT):**" if escalated else "🧠 **Context Budget:**"
     text = (
-        f"{lead}{autopilot_note} ~{budget_pct}% of the fold budget measured "
-        f"({int(used):,}/{int(limit):,} tokens; window {window:,}). {action}"
+        f"{lead}{autopilot_note} ~{budget_pct}% of fold budget "
+        f"({int(used):,}/{int(limit):,} tokens; {win_label} measured). {action}"
     )
     try:
         tracker.record_event(
