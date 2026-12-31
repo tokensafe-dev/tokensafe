@@ -423,7 +423,7 @@ def _run_long_and_loop(scenarios: List[str], budget_usd: float) -> Dict[str, Any
                 {"role": "tool", "tool_call_id": "e3", "content": "Error: connection refused on port 9999"},
             ]
             probe_msgs = json.loads(json.dumps(lmsgs))
-            _, lstats = loop_breaker.detect_and_nudge_loop(probe_msgs)
+            probe_msgs, lstats = loop_breaker.detect_and_nudge_loop(probe_msgs)
             assert lstats["nudged"] and loop_breaker.LOOP_MARKER in str(probe_msgs[-1]["content"])
             code, resp = _post_json(url, api_key, {"model": _DEEPSEEK_MODEL, "messages": lmsgs, "tools": tools[:4], "max_tokens": 64, "temperature": 0})
             assert code == 200, f"loop HTTP {code}: {resp}"

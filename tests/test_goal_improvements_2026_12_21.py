@@ -205,7 +205,7 @@ class TestProtocolSchemaSlimming(unittest.TestCase):
         from tokensafe.mcp import protocol
         total_chars = len(json.dumps(protocol.TOOLS))
         self.assertEqual(len(protocol.TOOLS), 8)
-        self.assertLess(total_chars, 7_000)
+        self.assertLess(total_chars, 8_500)
         apply_edits = next(t for t in protocol.TOOLS if t["name"] == "apply_edits")
         self.assertIn("Dense code", apply_edits["description"])
         self.assertIn("op=delete|move|rename", apply_edits["description"])

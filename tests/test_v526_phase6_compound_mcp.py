@@ -38,7 +38,7 @@ class Phase6CompoundMcpTests(unittest.TestCase):
         hprops = props["hunks"]["items"]["properties"]
         self.assertEqual(hprops["target"]["type"], ["string", "array"])
         self.assertEqual(hprops["replacement"]["type"], ["string", "array"])
-        self.assertEqual(props["op"]["enum"], ["delete", "move", "rename"])
+        self.assertEqual(props["op"]["enum"], ["delete", "move", "rename", "rename_workspace"])
         self.assertLess(count_tokens(json.dumps(ae)), 560)
 
     def test_adaptive_output_guard_scales_with_ctx_pct(self):

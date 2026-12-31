@@ -283,7 +283,7 @@ class RejectPolicyTest(unittest.TestCase):
         self.assertTrue(compact["apply_edits"]["annotations"]["destructiveHint"])
         self.assertTrue(compact["apply_edits"].get("title"))
         op_enum = compact["apply_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]["op"]["enum"]
-        self.assertEqual(op_enum, ["delete", "move", "rename"])
+        self.assertEqual(op_enum, ["delete", "move", "rename", "rename_workspace"])
         for name in ("edit_file", "delete_range", "move_range", "rename_symbol"):
             self.assertNotIn(name, compact)
             self.assertIn(name, full)

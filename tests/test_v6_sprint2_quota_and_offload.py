@@ -11,7 +11,7 @@ from tokensafe.proxy_pkg import micro_offload
 
 class TestV6Sprint2(unittest.TestCase):
     def setUp(self):
-        self._td = tempfile.TemporaryDirectory()
+        self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self._env = patch.dict(os.environ, {"TOKENSAFE_DATA_DIR": self._td.name}, clear=False)
         self._env.start()
         os.environ.pop("TOKENSAFE_QUOTA_PLAN", None)

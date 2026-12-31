@@ -115,6 +115,47 @@ class TestSchemaBudget(unittest.TestCase):
             f"the {len(FULL_TOOLS)} full-profile schemas cost {total} B",
         )
 
+class TestSchemaRuntimeContracts(unittest.TestCase):
+    """Ensure advertised enums stay in sync with runtime dispatch tables."""
+
+    def test_default_tool_enums_cover_runtime_actions(self):
+        from tokensafe.mcp import protocol
+        from tokensafe.mcp.oumv_tools import _OUMV_ACTIONS
+        from tokensafe.mcp.context_tools import _HELPER_ACTIONS
+
+        by_name = {t["name"]: t for t in TOOLS}
+        self.assertTrue(
+            set(_OUMV_ACTIONS).issubset(
+                set(by_name["oumv"]["inputSchema"]["properties"]["action"]["enum"])
+            )
+        )
+        self.assertTrue(
+            set(protocol._OPS_SESSION_ACTIONS).issubset(
+                set(by_name["session_context"]["inputSchema"]["properties"]["action"]["enum"])
+            )
+        )
+        self.assertTrue(
+            set(_HELPER_ACTIONS).issubset(
+                set(by_name["run_helper"]["inputSchema"]["properties"]["action"]["enum"])
+            )
+        )
+        self.assertTrue(
+            {"delete", "move", "rename", "rename_workspace"}.issubset(
+                set(by_name["apply_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]["op"]["enum"])
+            )
+        )
+
+    def test_dict_clause_trimming_on_run_helper(self):
+        from unittest.mock import patch
+        from tokensafe.mcp import protocol
+
+        with patch.object(protocol, "_workspace_root", return_value=""):
+            adapted = protocol._adapt_tools_for_workspace(TOOLS)
+        rh = next(t for t in adapted if t["name"] == "run_helper")
+        self.assertNotIn("dict", rh["description"])
+        self.assertNotIn("i18n", rh["description"])
+        self.assertIn("guard is not a sandbox", rh["description"])
+
 
 if __name__ == "__main__":
     unittest.main()
