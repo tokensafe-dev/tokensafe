@@ -406,7 +406,7 @@ def _adapt_tools_for_workspace(tools: List[Dict[str, Any]]) -> List[Dict[str, An
         if t.get("name") == "run_helper":
             nt = dict(t)
             desc = str(nt.get("description") or "")
-            desc = re.sub(r"\|\s*dict\b|dict\s*\|", "", desc)
+            desc = re.sub(r",\s*dict\s*\([^)]*\)|\|\s*dict\b|dict\s*\|", "", desc)
             nt["description"] = re.sub(r"\s{2,}", " ", desc).strip()
             out.append(nt)
         else:
