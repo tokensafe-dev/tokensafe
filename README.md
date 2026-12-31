@@ -26,6 +26,7 @@
   <a href="https://github.com/tokensafe-dev/tokensafe/stargazers"><img src="https://img.shields.io/github/stars/tokensafe-dev/tokensafe?style=flat-square&color=334155" alt="Stars"></a>
   <a href="https://github.com/tokensafe-dev/tokensafe/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-0F766E?style=flat-square" alt="License"></a>
   <a href="https://tokensafe.dev/pricing"><img src="https://img.shields.io/badge/Team_Trial-7_Days_Free-10B981?style=flat-square" alt="Trial"></a>
+  <a href="https://glama.ai/mcp/servers/tokensafe-dev/tokensafe"><img src="https://glama.ai/mcp/servers/tokensafe-dev/tokensafe/badges/score.svg" alt="Glama MCP score"></a>
 </p>
 
 <p align="center">
@@ -37,6 +38,7 @@
   <a href="https://tokensafe.dev/blog">Guides</a> &bull;
   <a href="#pricing">Pricing</a> &bull;
   <a href="https://tokensafe.dev/docs">Docs</a> &bull;
+  <a href="https://glama.ai/mcp/servers/tokensafe-dev/tokensafe">Glama MCP</a> &bull;
   <a href="https://tokensafe.dev">Website</a>
 </p>
 
