@@ -53,7 +53,7 @@ CI (`.github/workflows/test.yml`) also runs `mypy` over hardened core modules, `
 Before submitting changes, keep new dependencies minimal: the AST, proxy, MCP, and telemetry engines run strictly on the Python standard library, with `cryptography>=49.0.0` (see `requirements.txt` / `pyproject.toml`) as the single *required* runtime dependency for Ed25519 offline license verification and fail-closed RS256 Clerk session verification. `tree-sitter` grammars and `Pillow` are optional accelerators and must keep their stdlib fallbacks (`tokensafe/treesitter_backend.py`, `tokensafe/image_downscale.py`) working when absent. Installed interpreters come from `bin/tokensafe.js`: system CPython, then `~/.tokensafe/venv`, then the pinned managed runtime in `bin/python-runtime.json` (SHA-256 verified, downloaded only when no CPython 3.10+ exists).
 
 <!-- tokensafe -->
-<!-- tokensafe:rules v6.0.11 -->
+<!-- tokensafe:rules v6.0.12 -->
 ## TOKENSAFE GRAPH-FIRST PROTOCOL
 1. Search: `scoped_search` (`query`+`scope` or `queries[]`; pass `root` in multi-repo); never raw `grep`/`rg`/`find`.
 2. Read: `smart_read_file` (`path`+`symbol`, `endpoint='POST /api/x'`, `targets[]`, `package_name`); `force_full=true` after pointer/compaction.
