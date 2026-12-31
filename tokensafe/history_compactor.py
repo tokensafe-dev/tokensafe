@@ -394,6 +394,14 @@ def _goal_text(step: dict) -> str:
     return _extract_step_text(step)
 
 
+_BARE_SLASH_CMD_RE = re.compile(r"^/[a-zA-Z][a-zA-Z0-9_-]*$")
+
+
+def _is_bare_slash_command(cleaned: str) -> bool:
+    """True for control commands like `/compact` or `/clear` with no task text."""
+    return bool(cleaned and _BARE_SLASH_CMD_RE.match(cleaned.strip()))
+
+
 def _clean_goal_text(text: str) -> str:
     """Extracts a clean, single-sentence goal from raw user text or prompt."""
     if not text:
@@ -531,12 +539,12 @@ def _apply_transcript_line(state: Dict[str, Any], line: str) -> None:
         prompt = _goal_text(step)
         if prompt and not _is_injected_prompt(prompt):
             cleaned = _clean_goal_text(prompt)
-            if cleaned:
+            if cleaned and not _is_bare_slash_command(cleaned):
                 state["goal"] = cleaned
                 state["goal_full"] = _full_goal_text(prompt)
     if not state["fallback_goal"] and not _is_injected_prompt(text):
         cleaned = _clean_goal_text(text)
-        if cleaned and len(cleaned) > 15:
+        if cleaned and len(cleaned) > 15 and not _is_bare_slash_command(cleaned):
             state["fallback_goal"] = cleaned
 
     calls = _extract_step_tool_calls(step)
@@ -684,7 +692,7 @@ class HistoryCompactor:
                 if not raw_txt or _is_injected_prompt(raw_txt):
                     continue
                 cleaned = _clean_goal_text(raw_txt)
-                if cleaned:
+                if cleaned and not _is_bare_slash_command(cleaned):
                     active_goal = cleaned
                     active_request_full = _full_goal_text(raw_txt)
                     break

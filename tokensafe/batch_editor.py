@@ -183,6 +183,21 @@ def _is_allowed_agent_scratch_file(real_rep: str) -> bool:
         return False
 
 
+def _catalog_edit_hint(rel_path: str) -> str:
+    """When an edit fails on a string catalog, point directly at `dict` helper."""
+    try:
+        from tokensafe.format_parsers.i18n_strings import StringCatalogReducer
+        if rel_path and StringCatalogReducer.is_string_catalog(rel_path):
+            return (
+                " This is a string catalog: use "
+                "run_helper(action='dict', command='apply --locale <l> --patch @patch.json') "
+                "after --dry-run instead of inline hunks."
+            )
+    except Exception:
+        pass
+    return ""
+
+
 def _vcs_segment(path: str, base: str) -> str:
     for part in _rel_segments(path, base):
         if part in _VCS_STATE_SEGMENTS:
@@ -1822,6 +1837,7 @@ def _execute_batch_edits_impl(
             continue
 
         # Hunk edit mode
+        _cat_hint = _catalog_edit_hint(rel_path)
         if isinstance(hunks, str):
             # A JSON string here means the host lost the array while parsing the
             # payload; the generic "non-empty hunks array" message read as if the
@@ -1832,6 +1848,7 @@ def _execute_batch_edits_impl(
                     "'hunks' arrived as a string, not an array: the JSON payload was not parsed "
                     "cleanly. Retry with one small hunk as a real array "
                     "(hunks=[{start_line, end_line, replacement:[...]}])."
+                    + _cat_hint
                 ),
             })
             continue
@@ -1842,6 +1859,7 @@ def _execute_batch_edits_impl(
                     "Must specify either 'create' string or non-empty 'hunks' array. "
                     "Example: {\"path\": \"" + rel_path + "\", \"hunks\": [{\"start_line\": 1, \"end_line\": 1, "
                     "\"replacement\": [\"...\"]}]} (or pass replacement_file for multi-line/regex edits)."
+                    + _cat_hint
                 ),
             })
             continue
@@ -1993,6 +2011,7 @@ def _execute_batch_edits_impl(
                         "(e.g. '.tokensafe_tmp_patch.txt') or your conversation scratch/ directory "
                         "and pass replacement_file with start_line/end_line "
                         "(or use delete_range/move_range/rename_symbol when no replacement text is needed)."
+                        + _cat_hint
                     )
                 else:
                     msg = f"Hunk #{hunk_idx+1} is not a valid dictionary (got {type(hunk).__name__})."
