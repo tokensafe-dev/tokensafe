@@ -559,16 +559,23 @@ def _build_digest(
 
     pointers = 0
     if ranked:
-        lines.append("Dropped context (expand one with tokensafe recall --id <session>:<index>):")
-        used = sum(len(part) + 1 for part in lines)
-        for _score, turn in ranked[:pointer_limit]:
-            line = f"- [{turn.role} #{turn.index}] {_snippet(turn.text or turn.tool_text)} (id {turn.key})"
-            if used + len(line) + 1 > max_chars:
-                break
-            lines.append(line)
-            used += len(line) + 1
-            pointers += 1
-
+        norm_goal = " ".join((goal or "").split()).lower()
+        filtered_ranked = []
+        for _score, turn in ranked:
+            norm_turn = " ".join(str(turn.text or turn.tool_text or "").split()).lower()
+            if norm_goal and len(norm_goal) >= 16 and norm_goal in norm_turn:
+                continue
+            filtered_ranked.append((_score, turn))
+        if filtered_ranked:
+            lines.append("Dropped context (expand one with tokensafe recall --id <session>:<index>):")
+            used = sum(len(part) + 1 for part in lines)
+            for _score, turn in filtered_ranked[:pointer_limit]:
+                line = f"- [{turn.role} #{turn.index}] {_snippet(turn.text or turn.tool_text)} (id {turn.key})"
+                if used + len(line) + 1 > max_chars:
+                    break
+                lines.append(line)
+                used += len(line) + 1
+                pointers += 1
     text = "\n".join(lines)[:max_chars]
     return text, {
         "decisions": decisions_count,

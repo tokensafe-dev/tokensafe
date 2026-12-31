@@ -1606,3 +1606,107 @@ def consume_audit_note(workspace: str) -> str:
         )
     except Exception:
         return ""
+
+
+def _pending_advisories_path() -> str:
+    from tokensafe.paths import resolve_data_dir
+    return os.path.join(resolve_data_dir(), "pending_advisories.json")
+
+
+def queue_pending_advisory(session_id: str, note: str, ttl_s: float = 600.0) -> None:
+    """Queue a concise one-shot advisory for the next PreInvocation hook.
+
+    Antigravity ignores ``reason`` on PreToolUse ``decision: "allow"`` responses,
+    so non-blocking optimization nudges (repeated native edits, duplicate PNG
+    reads, large full-file rewrites) must ride the next PreInvocation
+    ``injectSteps`` payload to reach the model.
+    """
+    sid = str(session_id or "").strip()
+    msg = " ".join(str(note or "").split()).strip()[:200]
+    if not sid or not msg:
+        return
+    try:
+        import time as _time
+        from contextlib import ExitStack
+        from tokensafe.atomic_io import write_text_atomic
+        from tokensafe.bounded_flock import lock_file as _lf_lock, unlock_file as _lf_unlock
+
+        path = _pending_advisories_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        now = _time.time()
+        with ExitStack() as stack:
+            lock_fh = stack.enter_context(open(path + ".lock", "a+b"))
+            lk = _lf_lock(lock_fh, 1.0)
+            if lk:
+                stack.callback(_lf_unlock, lock_fh, lk)
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    store = json.load(fh)
+                if not isinstance(store, dict):
+                    store = {}
+            except (OSError, ValueError):
+                store = {}
+            fresh_store: Dict[str, Any] = {}
+            for k, items in list(store.items())[-64:]:
+                if not isinstance(items, list):
+                    continue
+                kept = [
+                    it for it in items
+                    if isinstance(it, dict) and (now - float(it.get("ts") or 0.0)) <= ttl_s
+                ][-10:]
+                if kept:
+                    fresh_store[str(k)] = kept
+            cur = fresh_store.get(sid, [])
+            if not any(it.get("note") == msg for it in cur):
+                cur.append({"note": msg, "ts": round(now, 3)})
+                fresh_store[sid] = cur[-10:]
+            write_text_atomic(path, json.dumps(fresh_store, ensure_ascii=False), fsync=False)
+    except Exception as _ts_exc:
+        _ts_record_swallowed("protocol_enforcement", _ts_exc)
+
+
+def drain_pending_advisories(session_id: str, max_items: int = 3, ttl_s: float = 600.0) -> List[str]:
+    """Pop and return up to ``max_items`` fresh one-shot advisories for ``session_id``."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return []
+    path = _pending_advisories_path()
+    if not os.path.isfile(path):
+        return []
+    try:
+        import time as _time
+        from contextlib import ExitStack
+        from tokensafe.atomic_io import write_text_atomic
+        from tokensafe.bounded_flock import lock_file as _lf_lock, unlock_file as _lf_unlock
+
+        now = _time.time()
+        with ExitStack() as stack:
+            lock_fh = stack.enter_context(open(path + ".lock", "a+b"))
+            lk = _lf_lock(lock_fh, 1.0)
+            if lk:
+                stack.callback(_lf_unlock, lock_fh, lk)
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    store = json.load(fh)
+                if not isinstance(store, dict):
+                    return []
+            except (OSError, ValueError):
+                return []
+            items = store.pop(sid, None)
+            if not items:
+                return []
+            valid = [
+                str(it.get("note") or "")
+                for it in items
+                if isinstance(it, dict) and (now - float(it.get("ts") or 0.0)) <= ttl_s and it.get("note")
+            ]
+            if store:
+                write_text_atomic(path, json.dumps(store, ensure_ascii=False), fsync=False)
+            else:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            return valid[-max_items:]
+    except Exception:
+        return []

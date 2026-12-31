@@ -143,9 +143,9 @@ class TestPreToolUseAuditFixes(unittest.TestCase):
                 e2, d2, rr2 = pre_tool_use._image_read_policy(img, "s-img", return_reread=True)
             self.assertFalse(rr1)
             self.assertTrue(rr2)
-            self.assertEqual(e2, 512)
+            self.assertEqual(e2, 384)
             self.assertIsNone(d1)
-            self.assertIsNone(d2)
+            self.assertEqual(d2, "shot.png")
 
 
 if __name__ == "__main__":

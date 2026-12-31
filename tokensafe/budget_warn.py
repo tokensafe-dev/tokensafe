@@ -133,6 +133,24 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
         cur_pct = float(budget_pct)
     except (TypeError, ValueError):
         cur_pct = 0.0
+    # Suppress immediate post-compaction churn: after a fresh COMPACTION_RECOVERY,
+    # let the session grow back past 60k tokens (and >= 20% of a >= 500k window)
+    # before re-emitting BUDGET_WARNING.
+    try:
+        last_rec = tracker.get_last_event(session_id, "COMPACTION_RECOVERY") or {}
+        rec_id = int(last_rec.get("id") or 0) if isinstance(last_rec, dict) else 0
+        warn_id = int(already.get("id") or 0) if isinstance(already, dict) else 0
+        win_tokens_chk = int(budget.get("window_tokens") or 0)
+        raw_win_pct = budget.get("used_pct")
+        win_pct_chk = (
+            float(raw_win_pct)
+            if raw_win_pct is not None
+            else (used * 100.0 / win_tokens_chk if win_tokens_chk > 0 else 0.0)
+        )
+        if rec_id > 0 and rec_id >= warn_id and used < 60_000 and (win_tokens_chk <= 0 or win_pct_chk < 25.0):
+            return {}
+    except Exception:
+        pass
     if prev_band == band:
         if not (band == "critical" and cur_pct >= 150.0 and int(cur_pct // 50) > int(prev_pct // 50)):
             return {}

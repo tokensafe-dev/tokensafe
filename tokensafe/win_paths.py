@@ -137,10 +137,27 @@ _PLUGIN_SEGMENTS = (
 
 
 def is_plugin_dir(path: str) -> bool:
-    """True inside an agent plugin/config directory (both separators)."""
+    """True inside an agent plugin/config directory (both separators).
+
+    Antigravity creates user scratch projects under
+    ``~/.gemini/antigravity/scratch/<project>/``. That subdirectory is a real
+    working project (not host state or plugin code), so only the bare
+    ``scratch`` root and every other ``.gemini/antigravity`` subtree (``brain``,
+    ``mcp``, ``plugins``, etc.) stay flagged.
+    """
     if not path:
         return True
-    return any(_has_segment_sequence(path, sequence) for sequence in _PLUGIN_SEGMENTS)
+    parts = path_segments(path)
+    is_scratch_project = any(
+        parts[idx:idx + 3] == [".gemini", "antigravity", "scratch"]
+        and idx + 3 < len(parts)
+        for idx in range(len(parts) - 3)
+    )
+    return any(
+        _has_segment_sequence(path, sequence)
+        for sequence in _PLUGIN_SEGMENTS
+        if not (is_scratch_project and sequence == (".gemini", "antigravity"))
+    )
 
 
 def transient_roots() -> List[str]:

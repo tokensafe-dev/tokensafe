@@ -128,7 +128,7 @@ def _image_read_policy(path: str, session_id: str = "", return_reread: bool = Fa
             if not isinstance(hashes, dict):
                 hashes = {}
             dup_name = None
-            if sha16 and sha16 in hashes and count == 0:
+            if sha16 and sha16 in hashes:
                 dup_name = str(hashes[sha16])
             if count == 0:
                 total = int(state.get(total_key) or 0) + 1
@@ -340,13 +340,18 @@ def _handle(payload: dict) -> dict:
             hook_cwd,
         )
         _ne_count = _note_native_edit_count(_ne_path, conversation_id)
-        if _ne_count >= 3:
+        if _ne_count in (3, 6, 10) or (_ne_count >= 15 and _ne_count % 5 == 0):
             _prev_r = str(response.get("reason") or "")
             _ne_note = (
                 f"TokenSafe: edit #{_ne_count} to {os.path.basename(_ne_path)} via native {tool_name} — "
                 "batch subsequent edits into one tokensafe:apply_edits call."
             )
             response["reason"] = f"{_prev_r} | {_ne_note}" if _prev_r else _ne_note
+            try:
+                from tokensafe.protocol_enforcement import queue_pending_advisory
+                queue_pending_advisory(conversation_id, _ne_note)
+            except Exception:
+                pass
 
     tracker = MetricsTracker()
     quota = LicenseManager.check_quota(tracker)
@@ -458,6 +463,16 @@ def _handle(payload: dict) -> dict:
             _trigger_bg_sync()
             _dec = "force_ask" if verdict["decision"] == "ask" else verdict["decision"]
             return {"decision": _dec, "reason": verdict["reason"]}
+        if int(verdict.get("overspend_tokens") or 0) >= 1000 or (int(verdict.get("content_tokens") or 0) >= 4000 and path and os.path.isfile(path)):
+            try:
+                from tokensafe.protocol_enforcement import queue_pending_advisory
+                queue_pending_advisory(
+                    conversation_id,
+                    f"Large overwrite of {os.path.basename(path)} (~{int(verdict.get('content_tokens') or 0):,} output tok; "
+                    f"~{int(verdict.get('overspend_tokens') or 0):,} avoidable) — prefer apply_edits hunks.",
+                )
+            except Exception:
+                pass
 
     # 3. read_file Optimization (AST Windowing & Skeletonization).
     #    'view_file' and 'Read' route through the same optimization pipeline.
@@ -588,6 +603,15 @@ def _handle(payload: dict) -> dict:
                     dup_note = f" — identical pixel content to earlier screenshot '{dup_name}'" if dup_name else (
                         " (re-read of unchanged image — reuse earlier findings if pixels are unchanged)" if is_reread else ""
                     )
+                    if dup_name:
+                        try:
+                            from tokensafe.protocol_enforcement import queue_pending_advisory
+                            queue_pending_advisory(
+                                conversation_id,
+                                f"{os.path.basename(path)} matches earlier screenshot '{dup_name}' — reuse earlier visual findings.",
+                            )
+                        except Exception:
+                            pass
                     response["reason"] = f"Token Optimizer: Downscaled image to {opt_res['new_dimensions']} (Saved ~{opt_res['saved_tokens']} vision tokens){dup_note}"
                     tracker.record_event(
                         session_id=conversation_id,
@@ -604,6 +628,14 @@ def _handle(payload: dict) -> dict:
                 else:
                     if dup_name:
                         response["reason"] = f"Token Optimizer: duplicate image matching '{dup_name}' — reuse earlier visual findings to save vision tokens"
+                        try:
+                            from tokensafe.protocol_enforcement import queue_pending_advisory
+                            queue_pending_advisory(
+                                conversation_id,
+                                f"{os.path.basename(path)} matches earlier screenshot '{dup_name}' — reuse earlier visual findings.",
+                            )
+                        except Exception:
+                            pass
                     elif is_reread:
                         response["reason"] = "Token Optimizer: re-read of previously viewed image — reuse earlier visual findings to save vision tokens"
                     else:

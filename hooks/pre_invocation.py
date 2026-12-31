@@ -300,10 +300,27 @@ def _handle(payload: dict) -> dict:
             active_guard = MistakesLedger.get_guard_prompt(project_root=hook_cwd, session_id=conversation_id)
             if active_guard:
                 norm_guard = _re.sub(r"(?m)^•\s+(?:just now|\d+[smhd]\s+ago|earlier):\s*", "• ", active_guard)
+                guard_items = [
+                    hashlib.sha256(ln.encode("utf-8", errors="replace")).hexdigest()[:12]
+                    for ln in norm_guard.splitlines()
+                    if ln.startswith("• ")
+                ][:6]
                 guard_hash = hashlib.sha256(norm_guard.encode("utf-8", errors="replace")).hexdigest()[:16]
                 last_guard = recent_events.get("ANTI_STUCK_INJECTED")
-                prev_hash = str((last_guard.get("details") or {}).get("guard_hash") or "") if isinstance(last_guard, dict) else ""
-                if guard_hash != prev_hash:
+                lg_details = (last_guard.get("details") or {}) if isinstance(last_guard, dict) else {}
+                if isinstance(lg_details, str):
+                    try:
+                        lg_details = json.loads(lg_details)
+                    except Exception:
+                        lg_details = {}
+                if not isinstance(lg_details, dict):
+                    lg_details = {}
+                prev_hash = str(lg_details.get("guard_hash") or "")
+                prev_items = set(lg_details.get("guard_items") or []) if isinstance(lg_details.get("guard_items"), list) else set()
+                # Skip if exact match OR if every active line was already injected
+                # (prevents A -> A+B -> A churn when B expires).
+                is_subset = bool(guard_items and prev_items and set(guard_items).issubset(prev_items))
+                if guard_hash != prev_hash and not is_subset:
                     inject_steps.append({
                         "systemMessage": {
                             "systemMessage": f"{active_guard}",
@@ -318,7 +335,7 @@ def _handle(payload: dict) -> dict:
                             event_type="ANTI_STUCK_INJECTED",
                             original_tokens=0,
                             optimized_tokens=0,
-                            details={"guard_hash": guard_hash},
+                            details={"guard_hash": guard_hash, "guard_items": guard_items},
                         )
                     except Exception:
                         pass
@@ -712,6 +729,21 @@ def _handle(payload: dict) -> dict:
                         },
                     }
                 })
+    except Exception:
+        pass
+    # 6.7 Drain one-shot advisories queued by PreToolUse on `allow` decisions
+    #     (Antigravity hides PreToolUse `reason` when decision == "allow").
+    try:
+        from tokensafe.protocol_enforcement import drain_pending_advisories
+        _notes = drain_pending_advisories(conversation_id, max_items=3)
+        if _notes:
+            _joined = "\n".join(f"• {n}" for n in _notes)
+            inject_steps.append({
+                "systemMessage": {
+                    "systemMessage": f"[TokenSafe Hints]\n{_joined}",
+                    "render_info": {"markdown": "💡 **TokenSafe Hints**: optimization advisories queued from recent tool calls."},
+                }
+            })
     except Exception:
         pass
 

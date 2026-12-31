@@ -968,7 +968,7 @@ def guard_write(file_path: str, content: str, append: bool = False, agent: str =
     steering: small delta vs the current file (<25% of lines AND <80 lines)
     -> ask, wholesale overwrite of a >=40-line file -> deny. Saved tokens are
     0 in every mode: the write was billed before the hook ran."""
-    result = {"decision": "allow", "reason": "", "saved_tokens": 0}
+    result = {"decision": "allow", "reason": "", "saved_tokens": 0, "overspend_tokens": 0, "content_tokens": 0}
     if not file_path or append or not isinstance(content, str) or not content:
         return result
     mode = output_guard_mode()
@@ -1018,7 +1018,7 @@ def guard_write(file_path: str, content: str, append: bool = False, agent: str =
                 )
             except Exception as _ts_exc:
                 _ts_record_swallowed('adapter_core', _ts_exc)
-        return {"decision": decision, "reason": reason, "saved_tokens": 0}
+        return {"decision": decision, "reason": reason, "saved_tokens": 0, "overspend_tokens": overspend_tokens, "content_tokens": content_tokens}
 
     if mode != "enforce":
         return _emit("allow", "")
