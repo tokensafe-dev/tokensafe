@@ -2217,7 +2217,9 @@ WantedBy=default.target
         if not os.path.isfile(path):
             return False
         data, err = cls._load_json_with_backup(path)
-        servers = data.get("mcpServers") if not err and data else None
+        if err or not data:
+            return False
+        servers = data.get("mcpServers")
         entry = servers.get("tokensafe") if isinstance(servers, dict) else None
         if not isinstance(entry, dict):
             return False

@@ -29,6 +29,7 @@ _TMP_PREFIX = ".tokensafe_atomic_"
 
 
 def fsync_directory(directory: str) -> None:
+    """Make a rename in ``directory`` durable; does nothing where the OS cannot."""
     if os.name != "posix" or not hasattr(os, "O_DIRECTORY"):
         return
     try:

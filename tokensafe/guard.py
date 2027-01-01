@@ -1420,12 +1420,12 @@ class TokenSafeGuard:
                 continue
             downstream = pipe_parts[1:]
 
-            def _resolve(path: str) -> str:
+            def _resolve(path: str, base: str) -> str:
                 path = os.path.expanduser(cls._expand_vars(path, shell_vars))
-                return os.path.normpath(os.path.join(stage_cwd, path))
+                return os.path.normpath(os.path.join(base, path))
 
-            def _outside(path: str) -> bool:
-                return cls._is_non_source_path(_resolve(path), root)
+            def _outside(path: str, base: str) -> bool:
+                return cls._is_non_source_path(_resolve(path, base), root)
 
             if cmd_tok in ("cat", "less", "more"):
                 # `cat src/app.py | grep foo` is a raw code search although the
@@ -1435,7 +1435,7 @@ class TokenSafeGuard:
                     any(cls._stage_cmd_tokens(st)[0] in cls._SEARCH_CMDS for st in downstream)
                     and any(
                         a.lower().endswith(cls.CODE_EXTENSIONS)
-                        and not _outside(a) and not os.path.isfile(_resolve(a))
+                        and not _outside(a, stage_cwd) and not os.path.isfile(_resolve(a, stage_cwd))
                         for a in cmd_args
                     )
                     and not cls._search_output_is_bounded(cmd_tok, [], downstream)
@@ -1451,7 +1451,7 @@ class TokenSafeGuard:
                     if flag in ("-C", "-c", "--git-dir", "--work-tree") and rest:
                         value = rest.pop(0)
                         if flag == "-C":
-                            stage_cwd = _resolve(value)
+                            stage_cwd = _resolve(value, stage_cwd)
                 if not rest or rest[0] != "grep":
                     continue
                 is_git_grep = True
@@ -1466,12 +1466,12 @@ class TokenSafeGuard:
                 continue
             if cls._search_output_is_bounded(cmd_tok, cmd_args, downstream):
                 continue
-            outside_cwd = stage_cwd != root and _outside(".")
+            outside_cwd = stage_cwd != root and _outside(".", stage_cwd)
 
             if cmd_tok == "fd":
                 # Every fd invocation is a recursive tree walk that scoped_search replaces.
                 fd_paths = [a for a in cmd_args if not a.startswith("-")][1:]
-                if outside_cwd if not fd_paths else all(_outside(a) for a in fd_paths):
+                if outside_cwd if not fd_paths else all(_outside(a, stage_cwd) for a in fd_paths):
                     continue
                 return cls._raw_search_blocked(head)
 
@@ -1479,7 +1479,7 @@ class TokenSafeGuard:
                 # Whole extension only: a substring test took `.js` in
                 # `package.json`, `.c` in `.cfg` and `.h` in `.html` for code.
                 find_roots = [a for a in cmd_args if not a.startswith("-")][:1]
-                if find_roots and all(_outside(a) for a in find_roots):
+                if find_roots and all(_outside(a, stage_cwd) for a in find_roots):
                     continue
                 has_code_ext = cls._mentions_code_ext(head)
                 has_code_dir = cls._has_code_target_in_args(
@@ -1495,7 +1495,7 @@ class TokenSafeGuard:
 
             patterns, path_args = cls._grep_parts(cmd_args)
             # Artifacts and other trees are not the workspace's code graph.
-            if all(_outside(p) for p in path_args) if path_args else outside_cwd:
+            if all(_outside(p, stage_cwd) for p in path_args) if path_args else outside_cwd:
                 continue
             is_rg = cmd_tok in ("rg", "ripgrep", "ag", "ack")
             is_recursive = not is_git_grep and any(
@@ -1512,7 +1512,7 @@ class TokenSafeGuard:
                     before = cls._grep_parts(cmd_args[:cmd_args.index("--")])[1]
                     if before or "--cached" in cmd_args:
                         continue
-            resolved = [_resolve(p) for p in path_args]
+            resolved = [_resolve(p, stage_cwd) for p in path_args]
             # Named files are a bounded search, cheaper than any MCP round trip.
             if (
                 any(os.path.isfile(p) for p in resolved)
@@ -1527,7 +1527,7 @@ class TokenSafeGuard:
                     lambda raw: cls._expand_vars(raw, shell_vars), path_args)
             ):
                 continue
-            has_code_ext = any(cls._mentions_code_ext(p) for p in path_args if not _outside(p))
+            has_code_ext = any(cls._mentions_code_ext(p) for p in path_args if not _outside(p, stage_cwd))
             has_code_dir = cls._has_code_target_in_args("find", path_args, root)
             # git grep without a single-file target is a repo-wide search.
             if has_code_ext or has_code_dir or is_recursive or is_rg or is_git_grep:

@@ -9,9 +9,10 @@ from tokensafe.binary_files import (
     is_vision_mime,
 )
 from tokensafe.oumv_policy import WRITE_TOOLS, deny_text, is_read_only, spawn_env, with_session_token
-from tokensafe.pricing import cost_of
+from tokensafe.pricing import cost_of, table
 from tokensafe.read_baseline import store, was_read
 from tokensafe.repo_layout import (
+    split_lines,
     CACHE_SCHEMA_VERSION,
     CODE_EXTS,
     DEFAULT_FIXTURE_DIRS,
@@ -87,7 +88,9 @@ _KEEP = (
     roots_from_list_result,
     set_client_roots,
     spawn_env,
+    split_lines,
     store,
+    table,
     verify_chain,
     was_read,
     with_session_token,

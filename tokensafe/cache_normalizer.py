@@ -219,6 +219,10 @@ class PromptCacheNormalizer:
             canon[-1]["cache_control"] = {"type": "ephemeral"}
         return canon
 
+    @staticmethod
+    def _keep_text(text: str, role: str = "") -> str:
+        return text
+
     @classmethod
     def _strip_history_volatile(cls, text: str, role: str = "") -> str:
         """Strip volatile host metadata ONLY outside fenced code blocks.
@@ -277,7 +281,7 @@ class PromptCacheNormalizer:
             clean_static, clean_history = cls.strip_volatile_elements, cls._strip_history_volatile
         else:
             norm_tools = [dict(t) if isinstance(t, dict) else t for t in tools] if tools is not None else None
-            clean_static, clean_history = (lambda text: text), (lambda text, _role: text)
+            clean_static, clean_history = cls._keep_text, cls._keep_text
         if not messages:
             return messages, {
                 "prefix_tokens": 0,
