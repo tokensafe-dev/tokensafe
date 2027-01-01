@@ -15,7 +15,7 @@ never sees.
 | Layer | What it covers | How it reaches the agent |
 |---|---|---|
 | **MCP + hooks + rules** | the `tokensafe:` tools, lifecycle hooks, global rules, skills | MCP server entry in the host's config; no network path involved |
-| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, OUMV read advisory, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing, architecture banner, OUMV brief, anti-stuck guard (Team Memory) | the agent's model base URL (or provider entry) points at the proxy |
+| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, OUMV read advisory, opt-in ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing, architecture banner, OUMV brief, anti-stuck guard (Team Memory) | the agent's model base URL (or provider entry) points at the proxy |
 
 The MCP layer is described in this document; the proxy layer has its own page:
 [PROXY.md](PROXY.md), which also documents model routes, Team Cache, Team Memory and the
@@ -227,7 +227,7 @@ Reference: [REVIEW_GATEKEEPER.md](REVIEW_GATEKEEPER.md); audit and benchmark met
 The transparent proxy sits between the agent and its model provider at
 `127.0.0.1:8765/v1`, so work the MCP layer cannot see — full conversation history, tool
 results already admitted, team-wide context — is folded there: catalog and aged-thinking
-folds, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache
+folds, opt-in ingress staging, effort clamp, epoch governor, cold-tool pruning, cache
 normalisation, model routing, Architecture banner and OUMV brief, Team Cache, Team Memory.
 
 Commands and per-agent wiring: `tokensafe proxy on|off|status`, `tokensafe proxy route

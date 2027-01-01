@@ -312,14 +312,10 @@ def screen_tool_call(name: str, args: Any, cwd: str = "") -> Dict[str, Any]:
                 out["rewrite"] = rewritten
             return out
         return verdict
-    if canon in ("write", "edit"):
+    if canon in ("write", "edit", "batch_edit"):
         raw_path = str(_arg(args, _PATH_KEYS) or "")
         try:
-            code = (
-                str(_arg(args, ("content", "Content", "CodeContent")) or "")
-                if canon == "write"
-                else str(extract_write_content(str(name or ""), args) or "")
-            )
+            code = extract_write_content(str(name or ""), args)
             from tokensafe.guard import TokenSafeGuard
             guard_res = TokenSafeGuard.inspect_file_write(raw_path, code)
         except Exception:

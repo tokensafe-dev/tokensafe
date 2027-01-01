@@ -18,6 +18,40 @@ from tokensafe.wire_guard import (
 )
 
 
+class AntigravityWriteFieldsTest(unittest.TestCase):
+    """Antigravity's edit tools name the written text CodeContent / ReplacementContent."""
+
+    BAD = "import requests\nrequests.get(url, verify=False)\n"
+
+    def _calls(self, bad):
+        return (
+            ("write_to_file", {"TargetFile": "app.py", "CodeContent": bad}),
+            ("replace_file_content", {"TargetFile": "app.py", "TargetContent": "x", "ReplacementContent": bad}),
+            ("multi_replace_file_content", {"TargetFile": "app.py", "ReplacementChunks": [
+                {"TargetContent": "x", "ReplacementContent": "ok = 1"},
+                {"TargetContent": "y", "ReplacementContent": bad}]}),
+        )
+
+    def test_wire_guard_checks_them(self):
+        for name, args in self._calls(self.BAD):
+            self.assertEqual(screen_tool_call(name, args)["decision"], "deny", name)
+        for name, args in self._calls("x = 1\n"):
+            self.assertEqual(screen_tool_call(name, args)["decision"], "allow", name)
+
+    def test_hooks_check_them(self):
+        from hooks import pre_tool_use
+        from tokensafe.adapter_core import evaluate_cc_pre_tool_use
+        for name, args in self._calls(self.BAD):
+            res = pre_tool_use._handle({"toolCall": {"name": name, "args": args}})
+            self.assertEqual(res["decision"], "deny", name)
+            res = evaluate_cc_pre_tool_use({"tool_name": name, "tool_input": args}, agent="zcode")
+            self.assertEqual((res.get("hookSpecificOutput") or {}).get("permissionDecision"), "deny", name)
+
+    def test_removed_text_is_not_checked(self):
+        args = {"TargetFile": "app.py", "TargetContent": self.BAD, "ReplacementContent": "x = 1"}
+        self.assertEqual(screen_tool_call("replace_file_content", args)["decision"], "allow")
+
+
 class WireModeTest(unittest.TestCase):
     def test_default_is_auto(self):
         with patch.dict(os.environ, {}, clear=False):

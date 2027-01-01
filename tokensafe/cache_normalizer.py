@@ -220,21 +220,24 @@ class PromptCacheNormalizer:
         return canon
 
     @classmethod
-    def _strip_history_volatile(cls, text: str) -> str:
-        """Strip volatile host metadata ONLY outside fenced code blocks."""
+    def _strip_history_volatile(cls, text: str, role: str = "") -> str:
+        """Strip volatile host metadata ONLY outside fenced code blocks.
+
+        Metadata is host metadata only when it fills the whole line: inside a
+        sentence ("assert turn_count=3") it is the user's own words."""
         if not text:
             return text
         if not any(k in text for k in ("The current local time is:", "Conversation ID:", "turn_count=", "invocationNum", "TokenSafe")):
             return text
-        pats = (
-            re.compile(r"The current local time is:.*?(?=\n|$)", re.IGNORECASE),
-            re.compile(r"Conversation ID:\s*[a-f0-9-]{8,36}", re.IGNORECASE),
-            # Counters are host metadata only when they fill the whole line: inside a
-            # sentence ("assert turn_count=3") they are the user's own words.
+        pats = [
+            re.compile(r"^[ \t]*The current local time is:.*$", re.IGNORECASE | re.MULTILINE),
+            re.compile(r"^[ \t]*Conversation ID:[ \t]*[a-f0-9-]{8,36}[ \t]*\.?$", re.IGNORECASE | re.MULTILINE),
             re.compile(r"^[ \t]*turn_count=\d+[ \t]*$", re.IGNORECASE | re.MULTILINE),
             re.compile(r'^[ \t]*["\']?invocationNum["\']?\s*[:=]\s*\d+[ \t]*,?$', re.IGNORECASE | re.MULTILINE),
-            re.compile(r"⚡\ufe0f?\s*\*{0,2}\s*TokenSafe(?:\s+Turn\s+Savings)?\s*\*{0,2}\s*:.*?(?=\n|$)", re.IGNORECASE),
-        )
+        ]
+        if role != "user":
+            # The footer is the assistant's; a user who pastes one is asking about it.
+            pats.append(re.compile(r"⚡\ufe0f?\s*\*{0,2}\s*TokenSafe(?:\s+Turn\s+Savings)?\s*\*{0,2}\s*:.*?(?=\n|$)", re.IGNORECASE))
         parts = re.split(r"(```[\s\S]*?```)", text)
         for i in range(0, len(parts), 2):
             seg = parts[i]
@@ -309,13 +312,13 @@ class PromptCacheNormalizer:
                 seen_non_static = True
                 if idx < last_idx and role in ("user", "system", "assistant"):
                     if isinstance(content, str):
-                        msg_copy["content"] = cls._strip_history_volatile(content)
+                        msg_copy["content"] = cls._strip_history_volatile(content, role)
                     elif isinstance(content, list):
                         cleaned_blocks = []
                         for blk in content:
                             if isinstance(blk, dict) and isinstance(blk.get("text"), str):
                                 blk_copy = dict(blk)
-                                blk_copy["text"] = cls._strip_history_volatile(blk_copy["text"])
+                                blk_copy["text"] = cls._strip_history_volatile(blk_copy["text"], role)
                                 cleaned_blocks.append(blk_copy)
                             else:
                                 cleaned_blocks.append(blk)

@@ -51,7 +51,7 @@ class TestEpochGovernor(unittest.TestCase):
             {"role": "assistant", "content": "First assistant reply"},
             {"role": "user", "content": "Second user turn"},
             {"role": "assistant", "content": "Second assistant reply"},
-            {"role": "user", "content": f"New tail:\n```python\n{long_py}\n```"},
+            {"role": "tool", "tool_call_id": "c1", "content": f"New tail:\n```python\n{long_py}\n```"},
         ]
         # Force a small epoch limit via ContextBudget.resolve_window patch
         with patch.object(ContextBudget, "resolve_window", return_value=200):

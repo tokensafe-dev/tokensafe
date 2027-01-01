@@ -1,9 +1,9 @@
-"""Deterministic KV-cache-safe replay cache for proxy prompt replacements.
+"""Deterministic KV-cache-safe replay cache for what the proxy changes in a request.
 
-Stores exact ``proxy_replace`` and ``proxy_ingress`` rewrites keyed by
-``sha256(user_only)`` so subsequent turns (and tool-loop continuations) resend
-the byte-identical rewritten user message in history instead of reverting to
-the raw prompt and breaking the upstream prompt cache prefix.
+Stores opt-in ``proxy_ingress`` rewrites, the notes of ``sticky_notes`` and the
+pinned system block by sha256 key, so subsequent turns (and tool-loop
+continuations) resend byte-identical messages instead of reverting to the
+client's copy and breaking the upstream prompt cache prefix.
 """
 from __future__ import annotations
 

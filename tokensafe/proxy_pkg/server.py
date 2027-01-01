@@ -18,7 +18,6 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.cache_normalizer import PromptCacheNormalizer
-from tokensafe.compactor import PromptCompactor
 from tokensafe.dashboard import Dashboard
 from tokensafe.governor import ContextGovernor
 from tokensafe.graph_engine import GraphEngine
@@ -803,8 +802,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         """Marks the proxy as actively serving agent traffic.
 
         Lifecycle hooks read this marker to skip their own prompt compaction:
-        when the proxy is in the loop it REPLACES the last user message with the
-        TOCP form, so hook-side injection would double-count the same prompt."""
+        a proxied request already gets TokenSafe's context here, and a compacted
+        copy next to the user's own prompt would be paid for twice."""
         try:
             marker = fget("os", os).path.join(fget("resolve_data_dir", resolve_data_dir)(), ".proxy_active")
             with open(marker, "w", encoding="utf-8") as f:
@@ -991,8 +990,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         # TOKENSAFE_UPSTREAM_MODEL override may still rewrite it here.
         active_model = str(payload.get("model") or "")
         self._set_log_ctx(model=active_model)
-        cache_state_key = (_key_fingerprint(incoming_key or resolved_key), active_model)
-        key_fp = cache_state_key[0]
+        key_fp = _key_fingerprint(incoming_key or resolved_key)
         proxy_session_id = _session_id_for_request(
             self.headers, payload, key_fp, active_model
         )
@@ -1003,13 +1001,16 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 f"Scrubbed {secrets_scrubbed} sensitive secret(s) from payload before "
                 f"transmission (types: {kinds})."
             )
-        frozen_state_key = (key_fp, active_model, proxy_session_id)
+        # Per session: two conversations on one key and model have separate prefixes,
+        # so a cold cache in one says nothing about the other.
+        cache_state_key = (key_fp, active_model, proxy_session_id)
+        _session_scope = f"{proxy_session_id}|{active_model}"
         _ttl_1h = False
         with _CACHE_STATE_LOCK:
             from tokensafe.proxy_pkg.governor import _SESSION_LAST_TS, _SESSION_TTL_1H, provider_cache_ttl_seconds
             session_cache_warm = _SESSION_CACHE_WARM.get(cache_state_key)
             cold_restart = _COLD_CACHE_PENDING.pop(cache_state_key, False)
-            frozen_from = _FROZEN_FROM.get(frozen_state_key)
+            frozen_from = _FROZEN_FROM.get(cache_state_key)
             _prev_ts = _SESSION_LAST_TS.get(cache_state_key)
             _ttl_1h = bool(_SESSION_TTL_1H.get(cache_state_key))
             _ret = str(payload.get("prompt_cache_retention") or "")
@@ -1021,7 +1022,7 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             )
             if cold_restart or _ttl_expired:
                 cold_restart = True
-                _FROZEN_FROM.pop(frozen_state_key, None)
+                _FROZEN_FROM.pop(cache_state_key, None)
                 frozen_from = None
         if frozen_from is not None and frozen_from > len(messages):
             # History shrank (rewind/new turn tree): drop stale boundary.
@@ -1267,6 +1268,13 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         #      trailing result only — the tail is not a cached prefix, so the
         #      KV-cache still holds — and once per session per workspace. This
         #      informs and never executes OUMV: the proxy stays a pass-through.
+        _tool_tail = messages[-1] if messages and messages[-1].get("role") == "tool" else None
+        if _tool_tail is not None:
+            _tail_content = _tool_tail.get("content")
+            messages = [*messages[:-1], {
+                **_tool_tail, "content": list(_tail_content) if isinstance(_tail_content, list) else _tail_content,
+            }]
+            payload["messages"] = messages
         if messages:
             try:
                 from tokensafe.proxy_oumv_nudge import append_read_advisory
@@ -1305,6 +1313,15 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
+        # 1.59 Both notes above leave the message here and go back on in 2.5, where
+        #      they are remembered for the next turns.
+        _tool_note = ""
+        if _tool_tail is not None:
+            from tokensafe.proxy_pkg.sticky_notes import added_text
+            _tool_note = added_text(_tool_tail.get("content"), messages[-1].get("content"))
+            messages = [*messages[:-1], _tool_tail]
+            payload["messages"] = messages
+
         # 1.6 Aged Thinking Fold (fallback when epoch rollover is disabled):
         if messages and not is_quota_exceeded and not _epoch_applied:
             try:
@@ -1324,15 +1341,17 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
-        # 2. Ingress Optimization: replay cached rewrites on historical user turns
-        #    (even during tool-loop continuations so KV-cache prefixes stay exact),
-        #    and rewrite the trailing user message with its TOCP/ingress form.
+        # 2. The user's words go upstream verbatim. Only with
+        #    TOKENSAFE_PROXY_PROMPT_STAGING=1 is a very long prompt replaced by a
+        #    section index and a handle to the exact text; the replacement is
+        #    replayed on later turns so the KV-cache prefix stays exact.
         _unwrap_prompt_fn = fget("unwrap_user_prompt", unwrap_user_prompt)
-        if messages and len(messages) > 1:
+        _prompt_staging = os.environ.get("TOKENSAFE_PROXY_PROMPT_STAGING", "").strip().lower() in ("1", "true", "yes", "on")
+        if _prompt_staging and messages and len(messages) > 1:
             try:
                 from tokensafe.proxy_pkg.prompt_replay import replay_historical_user_prompts
                 _replayed_prompts = replay_historical_user_prompts(
-                    messages, _unwrap_prompt_fn, scope=f"{proxy_session_id}|{active_model}"
+                    messages, _unwrap_prompt_fn, scope=_session_scope
                 )
                 if _replayed_prompts:
                     payload["messages"] = messages
@@ -1340,10 +1359,10 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
-        if messages and not is_quota_exceeded and messages[-1].get("role") == "user":
+        if _prompt_staging and messages and not is_quota_exceeded and messages[-1].get("role") == "user":
             msg = messages[-1]
             # Anthropic messages carry a block list; the prompt text lives in the
-            # non-synthetic text block and must be staged/compacted in place, leaving
+            # non-synthetic text block and must be staged in place, leaving
             # tool_result, <system-reminder>, and [TokenSafe hook output] blocks untouched.
             raw_prompt, _set_prompt = _unwrap_prompt_fn(msg)
             if _set_prompt is not None and raw_prompt:
@@ -1359,96 +1378,60 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
 
                 has_frames = _has_synthetic_frames(raw_prompt)
                 user_only = _extract_user_text(raw_prompt) if has_frames else raw_prompt
-                if user_only.strip():
-                    _cached_tail = _get_cached_prompt(user_only, scope=f"{proxy_session_id}|{active_model}")
-                    if _cached_tail is not None and _cached_tail != user_only:
-                        _set_prompt(
-                            _replace_user_text(raw_prompt, _cached_tail)
-                            if has_frames
-                            else _cached_tail
-                        )
-                        prompt_mutated = True
-                        staged = None
-                        user_only = ""
-                if user_only.strip():
-                    staged = None
+                _replacement = _get_cached_prompt(user_only, scope=_session_scope)
+                staged = None
+                if _replacement is None and user_only.strip():
                     try:
                         from tokensafe.ingress_staging import stage as _stage_ingress
 
                         staged = _stage_ingress(user_only, agent="proxy", session_id=proxy_session_id)
-                    except Exception:
-                        staged = None
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
                     if staged:
-                        # The proxy is the one ingress path that discards the original
-                        # in place; the handle is what keeps it recoverable.
-                        _set_prompt(
-                            _replace_user_text(raw_prompt, staged["context_text"])
-                            if has_frames
-                            else staged["context_text"]
+                        # The handle only: the lossy summary could state a wrong number
+                        # or path as if the user had written it.
+                        _replacement = staged["handle_text"]
+                        _put_cached_prompt(user_only, _replacement, scope=_session_scope)
+                if _replacement:
+                    _set_prompt(_replace_user_text(raw_prompt, _replacement) if has_frames else _replacement)
+                    prompt_mutated = True
+                if staged:
+                    try:
+                        from tokensafe.tokenizer import count_tokens as _count_tokens
+                        proxy_tracker.record_event(
+                            session_id=proxy_session_id,
+                            event_type="PROMPT",
+                            original_tokens=staged["original_tokens"],
+                            optimized_tokens=_count_tokens(staged["handle_text"]),
+                            details={
+                                "mode": "proxy_ingress",
+                                "hash": staged["hash"],
+                                "sections": len(staged["sections"]),
+                                "tier": "INGRESS",
+                            },
+                            measurement="measured",
                         )
-                        _put_cached_prompt(user_only, staged["context_text"], scope=f"{proxy_session_id}|{active_model}")
-                        prompt_mutated = True
-                        try:
-                            proxy_tracker.record_event(
-                                session_id=proxy_session_id,
-                                event_type="PROMPT",
-                                original_tokens=staged["original_tokens"],
-                                optimized_tokens=staged["injected_tokens"],
-                                details={
-                                    "mode": "proxy_ingress",
-                                    "hash": staged["hash"],
-                                    "sections": len(staged["sections"]),
-                                    "tier": "INGRESS",
-                                },
-                                measurement="measured",
-                            )
-                            from tokensafe.telemetry_sync import TelemetrySync
-                            TelemetrySync.sync_background(throttle_seconds=5.0)
-                        except Exception as _ts_exc:
-                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
-                    else:
-                        # Compact only the user's own text; synthetic frames are
-                        # reattached verbatim, never fed to the compactor.
-                        # Never rewrite short conversational prompts in place:
-                        # stripping stopwords saves <25 tokens while mangling
-                        # grammar (e.g. Russian clauses) and breaking next-turn
-                        # KV-cache when the client resends the raw user message.
-                        compaction = PromptCompactor.compact(user_only, enable_distill=False)
-                        has_structured_intent = (
-                            compaction.get("action") != "TASK"
-                            or bool(compaction.get("target_file"))
-                            or bool(compaction.get("symbol"))
-                        )
-                        if (
-                            compaction["original_tokens"] >= 80
-                            and compaction["saved_tokens"] >= 25
-                            and has_structured_intent
-                        ):
-                            _set_prompt(
-                                _replace_user_text(raw_prompt, compaction["compact_text"])
-                                if has_frames
-                                else compaction["compact_text"]
-                            )
-                            _put_cached_prompt(user_only, compaction["compact_text"], scope=f"{proxy_session_id}|{active_model}")
-                            prompt_mutated = True
-                            try:
-                                proxy_tracker.record_event(
-                                    session_id=proxy_session_id,
-                                    event_type="PROMPT",
-                                    original_tokens=compaction["original_tokens"],
-                                    optimized_tokens=compaction["compact_tokens"],
-                                    details={
-                                        "mode": "proxy_replace",
-                                        "action": compaction.get("action"),
-                                        "symbol": compaction.get("symbol"),
-                                        "tier": compaction.get("tier", "REGEX"),
-                                    },
-                                    measurement="measured",
-                                )
-                                from tokensafe.telemetry_sync import TelemetrySync
-                                TelemetrySync.sync_background(throttle_seconds=5.0)
-                            except Exception as _ts_exc:
-                                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+                        from tokensafe.telemetry_sync import TelemetrySync
+                        TelemetrySync.sync_background(throttle_seconds=5.0)
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+
+        # 2.5 Notes added on earlier turns go back onto the same messages, so the
+        #     history the provider cached is the history it gets again.
+        _tail_key = ""
+        if messages:
+            try:
+                from tokensafe.proxy_pkg.sticky_notes import append_note, message_keys, replay_notes
+                _note_keys = message_keys(messages)
+                _tail_key = _note_keys[-1]
+                _before_replay = messages[-1]
+                messages = replay_notes(messages, _note_keys, _session_scope)
+                if messages[-1] is _before_replay:
+                    messages = append_note(messages, _tool_note, _tail_key, _session_scope)
+                payload["messages"] = messages
+            except Exception as _ts_exc:
+                _ts_record_swallowed('proxy_pkg.server', _ts_exc)
+
         # 3. Automatic Architecture Awareness & OUMV Capability Matrix (deterministic
         #    across turns for the active workspace so KV-cache prefixes stay identical).
         #    Two request shapes carry the system prompt differently: OpenAI puts it in
@@ -1542,8 +1525,16 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                         framed = _frame_hook("\n".join(blocks))
                         return [framed] if framed else []
 
+                    def _pinned(existing: str) -> List[str]:
+                        from tokensafe.proxy_pkg.sticky_notes import pinned_block
+                        missing = "".join(_system_context_blocks(existing, "b", "o", "g"))
+                        return pinned_block(
+                            f"{ws_root}|{missing}", _session_scope,
+                            lambda: _wanted(existing), refresh=cold_restart,
+                        )
+
                     fget("prepend_system_context", prepend_system_context)(
-                        payload, messages, _wanted, shape=getattr(self, "_client_shape", "") or ""
+                        payload, messages, _pinned, shape=getattr(self, "_client_shape", "") or ""
                     )
                     # Deterministic OUMV Intent Pre-Brief (once on Turn 1, anti-dup)
                     if len(messages) <= 2 and messages[-1].get("role") == "user":
@@ -1558,16 +1549,11 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                     _pb, _, _ = SecretRedactor.redact_text(_pb)
                                     _oumv_prebrief_fired = True
                                     from tokensafe.injection_frame import frame as _frame_pb
-                                    _framed_pb = _frame_pb(_pb)
-                                    if _framed_pb:
-                                        _msg_u = messages[-1]
-                                        _uc = _msg_u.get("content")
-                                        if isinstance(_uc, str):
-                                            _msg_u["content"] = f"{_framed_pb}\n\n{_uc}" if _uc else _framed_pb
-                                        elif isinstance(_uc, list):
-                                            _msg_u["content"] = [{"type": "text", "text": _framed_pb}] + _uc
-                        except Exception:
-                            pass
+                                    from tokensafe.proxy_pkg.sticky_notes import append_note
+                                    messages = append_note(messages, f"\n\n{_frame_pb(_pb)}", _tail_key, _session_scope)
+                                    payload["messages"] = messages
+                        except Exception as _ts_exc:
+                            _ts_record_swallowed('proxy_pkg.server', _ts_exc)
             except Exception as _ts_exc:
                 _ts_record_swallowed('proxy_pkg.server', _ts_exc)
 
@@ -1575,7 +1561,8 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
         if messages and not is_quota_exceeded:
             try:
                 clamped_effort = fget("_apply_effort_clamp", _apply_effort_clamp)(
-                    payload, messages, provider, gear=_autopilot_gear
+                    payload, messages, provider, gear=_autopilot_gear,
+                    session_key=cache_state_key, cold=cold_restart,
                 )
                 if clamped_effort:
                     BROADCASTER.publish("effort_clamp", {"model": active_model, "effort": clamped_effort, "gear": _autopilot_gear})
@@ -1658,8 +1645,16 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                 budget = session_budgets.evaluate(proxy_session_id, tokens_this_request=req_tokens)
                 if budget["decision"] == "warn":
                     note = session_budgets.budget_note(budget["kind"], budget["reason"], budget["limits"])
-                    note_role = "user" if client_anthropic else "system"
-                    messages = list(messages) + [{"role": note_role, "content": note}]
+                    if messages[-1].get("role") == "tool":
+                        note = f"\n{note}"
+                    else:
+                        from tokensafe.injection_frame import frame as _frame_note
+                        note = f"\n\n{_frame_note(note)}"
+                    if messages[-1].get("role") in ("user", "tool"):
+                        from tokensafe.proxy_pkg.sticky_notes import append_note
+                        messages = append_note(messages, note, _tail_key, _session_scope)
+                    else:
+                        messages = [*messages, {"role": "user", "content": note.strip()}]
                     payload["messages"] = messages
                     self._log(f"Session budget warning ({budget['kind']}): {budget['reason']}")
                     try:
@@ -2119,9 +2114,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                                 if not _routed_fast_model:
                                     _SESSION_CACHE_WARM[cache_state_key] = bool(sse_cached > 0)
                                     if sse_cached > 0:
-                                        _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
+                                        _FROZEN_FROM[cache_state_key] = pre_governor_msg_count
                                     else:
-                                        _FROZEN_FROM.pop(frozen_state_key, None)
+                                        _FROZEN_FROM.pop(cache_state_key, None)
                                     if sse_input >= 50000 and sse_cached == 0:
                                         _COLD_CACHE_PENDING[cache_state_key] = True
                                 _bound_cache_state()
@@ -2264,9 +2259,9 @@ class TokenSafeProxyHandler(BaseHTTPRequestHandler):
                             if not _routed_fast_model:
                                 _SESSION_CACHE_WARM[cache_state_key] = bool(int(cached or 0) > 0)
                                 if int(cached or 0) > 0:
-                                    _FROZEN_FROM[frozen_state_key] = pre_governor_msg_count
+                                    _FROZEN_FROM[cache_state_key] = pre_governor_msg_count
                                 else:
-                                    _FROZEN_FROM.pop(frozen_state_key, None)
+                                    _FROZEN_FROM.pop(cache_state_key, None)
                                 if in_tok_obs >= 50000 and int(cached or 0) == 0:
                                     _COLD_CACHE_PENDING[cache_state_key] = True
                             _bound_cache_state()

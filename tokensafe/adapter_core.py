@@ -896,22 +896,24 @@ def guard_read(
 def extract_write_content(tool_name: str, tool_input: Dict[str, Any]) -> str:
     """Collects the text an Edit-family tool would put on disk: Write content
     variants, Edit new_string, MultiEdit edits[].new_string, Antigravity
-    Replacement. Empty when the payload carries no writable text."""
+    CodeContent / ReplacementContent / ReplacementChunks[]. Empty when the
+    payload carries no writable text."""
     if not isinstance(tool_input, dict):
         return ""
-    edits = tool_input.get("edits") if isinstance(tool_input.get("edits"), list) else tool_input.get("Edits")
+    edits = next((tool_input[k] for k in ("edits", "Edits", "ReplacementChunks") if isinstance(tool_input.get(k), list)), None)
     if isinstance(edits, list) and (tool_name == "MultiEdit" or edits):
         parts = []
         for e in edits:
             if not isinstance(e, dict):
                 continue
-            for ek in ("new_string", "NewString", "new_str", "new_text", "replacement", "Replacement", "new_content"):
+            for ek in ("new_string", "NewString", "new_str", "new_text", "replacement", "Replacement", "ReplacementContent", "new_content"):
                 if e.get(ek):
                     parts.append(str(e[ek]))
                     break
         if parts or tool_name == "MultiEdit":
             return "\n".join(parts)
-    for key in ("new_string", "NewString", "new_str", "new_text", "replacement", "Replacement", "new_content", "content", "Content", "file_text"):
+    for key in ("new_string", "NewString", "new_str", "new_text", "replacement", "Replacement", "ReplacementContent", "new_content",
+                "content", "Content", "CodeContent", "file_text"):
         if tool_input.get(key):
             return str(tool_input.get(key))
     return ""
@@ -1073,8 +1075,8 @@ def _env_int(name: str, default: int) -> int:
 def _edit_replacements(tool_input: Dict[str, Any]) -> List[str]:
     """Collects the replacement text of Edit-like payloads (Edit/MultiEdit/
     apply_edits/apply_patch-normalized shapes)."""
-    # `Replacement` is Antigravity's edit_file key; without it its edits were never metered.
-    keys = ("new_string", "new_text", "replacement", "new_content", "content", "Content", "Replacement")
+    # `Replacement` / `ReplacementContent` are Antigravity keys; without them its edits were never metered.
+    keys = ("new_string", "new_text", "replacement", "new_content", "content", "Content", "Replacement", "ReplacementContent")
     reps: List[str] = []
 
     def _take(obj: Dict[str, Any]) -> None:
@@ -1095,7 +1097,7 @@ def _edit_replacements(tool_input: Dict[str, Any]) -> List[str]:
 
 def _edit_originals(tool_input: Dict[str, Any]) -> List[str]:
     """Collects the old text of Edit-like payloads, in `_edit_replacements` order."""
-    keys = ("old_string", "old_text", "target", "Target", "original", "OldString")
+    keys = ("old_string", "old_text", "target", "Target", "TargetContent", "original", "OldString")
     olds: List[str] = []
 
     def _take(obj: Dict[str, Any]) -> None:
@@ -1246,7 +1248,7 @@ def canonical_tool_name(name: str) -> str:
     t = (name or "").strip()
     if t in ("Bash", "Shell", "bash", "run_command", "ExecuteCommand", "terminal"):
         return "bash"
-    if t in ("Write", "write_file"):
+    if t in ("Write", "write_file", "write_to_file", "create_file"):
         return "write"
     if t in ("Edit", "MultiEdit", "edit_file", "replace_file_content"):
         return "edit"
@@ -1655,7 +1657,7 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
 
     if canon == "write":
         file_path = _extract_path(tool_input)
-        content = tool_input.get("content") or tool_input.get("Content") or tool_input.get("file_text") or ""
+        content = extract_write_content(tool, tool_input)
         append = bool(tool_input.get("append") or tool_input.get("Append") or False)
         sec_verdict = guard_file_content(file_path, str(content or ""), agent, session_id, transcript_path=tp)
         if sec_verdict["decision"] == "deny":
@@ -1738,6 +1740,10 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
         verdict = guard_batch_payload(tool_input, agent, session_id, transcript_path=tp)
         if verdict["decision"] == "deny":
             return _cc_decision("deny", verdict["reason"])
+        sec_verdict = guard_file_content(
+            _extract_path(tool_input), extract_write_content(tool, tool_input), agent, session_id, transcript_path=tp)
+        if sec_verdict["decision"] == "deny":
+            return _cc_decision("deny", sec_verdict["reason"])
         batch = multi_edit_verdict(tool, tool_input, workspace=cwd, session_id=session_id)
         if batch["decision"] == "deny":
             return _cc_decision("deny", batch["reason"])

@@ -7,9 +7,14 @@ somewhere TokenSafe never sees.
 | Layer | What it covers | How it reaches the agent |
 |---|---|---|
 | **MCP + hooks + rules** | the `tokensafe:` tools, lifecycle hooks, global rules, skills | MCP server entry in the host's config; no network path involved |
-| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, OUMV read advisory, ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing, architecture banner, OUMV brief, anti-stuck guard (Team Memory) | the agent's model base URL (or provider entry) points at the proxy |
+| **Proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog and aged-thinking folds, OUMV read advisory, opt-in ingress staging, effort clamp, epoch governor, cold-tool pruning, cache normalisation, model routing, architecture banner, OUMV brief, anti-stuck guard (Team Memory) | the agent's model base URL (or provider entry) points at the proxy |
 
 Everything below is about the second layer.
+
+The proxy sends your prompts to the model as you wrote them. With
+`TOKENSAFE_PROXY_PROMPT_STAGING=1` a prompt over `TOKENSAFE_INGRESS_THRESHOLD`
+tokens is replaced by a section index and a handle, and the agent fetches the
+exact text when it needs it.
 
 ## Commands
 

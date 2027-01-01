@@ -286,7 +286,8 @@ def _handle(payload: dict) -> dict:
                 if isinstance(node, dict):
                     for key, value in node.items():
                         if key.lower() in ("replacement", "new_string", "new_str",
-                                           "content", "file_text", "replacementtext"):
+                                           "content", "file_text", "replacementtext",
+                                           "replacementcontent", "codecontent"):
                             _collect_str_values(value, out)
                         else:
                             _walk_chunks(value, out)
@@ -313,7 +314,7 @@ def _handle(payload: dict) -> dict:
                         return {"decision": "deny", "reason": sec["reason"]}
             else:
                 _walk_chunks(args, chunks)
-                raw_path = str(args.get("Path") or args.get("path") or "")
+                raw_path = str(args.get("Path") or args.get("TargetFile") or args.get("path") or "")
                 sec = guard_file_content(raw_path, "\n".join(chunks), "antigravity", conversation_id)
                 if sec["decision"] == "deny":
                     return {"decision": "deny", "reason": sec["reason"]}
@@ -413,11 +414,7 @@ def _handle(payload: dict) -> dict:
         from tokensafe.adapter_core import extract_write_content
         raw_path = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
         path = _resolve_hook_path(raw_path, hook_cwd)
-        code_to_check = (
-            (args.get("Content") or args.get("content") or "")
-            if canon_tool == "write"
-            else (extract_write_content(tool_name, args) or "")
-        )
+        code_to_check = extract_write_content(tool_name, args)
         guard_res = TokenSafeGuard.inspect_file_write(path, code_to_check)
         if guard_res.blocked:
             tracker.record_event(
@@ -454,9 +451,9 @@ def _handle(payload: dict) -> dict:
         if enforcement["decision"] == "deny":
             _trigger_bg_sync()
             return {"decision": "deny", "reason": enforcement["reason"]}
-        raw_path = str(args.get("Path") or args.get("path") or args.get("file_path") or "")
+        raw_path = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
         path = _resolve_hook_path(raw_path, hook_cwd)
-        content = args.get("Content") or args.get("content") or ""
+        content = extract_write_content(tool_name, args)
         is_append = args.get("Append", args.get("append", False))
         verdict = guard_write(path, str(content or ""), bool(is_append), "antigravity", conversation_id)
         if verdict["decision"] in ("deny", "ask"):

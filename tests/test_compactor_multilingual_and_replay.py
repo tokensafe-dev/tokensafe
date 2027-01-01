@@ -128,7 +128,7 @@ class PromptReplayProxyTest(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         return captured[0]
 
-    def test_proxy_replace_replays_byte_identical_history_on_next_turn(self):
+    def test_proxy_sends_the_user_prompt_verbatim_on_every_turn(self):
         long_prompt = (
             "Hello there, could you please kindly help me refactor the function calculate_billing_total "
             "in src/billing.py? Basically I would like you to make sure to add redis caching and make it "
@@ -144,11 +144,8 @@ class PromptReplayProxyTest(unittest.TestCase):
             {"role": "user", "content": long_prompt},
         ])
         self.assertEqual(turn1["messages"][0]["content"], uncached_old)
-        rewritten_turn1 = turn1["messages"][2]["content"]
-        self.assertNotEqual(rewritten_turn1, long_prompt)
-        self.assertTrue(rewritten_turn1.startswith("(REFACTOR "), rewritten_turn1)
+        self.assertEqual(turn1["messages"][2]["content"], long_prompt)
 
-        # Turn 2: client resends raw long_prompt in history -> MUST replay byte-identical rewrite.
         turn2 = self._send([
             {"role": "system", "content": "Static system."},
             {"role": "user", "content": uncached_old},
@@ -158,7 +155,7 @@ class PromptReplayProxyTest(unittest.TestCase):
             {"role": "user", "content": "Thanks, now summarize."},
         ])
         self.assertEqual(turn2["messages"][0]["content"], uncached_old)
-        self.assertEqual(turn2["messages"][2]["content"], rewritten_turn1)
+        self.assertEqual(turn2["messages"][2]["content"], long_prompt)
 
     def test_anthropic_multiblock_replay_preserves_synthetic_frames(self):
         prompt_replay.put_cached_prompt_replacement("raw verbose prompt", "(DEBUG app.py \"fix\")")

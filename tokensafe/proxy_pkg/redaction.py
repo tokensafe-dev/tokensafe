@@ -574,15 +574,22 @@ def _session_id_for_request(headers, payload: Dict[str, Any], key_fp: str, model
     metadata = payload.get("metadata") if isinstance(payload, dict) else None
     if isinstance(metadata, dict):
         user_id = str(metadata.get("user_id") or "").strip()
+        if len(user_id) > 64:
+            # Claude Code puts the session at the end of a long id; cutting it off
+            # made one session of every conversation of that account.
+            import hashlib
+            return f"{user_id[:47]}-{hashlib.sha256(user_id.encode('utf-8')).hexdigest()[:16]}"
         if user_id:
-            return user_id[:64]
+            return user_id
     seed = ""
     for msg in (payload.get("messages") or []) if isinstance(payload, dict) else []:
         if isinstance(msg, dict) and msg.get("role") == "user":
             content = msg.get("content")
-            seed = content if isinstance(content, str) else json.dumps(
-                content, ensure_ascii=False, sort_keys=True, default=str
-            )
+            # Without `cache_control`: clients move that marker between turns.
+            seed = content if isinstance(content, str) else json.dumps([
+                {k: v for k, v in block.items() if k != "cache_control"} if isinstance(block, dict) else block
+                for block in content or []
+            ], ensure_ascii=False, sort_keys=True, default=str)
             break
     import hashlib
     digest = hashlib.sha256(

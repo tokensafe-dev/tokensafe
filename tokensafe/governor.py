@@ -815,7 +815,12 @@ class ContextGovernor:
 
         if is_append_only:
             # Tail-only fold: never mutate messages[0..N-2] so prefix KV-cache holds
-            if governed_messages and cls._fold_code_blocks_in_message(governed_messages[-1]):
+            # A user message is exempt: the code in it is what the user asks about.
+            if (
+                governed_messages
+                and governed_messages[-1].get("role") != "user"
+                and cls._fold_code_blocks_in_message(governed_messages[-1])
+            ):
                 current_tokens = cls._calculate_total_tokens(governed_messages)
                 actions_taken.append("ast_fold_tail_code")
 

@@ -180,7 +180,7 @@ The engine runs on your machine as a local process, invoked by the agent's MCP c
 | Layer | What it covers | How it reaches the agent |
 |---|---|---|
 | **MCP + hooks + rules** | `tokensafe:` MCP tools, lifecycle hooks, global rules, skills | MCP server entry in the host's config — no network path involved |
-| **Local proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog/aged-thinking folds, ingress staging, effort clamp, epoch governor, cold-tool pruning, prompt-cache normalization, model routing, OUMV brief, Team Cache/Memory | the agent's model base URL or provider entry points at the proxy |
+| **Local proxy** (`127.0.0.1:8765`) | tool-result ledger, catalog/aged-thinking folds, opt-in ingress staging, effort clamp, epoch governor, cold-tool pruning, prompt-cache normalization, model routing, OUMV brief, Team Cache/Memory | the agent's model base URL or provider entry points at the proxy |
 
 An agent can have every TokenSafe MCP tool and still send LLM traffic somewhere TokenSafe never sees — Layer 2 applies only when its traffic reaches the proxy. See [docs/PROXY.md](docs/PROXY.md) for per-agent wiring, model routes and safe rollback (`tokensafe proxy off` restores previous values).
 

@@ -19,15 +19,17 @@ _CACHE_OBS_MIN_INTERVAL_S = 30.0
 _last_cache_obs_ts = 0.0
 
 
-_SESSION_CACHE_WARM: Dict[Tuple[str, str], bool] = {}
+_SESSION_CACHE_WARM: Dict[Tuple[str, str, str], bool] = {}
 
 
-_COLD_CACHE_PENDING: Dict[Tuple[str, str], bool] = {}
+_COLD_CACHE_PENDING: Dict[Tuple[str, str, str], bool] = {}
 
 
 _FROZEN_FROM: Dict[Tuple[str, str, str], int] = {}
-_SESSION_LAST_TS: Dict[Tuple[str, str], float] = {}
-_SESSION_TTL_1H: Dict[Tuple[str, str], bool] = {}
+_SESSION_LAST_TS: Dict[Tuple[str, str, str], float] = {}
+_SESSION_TTL_1H: Dict[Tuple[str, str, str], bool] = {}
+# What the clamp decided last: (settings it was decided for, level).
+_SESSION_EFFORT: Dict[Tuple[str, str, str], Tuple[str, int]] = {}
 
 
 _CACHE_STATE_LOCK = threading.Lock()
@@ -39,8 +41,8 @@ _cache_obs_lock = threading.Lock()
 def _bound_cache_state() -> None:
     """Caps the cache-observation dicts (oldest insertion evicted first).
 
-    They are keyed by (key fingerprint, model); a daemon that sees rotating
-    keys or many models used to grow them for the process lifetime. Caller
+    They are keyed by (key fingerprint, model, session); a daemon that sees
+    many sessions would otherwise grow them for the process lifetime. Caller
     holds `_CACHE_STATE_LOCK`."""
     limit = fget("_CACHE_STATE_MAX_KEYS", _CACHE_STATE_MAX_KEYS)
     for state in (
@@ -49,6 +51,7 @@ def _bound_cache_state() -> None:
         fget("_FROZEN_FROM", _FROZEN_FROM),
         fget("_SESSION_LAST_TS", _SESSION_LAST_TS),
         fget("_SESSION_TTL_1H", _SESSION_TTL_1H),
+        fget("_SESSION_EFFORT", _SESSION_EFFORT),
     ):
         overflow = len(state) - limit
         if overflow > 0:
@@ -86,17 +89,41 @@ def provider_cache_ttl_seconds(
     return 290.0
 
 
+_EFFORT_LOW, _EFFORT_MEDIUM, _EFFORT_UNCLAMPED = 0, 1, 2
+
+
+def _session_effort_level(
+    session_key: Tuple[str, str, str], settings: str, level: int, cold: bool
+) -> int:
+    """The level for this turn, never below what the session already had.
+
+    Anthropic drops the cached conversation whenever the thinking budget or the
+    effort changes, which costs more than a shorter thought saves. So a session
+    moves up at most twice and comes down only when the cache is cold anyway or
+    when `settings` (the client's own values, the gear) changed."""
+    with _CACHE_STATE_LOCK:
+        previous = _SESSION_EFFORT.get(session_key)
+        if previous is not None and previous[0] == settings and not cold:
+            level = max(level, previous[1])
+        _SESSION_EFFORT[session_key] = (settings, level)
+        _bound_cache_state()
+    return level
+
+
 def _apply_effort_clamp(
     payload: Dict[str, Any],
     messages: List[Dict[str, Any]],
     provider: str,
     gear: int = 0,
+    session_key: Optional[Tuple[str, str, str]] = None,
+    cold: bool = False,
 ) -> Optional[str]:
     """Clamps reasoning/thinking effort on routine or tool-continuation turns.
 
     Gear-aware across Anthropic, OpenAI Chat & Responses, Gemini, DeepSeek, and
     Z.ai GLM. Safety rule: NEVER clamp when the latest tool output reports an
     error, failure, traceback, exception, or conflict (unless Reserve Shield).
+    With `session_key`, the level holds from turn to turn on Anthropic.
     Opt-out via TOKENSAFE_EFFORT_CLAMP=0.
     """
     mode = os.environ.get("TOKENSAFE_EFFORT_CLAMP", "1").strip().lower()
@@ -122,18 +149,27 @@ def _apply_effort_clamp(
     is_deep = bool(_DEEP_REASONING_RE.search(last_user_text)) or len(last_user_text) >= 600
     has_err = last_role == "tool" and _tool_msg_has_error(last_msg)
     if has_err and eff_gear < 3:
-        return None
-    if last_role == "tool":
-        target_effort = "low"
-        target_budget = 256 if eff_gear >= 3 else 512
-    elif eff_gear >= 2:
-        target_effort = "low"
-        target_budget = 256 if eff_gear >= 3 else 512
+        level = _EFFORT_UNCLAMPED
+    elif last_role == "tool" or eff_gear >= 2:
+        level = _EFFORT_LOW
     elif not is_deep or eff_gear == 1:
+        level = _EFFORT_MEDIUM
+    else:
+        level = _EFFORT_UNCLAMPED
+    if session_key is not None and provider == "anthropic":
+        settings = repr((mode, eff_gear, [
+            payload.get(k) for k in (
+                "_tokensafe_thinking_cfg", "thinking", "_tokensafe_output_config", "output_config")
+        ]))
+        level = _session_effort_level(session_key, settings, level, cold)
+    if level == _EFFORT_UNCLAMPED:
+        return None
+    if level == _EFFORT_LOW:
+        target_effort = "low"
+        target_budget = 256 if eff_gear >= 3 else 512
+    else:
         target_effort = "medium"
         target_budget = 1024 if eff_gear == 1 else 2048
-    else:
-        return None
 
     if provider == "gemini":
         gen_cfg = payload.get("generationConfig")
@@ -177,7 +213,7 @@ def _apply_effort_clamp(
         cur_effort = str(out_cfg_dict.get("effort") or "").strip().lower()
         if cur_effort and cur_effort not in ("high", "max", "xhigh", "ultra", "auto", "adaptive") and not strict and eff_gear < 2:
             return target_effort if clamped_any else None
-        if cur_effort == "high" and not strict and last_role != "tool" and eff_gear < 1:
+        if cur_effort == "high" and not strict and target_effort == "medium" and eff_gear < 1:
             return target_effort if clamped_any else None
         out_cfg_dict["effort"] = target_effort
         payload["_tokensafe_output_config"] = out_cfg_dict
