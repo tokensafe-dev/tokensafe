@@ -77,6 +77,8 @@ def handle_proxy(command: str, args: List[str], cli: Any) -> None:
         print(f"  Daemon:    {'✔ ' + d['message'] if d['ok'] else '✖ ' + d['message']}")
         print(f"  Health:    {'✔ proxy answering on 127.0.0.1:8765' if report['health'] else '✖ not reachable'}")
         print(f"  Wiring:    {'✔ ' + w['message'] if w['ok'] else '✖ ' + w['message']}")
+        if report.get("claude_desktop_note"):
+            print(f"             ⚠ {report['claude_desktop_note']}")
         if z:
             print(f"  ZCode:     {'✔ ' + z['message'] if z['ok'] else '✖ ' + z['message']}")
         zp = report.get("wiring_zcode_plans")
@@ -129,6 +131,8 @@ def handle_proxy(command: str, args: List[str], cli: Any) -> None:
         if st.get("opted_out"):
             print("  Opt-out:   ✔ proxy stays off across installs/updates (`tokensafe proxy on` clears it)")
         print(f"  Claude Code wired: {'✔ ' + str(st['claude_code_env_value']) if st['claude_code_wired'] else '○ not wired'}")
+        if st.get("claude_desktop_note"):
+            print(f"                     ⚠ {st['claude_desktop_note']}")
         zcode = st.get("zcode_providers") or []
         print(f"  ZCode wired:       {'✔ ' + ', '.join(zcode) if zcode else '○ not wired'}")
         plans = st.get("zcode_account_plans") or []

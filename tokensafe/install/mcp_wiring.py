@@ -170,6 +170,19 @@ class _McpWiringMixin(_InstallerMixinBase):
         return True, "Claude Code wired: ANTHROPIC_BASE_URL=http://127.0.0.1:8765 (rollback: tokensafe proxy off)"
 
     @classmethod
+    def _claude_desktop_proxy_note(cls) -> str:
+        """Says what settings.json wiring cannot reach; empty without Claude Desktop.
+
+        The desktop app sets ANTHROPIC_BASE_URL itself for sessions signed in with
+        a Claude account, and that value wins over the one written above."""
+        if not cls._is_real_agent_installed("claude_desktop", fget("AGENTS_REGISTRY", AGENTS_REGISTRY)["claude_desktop"]):
+            return ""
+        return (
+            "Claude Desktop sessions signed in with a Claude account bypass the proxy: "
+            "the app sets its own API address. Run `claude` in a terminal to go through it"
+        )
+
+    @classmethod
     def unwire_proxy_config(cls) -> Tuple[bool, str]:
         """Removes the proxy override and restores the pre-wiring value."""
         config_file = fget("os", os).path.join(fget("HOME", HOME), ".claude", "settings.json")
@@ -1384,6 +1397,7 @@ WantedBy=default.target
         if report["health"]:
             w_ok, w_msg = cls.wire_proxy_config()
             report["wiring"] = {"ok": w_ok, "message": w_msg}
+            report["claude_desktop_note"] = cls._claude_desktop_proxy_note() if w_ok else ""
             z_ok, z_msg = cls._wire_zcode_provider()
             report["wiring_zcode"] = {"ok": z_ok, "message": z_msg}
             left = cls._zcode_account_plans_wired()
@@ -1463,6 +1477,7 @@ WantedBy=default.target
             "opted_out": cls.proxy_opted_out(),
             "claude_code_wired": env_present == cls.PROXY_BASE_URL,
             "claude_code_env_value": env_present,
+            "claude_desktop_note": cls._claude_desktop_proxy_note() if env_present == cls.PROXY_BASE_URL else "",
             "zcode_providers": cls._zcode_wired_providers(),
             "zcode_account_plans": cls._zcode_account_plans_wired(),
             "zcode_direct": cls._zcode_direct_traffic_today(),
@@ -1555,6 +1570,10 @@ WantedBy=default.target
                     print(f"  {GREEN}✔{RESET} TokenSafe proxy daemon active — Claude Code / ZCode routed through the local optimizer.")
                 else:
                     print(f"  {YELLOW}⚠{RESET} TokenSafe proxy daemon active, but agent wiring is incomplete — run {BOLD}tokensafe proxy on{RESET} for details.")
+                # The fresh binary's `proxy on` output, printed above, already has it.
+                desktop_note = cls._claude_desktop_proxy_note() if wired_ok and not fresh_bin else ""
+                if desktop_note:
+                    print(f"  {YELLOW}⚠{RESET} {desktop_note}")
                 if codex_ok:
                     print(f"  {GREEN}✔{RESET} Codex wired through the proxy ({DIM}wire_api = responses{RESET})")
                 elif codex_msg and fget("os", os).path.isdir(fget("os", os).path.join(fget("HOME", HOME), ".codex")):

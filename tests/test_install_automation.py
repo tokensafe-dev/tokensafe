@@ -1,5 +1,7 @@
 """Install/update automation: no project rules in the engine tree, bare CLI, restart default."""
 
+import contextlib
+import io
 import unittest
 from unittest.mock import patch
 
@@ -62,6 +64,62 @@ class ProxyAssertionPlatformTest(unittest.TestCase):
              patch.object(installer.AgentInstaller, "_wait_proxy_health", return_value=True):
             installer.AgentInstaller._ensure_proxy_default("install")
         proxy_on.assert_called_once()
+
+
+class ClaudeDesktopProxyNoteTest(unittest.TestCase):
+    """Claude Desktop sets its own API address, so settings.json wiring misses it.
+
+    Reporting "Claude Code wired" alone let a desktop user believe the proxy
+    covered sessions that went straight to Anthropic.
+    """
+
+    def _proxy_on(self, desktop, wired=True):
+        ok = (True, "ok")
+        with patch.object(installer.AgentInstaller, "_is_real_agent_installed", return_value=desktop), \
+             patch.object(installer.AgentInstaller, "install_proxy_daemon", return_value=ok), \
+             patch.object(installer.AgentInstaller, "_wait_proxy_health", return_value=True), \
+             patch.object(installer.AgentInstaller, "wire_proxy_config", return_value=(wired, "m")), \
+             patch.object(installer.AgentInstaller, "_wire_zcode_provider", return_value=ok), \
+             patch.object(installer.AgentInstaller, "_zcode_account_plans_wired", return_value=[]), \
+             patch.object(installer.AgentInstaller, "_wire_zcode_account_plans", return_value=ok), \
+             patch.object(installer.AgentInstaller, "_wire_codex_provider", return_value=ok), \
+             patch.object(installer.AgentInstaller, "_wire_cursor_provider", return_value=ok), \
+             patch.object(installer.AgentInstaller, "set_proxy_opt_out"):
+            return installer.AgentInstaller.proxy_on()
+
+    def _run_cli(self, sub, **patched):
+        from tokensafe import cli
+        from tokensafe.commands.proxy import handle_proxy
+        out = io.StringIO()
+        with patch.multiple(installer.AgentInstaller, **patched), contextlib.redirect_stdout(out):
+            handle_proxy("proxy", ["proxy", sub], cli)
+        return out.getvalue()
+
+    def test_the_note_needs_the_desktop_app_and_a_successful_wire(self):
+        self.assertIn("bypass the proxy", self._proxy_on(desktop=True)["claude_desktop_note"])
+        self.assertEqual(self._proxy_on(desktop=False)["claude_desktop_note"], "")
+        self.assertEqual(self._proxy_on(desktop=True, wired=False)["claude_desktop_note"], "")
+
+    def test_proxy_on_prints_the_note_only_when_there_is_one(self):
+        for desktop in (True, False):
+            with self.subTest(desktop=desktop):
+                report = self._proxy_on(desktop=desktop)
+                text = self._run_cli(
+                    "on",
+                    proxy_on=classmethod(lambda cls, r=report: r),
+                    auto_model_routes=classmethod(lambda cls: (0, [])),
+                )
+                self.assertEqual("bypass the proxy" in text, desktop)
+
+    def test_proxy_status_prints_the_note_only_when_wired(self):
+        note = "Claude Desktop sessions bypass the proxy"
+        for wired in (True, False):
+            with self.subTest(wired=wired):
+                state = {"health": True, "claude_code_wired": wired,
+                         "claude_code_env_value": "http://127.0.0.1:8765" if wired else None,
+                         "claude_desktop_note": note if wired else ""}
+                text = self._run_cli("status", proxy_status=classmethod(lambda cls, s=state: s))
+                self.assertEqual(note in text, wired)
 
 
 class ProxyDaemonWindowsTest(unittest.TestCase):
