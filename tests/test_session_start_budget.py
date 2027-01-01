@@ -1,5 +1,10 @@
 """Tests for consolidated SessionStart brief & non-blocking cold graph warm."""
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import io
 import json
 import os

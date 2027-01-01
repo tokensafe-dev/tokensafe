@@ -7,6 +7,11 @@ SHA-256 pin the npm launcher uses, the installer must stay per-user so it needs
 no admin rights, and the workflow must run the bootstrapper before packaging.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import json
 import re
 import unittest

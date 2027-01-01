@@ -211,13 +211,30 @@ class TestBatchRootRebase(unittest.TestCase):
         self.assertIn("auto-rebased", text)
         self.assertIn("b.py", text)
 
-    def test_mixed_roots_still_rejected(self):
+    def test_absolute_paths_in_two_repos_are_each_searched(self):
+        """Recorded sessions lost 8 calls to "queries mix paths inside and outside"."""
+        res = handle_tool_call(
+            "scoped_search",
+            {
+                "queries": [
+                    {"pattern": "spin", "type": "text", "path": os.path.join(self.session_repo, "src")},
+                    {"pattern": "spin", "type": "text", "path": self.other_repo},
+                ],
+                "project_path": self.session_repo,
+            },
+        )
+        text = res["content"][0]["text"]
+        self.assertNotIn("isError", res, text)
+        self.assertIn("`src/app.py:1`", text)
+        self.assertIn("other-repo/a.py:1`", text)
+
+    def test_mixed_batch_still_refuses_a_parent_of_the_root(self):
         res = handle_tool_call(
             "scoped_search",
             {
                 "queries": [
                     {"pattern": "x", "type": "text", "path": os.path.join(self.session_repo, "src")},
-                    {"pattern": "x", "type": "text", "path": self.other_repo},
+                    {"pattern": "x", "type": "text", "path": self.base},
                 ],
                 "project_path": self.session_repo,
             },

@@ -572,6 +572,9 @@ def _session_id_for_request(headers, payload: Dict[str, Any], key_fp: str, model
         if value:
             return value[:64]
     metadata = payload.get("metadata") if isinstance(payload, dict) else None
+    if metadata is None and isinstance(payload, dict):
+        # An Anthropic request keeps the fields chat has no place for here.
+        metadata = (payload.get("_tokensafe_anthropic_extra") or {}).get("metadata")
     if isinstance(metadata, dict):
         user_id = str(metadata.get("user_id") or "").strip()
         if len(user_id) > 64:

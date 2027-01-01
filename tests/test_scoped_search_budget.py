@@ -90,11 +90,20 @@ class TestBudgetPlumbing(unittest.TestCase):
         for budget in calls:
             self.assertLessEqual(budget, 1.5)
 
+    def test_a_named_file_over_the_walk_cap_is_searched(self):
+        """The tree walk skips it and says to name it, so naming it must work."""
+        big = os.path.join(self.root, "bundle.py")
+        with open(big, "w", encoding="utf-8") as handle:
+            handle.write("x = 1\n" * 300000 + "needle_at_end\n")  # ~1.8 MB
+        result = ScopedSearch.search("needle_at_end", project_path=self.root, target_file=big)
+        self.assertEqual([m["line"] for m in result["matches"]], [300001], result)
+
     def test_single_file_search_refuses_oversized_target(self):
         big = os.path.join(self.root, "bundle.py")
         with open(big, "w", encoding="utf-8") as handle:
-            handle.write("x = 1\n" * 300000)  # ~1.8 MB
-        result = ScopedSearch.search("x = 1", project_path=self.root, target_file=big)
+            handle.write("x = 1\n" * 300000)
+        with patch("tokensafe.scoped_search._SINGLE_FILE_MAX_BYTES", 1024 * 1024):
+            result = ScopedSearch.search("x = 1", project_path=self.root, target_file=big)
         self.assertFalse(result.get("success", True))
         self.assertIn("1 MiB", str(result.get("error") or ""))
 

@@ -9,6 +9,7 @@ Used by:
 
 import json
 import os
+import sqlite3
 import re
 import shlex
 import shutil
@@ -81,6 +82,46 @@ def _make_stdio_tolerant() -> None:
             pass
 
 
+class _PlainStream:
+    """stdout/stderr without color codes, for NO_COLOR and captured output."""
+
+    _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        self._stream.write(self._ANSI.sub("", text) if "\x1b" in text else text)
+        return len(text)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+# These render for a host that shows color, or pass another program's bytes on.
+_KEEPS_ITS_OWN_BYTES = frozenset({"statusline", "mcp", "mcp-proxy", "acp", "wrap", "test", "tests"})
+
+
+def _wants_plain_output(command: Optional[str], stream: Any) -> bool:
+    if os.environ.get("NO_COLOR"):
+        return True
+    if command in _KEEPS_ITS_OWN_BYTES or os.environ.get("FORCE_COLOR"):
+        return False
+    try:
+        return not stream.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _drop_unwanted_colors(command: Optional[str]) -> None:
+    """Only the process's own streams: a caller that captures output in-process
+    (tests, the panel) keeps what it asked for."""
+    if sys.stdout is sys.__stdout__ and _wants_plain_output(command, sys.stdout):
+        sys.stdout = _PlainStream(sys.stdout)  # type: ignore[assignment]
+    if sys.stderr is sys.__stderr__ and _wants_plain_output(command, sys.stderr):
+        sys.stderr = _PlainStream(sys.stderr)  # type: ignore[assignment]
+
+
 def _handle_empty_args() -> Optional[str]:
     """Handle bare `tokensafe` invocation without args; returns fallback command or None."""
     from tokensafe.installer import AgentInstaller
@@ -129,9 +170,60 @@ def _maybe_handle_help(command: str, args: List[str]) -> bool:
     return False
 
 
+def _stdout_reader_gone() -> bool:
+    """True when stdout's reader closed the pipe (`tokensafe stats | head -1`).
+
+    stdout then points at devnull, so the interpreter's own flush at exit does
+    not print "Exception ignored ... BrokenPipeError".
+    """
+    try:
+        sys.stdout.flush()
+        return False
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except (OSError, ValueError):
+            pass
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def main(argv: Optional[List[str]] = None):
-    _make_stdio_tolerant()
+    """Runs a command; a closed pipe or a deleted folder ends it without a traceback."""
+    from tokensafe.paths import safe_getcwd
+
+    saved = sys.stdout, sys.stderr
     args = sys.argv[1:] if argv is None else list(argv)
+    _make_stdio_tolerant()
+    _drop_unwanted_colors(args[0] if args else None)
+    try:
+        _dispatch(args)
+    except BrokenPipeError:
+        if not _stdout_reader_gone():
+            raise
+        sys.exit(141)
+    except FileNotFoundError:
+        if safe_getcwd():
+            raise
+        # Falling back to HOME would let init or uninstall edit the wrong folder.
+        print("TokenSafe: the current folder no longer exists. Run `cd` to an existing folder and try again.",
+              file=sys.stderr)
+        sys.exit(1)
+    except sqlite3.DatabaseError as exc:
+        if isinstance(exc, (sqlite3.ProgrammingError, sqlite3.IntegrityError)):
+            raise
+        from tokensafe.paths import resolve_data_dir
+        print(f"TokenSafe: a local database in {resolve_data_dir()} cannot be used ({exc}).", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        _stdout_reader_gone()
+        sys.stdout, sys.stderr = saved
+
+
+def _dispatch(args: List[str]) -> None:
     command = args[0] if args else _handle_empty_args()
     if command is None or _maybe_handle_help(command, args):
         return

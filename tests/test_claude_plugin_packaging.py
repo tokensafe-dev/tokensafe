@@ -1,5 +1,10 @@
 """Claude Code plugin packaging manifests and fail-open shims."""
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import json
 import os
 import subprocess

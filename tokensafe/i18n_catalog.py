@@ -643,6 +643,8 @@ def apply(
     after: str = "",
 ) -> Dict[str, Any]:
     """Writes `{path: new_value}` into the locale, byte-preserving elsewhere."""
+    from tokensafe.atomic_io import write_atomic
+    from tokensafe.oumv_home import file_write_lock
     catalog = load_locale(messages_dir, locale)
     base = load_locale(messages_dir, base_locale) if locale != base_locale else catalog
     refused: Dict[str, str] = {}
@@ -728,23 +730,29 @@ def apply(
         diffs.extend(diff)
         if not dry_run:
             abspath = os.path.join(catalog.messages_dir, relpath)
-            try:
-                with open(abspath, "r", encoding="utf-8", errors="replace", newline="") as handle:
-                    on_disk = handle.read()
-            except OSError:
-                on_disk = None
-            if on_disk != text:
-                # Changed since it was parsed: writing would revert that edit.
+            problem = ""
+            with file_write_lock(abspath):
+                try:
+                    with open(abspath, "rb") as handle:
+                        on_disk = handle.read().decode("utf-8")
+                except OSError:
+                    on_disk = None
+                except UnicodeDecodeError as exc:
+                    # Parsed with replacement characters: writing those back would
+                    # destroy every such byte in the file.
+                    problem = f"refused: file is not valid UTF-8 (byte {exc.start}); convert it first"
+                if not problem and on_disk != text:
+                    # Changed since it was parsed: writing would revert that edit.
+                    problem = "refused: file changed on disk since it was read; re-run"
+                if not problem:
+                    write_atomic(os.path.realpath(abspath), new_text)
+            if problem:
                 for c in changed:
                     if c["file"] == relpath:
-                        refused[c["path"]] = "refused: file changed on disk since it was read; re-run"
+                        refused[c["path"]] = problem
                 changed = [c for c in changed if c["file"] != relpath]
                 del diffs[len(diffs) - len(diff):]
                 continue
-            tmp = abspath + ".tokensafe.tmp"
-            with open(tmp, "w", encoding="utf-8", newline="") as handle:
-                handle.write(new_text)
-            os.replace(tmp, abspath)
             written.append(relpath)
 
     if not dry_run and written:
@@ -829,7 +837,7 @@ def render_apply(result: Dict[str, Any]) -> str:
         parts.append(f"{item['path']}: {_clip(item['before'])} -> {_clip(item['after'])}")
     for path, reason in (result.get("refused") or {}).items():
         parts.append(f"REFUSED {path}: {reason}")
-    if result.get("diff"):
+    if result.get("diff") and result.get("dry_run"):
         parts.append("")
         parts.append(result["diff"])
     return "\n".join(parts)

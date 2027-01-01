@@ -12,6 +12,11 @@ failed and the tree-sitter grammars listed after it were skipped too. This test
 is the thing that fails next time instead of a user's install.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import ast
 import json
 import re

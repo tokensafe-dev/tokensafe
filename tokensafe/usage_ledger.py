@@ -134,6 +134,8 @@ def _parse_zcode(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "reasoning_chars": len(str(resp.get("reasoningText") or "")),
         "visible_chars": len(str(resp.get("text") or "")),
         "tool_calls": len(resp.get("toolCalls") or []),
+        # A verification or title call is a small prompt of its own.
+        "side_call": str(line.get("querySource") or "main_turn") != "main_turn",
         "model": _model_name(line.get("model") or resp.get("model") or req.get("model")),
         "ts": str(line.get("timestamp") or line.get("ts") or ""),
     }
@@ -245,6 +247,7 @@ def _parse_claude_like(line: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "visible_chars": visible,
         "tool_calls": tools,
         "model": str(msg.get("model") or line.get("model") or ""),
+        "side_call": bool(line.get("isSidechain")),
         "ts": str(line.get("timestamp") or ""),
     }
 
@@ -384,6 +387,7 @@ def update_from_transcript(
     model = str(prev.get("model") or "")
     turn_rows: List[Dict[str, Any]] = []
     input_rows: List[Dict[str, Any]] = []
+    dropped_from = 0
 
     for raw in body.splitlines():
         if not raw.strip():
@@ -438,24 +442,14 @@ def update_from_transcript(
         totals["visible_chars"] += parsed["visible_chars"]
         context = _int(parsed.get("context"))
         miss = _int(parsed.get("miss"))
-        if context:
+        # A subagent or a helper call has its own, smaller prompt: it says nothing
+        # about how full the main conversation is.
+        if context and not parsed.get("side_call"):
             # A host compaction rewrites the prompt: the next request comes back
             # at a fraction of the previous context and is billed uncached once.
             if totals["last_context_tokens"] >= 50_000 and context < totals["last_context_tokens"] * 0.5:
                 totals["compactions"] += 1
-                # Hosts without PreCompact/PostCompact hooks only reveal the
-                # event here. Arm a one-shot recovery digest for the next
-                # session-start/prompt injection.
-                try:
-                    from tokensafe.compaction_recovery import mark_pending
-                    mark_pending(
-                        session_id,
-                        transcript_path=transcript_path,
-                        agent=agent,
-                        reason="context_drop",
-                    )
-                except Exception as _ts_exc:
-                    _ts_record_swallowed('usage_ledger', _ts_exc)
+                dropped_from = totals["last_context_tokens"]
             totals["last_context_tokens"] = context
             totals["peak_context_tokens"] = max(totals["peak_context_tokens"], context)
         if miss:
@@ -464,6 +458,21 @@ def update_from_transcript(
                 totals["miss_events"] += 1
         if parsed["model"]:
             model = parsed["model"]
+
+    if dropped_from and totals["last_context_tokens"] < dropped_from * 0.5:
+        # Hosts without PreCompact/PostCompact hooks only reveal a compaction by
+        # the smaller prompt. Arm a one-shot recovery digest for the next
+        # session-start/prompt injection, unless the prompt has grown back since.
+        try:
+            from tokensafe.compaction_recovery import mark_pending
+            mark_pending(
+                session_id,
+                transcript_path=transcript_path,
+                agent=agent,
+                reason="context_drop",
+            )
+        except Exception as _ts_exc:
+            _ts_record_swallowed('usage_ledger', _ts_exc)
 
     tracker.upsert_usage(
         session_id=session_id,

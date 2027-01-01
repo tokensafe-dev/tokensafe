@@ -22,7 +22,7 @@ from __future__ import annotations
 import threading
 import time
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from typing import Iterator, List, Optional, Sequence
 
 __all__ = [
     "CallCancelled",
@@ -52,6 +52,7 @@ class CallContext:
         "reason",
         "write_phase_done",
         "write_phase_done_at",
+        "written_paths",
         "host_conversation_id",
         "_cancelled",
     )
@@ -68,6 +69,8 @@ class CallContext:
         # time.monotonic() of that moment: the EOF drain gives the reply this
         # long to reach the wire before it gives up on it.
         self.write_phase_done_at = None
+        # What that phase left on disk, for the reply of a call cut later on.
+        self.written_paths: List[str] = []
         self._cancelled = threading.Event()
 
     def cancel(self, reason: str = "cancelled") -> None:
@@ -127,10 +130,11 @@ def remaining() -> Optional[float]:
     return ctx.remaining() if ctx is not None else None
 
 
-def mark_write_phase_done() -> None:
+def mark_write_phase_done(paths: Sequence[str] = ()) -> None:
     """A write call says its bytes are on disk; what follows (verify) is a read."""
     ctx = getattr(_LOCAL, "ctx", None)
     if ctx is not None and not ctx.write_phase_done:
+        ctx.written_paths = [p for p in paths if p]
         ctx.write_phase_done_at = time.monotonic()
         ctx.write_phase_done = True
 

@@ -15,6 +15,7 @@ import os
 import re
 from typing import List, Optional, Set, Tuple
 
+from tokensafe.repo_layout import split_lines
 from tokensafe.stash import stash_block
 from tokensafe.tokenizer import count_tokens
 
@@ -52,7 +53,7 @@ def outline_python_class(
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(code)
+            tree = ast.parse(code.lstrip("\ufeff"))
     except SyntaxError:
         return None
     target: Optional[ast.ClassDef] = None
@@ -67,7 +68,7 @@ def outline_python_class(
     if span <= line_threshold:
         return None
 
-    lines = code.splitlines()
+    lines = split_lines(code)
     raw_class = "\n".join(lines[target.lineno - 1 : end_ln])
     orig_tok = count_tokens(raw_class)
     _, marker = stash_block(raw_class, source=f"class:{class_name}")
@@ -79,6 +80,10 @@ def outline_python_class(
     ]
     focus = {m.strip() for m in (focus_methods or set()) if m.strip()}
     for stmt in target.body:
+        for deco in getattr(stmt, "decorator_list", []):
+            # Its own line: `@property` changes how the member is used.
+            d_ln, d_end = deco.lineno, getattr(deco, "end_lineno", deco.lineno)
+            out.append(f"    {lines[d_ln - 1].strip()[:120]}" + (f" ...  # [L{d_ln}-L{d_end}]" if d_end > d_ln else ""))
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             s_ln = stmt.lineno
             e_ln = getattr(stmt, "end_lineno", s_ln)
@@ -97,10 +102,18 @@ def outline_python_class(
                 out.append(f"    {sig_line.strip()}  # [L{s_ln}-L{e_ln}, {e_ln - s_ln + 1} lines]")
         elif isinstance(stmt, (ast.AnnAssign, ast.Assign)):
             s_ln = stmt.lineno
+            e_ln = getattr(stmt, "end_lineno", s_ln)
             if s_ln - 1 < len(lines):
                 fld = lines[s_ln - 1].strip()
-                if len(fld) <= 120:
-                    out.append(f"    {fld}")
+                cut = len(fld) > 120 or e_ln > s_ln
+                out.append(f"    {fld[:120]}" + (f" ...  # [L{s_ln}-L{e_ln}]" if cut else ""))
+        elif not isinstance(stmt, ast.Pass) and not (
+            isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+        ):
+            # Nested classes and class-level code: named, never silently absent.
+            s_ln = stmt.lineno
+            e_ln = getattr(stmt, "end_lineno", s_ln)
+            out.append(f"    {lines[s_ln - 1].strip()[:120]}  # [L{s_ln}-L{e_ln}]")
     out.append(f"# Narrow read: smart_read_file(symbol='{class_name}.<method>') or pass force_full=true")
     out.append(marker)
     outline_text = "\n".join(out)
@@ -120,7 +133,7 @@ def outline_brace_class(
     """Brace-aware L1 outline for TS/JS/Go/Rust/Java/C#/PHP/Swift/C/C++ giant classes."""
     if not intra_symbol_fold_enabled() or not code or "." in class_name:
         return None
-    lines = code.splitlines()
+    lines = split_lines(code)
     start_idx: Optional[int] = None
     for idx, ln in enumerate(lines):
         m = _CLASS_DEF_RE.match(ln)
@@ -159,7 +172,10 @@ def outline_brace_class(
     while idx < end_idx:
         ln = lines[idx]
         stripped = ln.strip()
-        if depth == 0 and stripped and not stripped.startswith(("//", "/*", "*")):
+        if depth == 0 and stripped.startswith(("@", "#[")):
+            # Decorators, annotations and attributes stay above their member.
+            out.append(f"  {stripped[:120]}")
+        elif depth == 0 and stripped and not stripped.startswith(("//", "/*", "*")):
             m = _METHOD_SIG_RE.match(ln)
             if m and m.group(1) not in ("if", "for", "while", "switch", "catch", "return", "new"):
                 m_start = idx

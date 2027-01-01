@@ -20,7 +20,7 @@ from typing import List, Sequence
 
 ERROR_LINE_RE = re.compile(
     r"(?i)(?:\b(error|failed|failure|fatal|traceback|exception|panic|undefined|"
-    r"unexpected token|not found|cannot|denied)\b|✖|×)"
+    r"unexpected token|not found|cannot|denied|not ok)\b|✖|×|✗|✕)"
 )
 
 # Lines of context kept around each error line.

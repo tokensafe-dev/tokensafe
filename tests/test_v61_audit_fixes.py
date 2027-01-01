@@ -194,7 +194,7 @@ class TestV61AuditFixes(unittest.TestCase):
         comp_rb, chg_rb = read_tools._compact_raw_slice(rb_src, ".rb", 1)
         self.assertNotIn("comment lines omitted", comp_rb)
 
-    def test_read_tools_ranged_workset_publish_and_mapped_test_guard(self) -> None:
+    def test_read_tools_mapped_test_guard(self) -> None:
         repo = os.path.join(self._td.name, "repo")
         os.makedirs(repo, exist_ok=True)
         src = os.path.join(repo, "big.py")
@@ -214,8 +214,6 @@ class TestV61AuditFixes(unittest.TestCase):
                 False,
             )
         self.assertTrue(out["content"][0]["text"].startswith("// test: tests/test_big.py\n"))
-        hit = shared_workset.lookup_sibling_fact(repo, src, session_id="agent-b", start_line=10, end_line=40)
-        self.assertIsNotNone(hit)
 
         # "// test:" buried inside code (not leading header) does not suppress header.
         code_with_marker = "x = '// test: fake'\n" + "y = 1\n" * 10

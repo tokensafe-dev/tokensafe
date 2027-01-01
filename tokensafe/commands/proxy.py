@@ -479,6 +479,11 @@ def handle_gateway(command: str, args: List[str], cli: Any) -> None:
         serve_gateway_stdio,
         wrap_client_config,
     )
+    if action in ("serve", "list", "discover"):
+        try:
+            load_gateway_config(config_path)
+        except ValueError as exc:
+            raise SystemExit(f"TokenSafe: {exc}") from exc
     if action == "serve":
         serve_gateway_stdio(config_path=config_path)
     elif action == "list":
@@ -1119,6 +1124,8 @@ def handle_license(command: str, args: List[str], cli: Any) -> None:
             print(f"  Expires:    {dt}")
         else:
             print(f"  Expires:    Never (Lifetime)")
+    for notice in LicenseManager.license_notices():
+        print(f"  \033[33m⚠ {notice}\033[0m")
     profile, _sextant_tier = oumv_policy.current()
     if profile == oumv_policy.PROFILE_READ_ONLY:
         print("  Sextant:    read-only (observe everywhere; change/verify on Solo+)")

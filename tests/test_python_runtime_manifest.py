@@ -6,6 +6,11 @@ Nothing at runtime double-checks the pin, so CI must: every target needs a real
 version and release, or a silent typo turns into a broken install path.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import json
 import os
 import shutil

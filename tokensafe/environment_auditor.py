@@ -1523,6 +1523,35 @@ class EnvironmentAuditor:
         return issues
 
     @classmethod
+    def audit_mcp_script_paths(cls, current_version: str) -> List[Dict[str, str]]:
+        """Host configs whose `tokensafe` server starts a missing or other-version script.
+
+        A config written by an install under another Node version keeps that
+        path: the host then runs the old engine, or none at all."""
+        issues: List[Dict[str, str]] = []
+        for path in cls.get_config_paths():
+            try:
+                with open(path, "r", encoding="utf-8-sig") as handle:
+                    data = json.load(handle)
+                args = data["mcpServers"]["tokensafe"]["args"]
+                script = next(str(a) for a in args if str(a).replace("\\", "/").endswith("/mcp_server.py"))
+            except (OSError, ValueError, KeyError, TypeError, StopIteration):
+                continue
+            if not os.path.isfile(script):
+                problem = f"starts a missing script: {script}"
+            else:
+                version = cls._package_version(os.path.dirname(os.path.dirname(script)))
+                if not version or not current_version or version == current_version:
+                    continue
+                problem = f"starts v{version} ({script}), installed v{current_version}"
+            issues.append({
+                "type": "STALE_MCP_PATH",
+                "path": path,
+                "description": f"the tokensafe server in {path} {problem}; run `tokensafe repair`",
+            })
+        return issues
+
+    @classmethod
     def audit_hook_manifests(cls) -> List[Dict[str, str]]:
         """Hook files the host parses as a whole or drops as a whole.
 
@@ -1639,11 +1668,16 @@ class EnvironmentAuditor:
                     _ts_record_swallowed('environment_auditor', _ts_exc)
         except Exception as _ts_exc:
             _ts_record_swallowed('environment_auditor', _ts_exc)
+        issues.extend(cls.audit_mcp_script_paths(CURRENT_VERSION))
         try:
             from tokensafe.wiring_state import read_wiring_state
             state = read_wiring_state()
             for key, message in (state.get("failures") or {}).items():
                 issues.append({"type": "BROKEN_WIRING", "path": str(key), "description": str(message)})
+            for key, host in (state.get("hosts") or {}).items():
+                if isinstance(host, dict) and host.get("partial"):
+                    issues.append({"type": "PARTIAL_WIRING", "path": str(key),
+                                   "description": str(host.get("message", ""))})
         except Exception as _ts_exc:
             _ts_record_swallowed('environment_auditor', _ts_exc)
         if os.name == "nt":
@@ -1835,7 +1869,8 @@ class EnvironmentAuditor:
                     skipped.append(f"Failed to consolidate {rel}: {exc}")
             elif gtype == "DEAD_COMMENT_BLOCKS":
                 try:
-                    with open(abs_p, "r", encoding="utf-8", errors="replace") as f:
+                    # Strict: text read with replacement characters is written back broken.
+                    with open(abs_p, "r", encoding="utf-8") as f:
                         txt = f.read()
                     # Preserve <!-- tokensafe --> markers; strip large non-tokensafe HTML comment blocks (>300 chars)
                     def _strip_dead_comment(m: "re.Match[str]") -> str:

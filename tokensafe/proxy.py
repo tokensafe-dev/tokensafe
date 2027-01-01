@@ -81,7 +81,6 @@ from tokensafe.proxy_pkg import (  # noqa: F401
     _SHARED_TRACKER_LOCK,
     _TEAM_BANNER_STATS,
     _TEAM_BANNER_TIMEOUT_S,
-    _TOOL_RESULT_MEDIA_TYPES,
     _allow_unrouted,
     _anthropic_upstream_headers,
     _apply_effort_clamp,

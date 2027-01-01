@@ -784,7 +784,7 @@ TOOLS = [
   'inputSchema': {'type': 'object',
                   'properties': {'edits': {'type': 'array', 'maxItems': 50, 'items': {'type': 'object', 'properties': {'path': {'type': 'string'},
                                                                                                                     'create': {'type': 'string'},
-                                                                                                                    'hunks': {'type': 'array', 'description': 'auto-scopes; start_line/end_line from slice header; string form rejected from 5.15', 'items': {'type': 'object', 'properties': {'target': {'type': ['string', 'array'], 'items': {'type': 'string'}},
+                                                                                                                    'hunks': {'type': 'array', 'description': 'auto-scopes; start_line/end_line from slice header', 'items': {'type': 'object', 'properties': {'target': {'type': ['string', 'array'], 'items': {'type': 'string'}},
                                                                                                                                                                         'replacement': {'type': ['string', 'array'], 'items': {'type': 'string'}},
                                                                                                                                                                         'start_line': {'type': 'integer'},
                                                                                                                                                                         'end_line': {'type': 'integer'},

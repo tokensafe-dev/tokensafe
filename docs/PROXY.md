@@ -254,6 +254,32 @@ file's stack has an adapter and OUMV was not already used there
 (`TOKENSAFE_PROXY_OUMV_NUDGE=0` disables). It executes nothing: the proxy stays
 a pass-through, and a failure in this stage cannot fail a request.
 
+## What the proxy does to a request
+
+- **Folds replay.** A tool result folded once is sent folded, byte for byte, on
+  every later turn, so the provider's prompt cache keeps matching. What a fold
+  leaves out is archived first, and the fold says how to expand it. Without an
+  archive there is no fold.
+- **Long history.** At the fold limit (70% of the window, at most 200k tokens) the
+  middle turns become a ledger that keeps your own messages as written while the
+  budget lasts. After a pause longer than the cache lifetime the prompt has to be
+  paid for again anyway, so the same rollover starts from 75% of that limit.
+- **Models that bind thinking to the conversation** (Opus, Sonnet and Haiku 5.5 and
+  later, Fable and Mythos 5.1 and later) refuse a request whose history changed
+  under a thinking block. For them the proxy leaves history alone while thinking is
+  present, and a rollover leaves out the thinking written before it.
+- **Cache breakpoints.** A `ttl: "1h"` set by the client is kept.
+- **Quota autopilot** raises its gear only for a plan you named, a budget you set or
+  a limit the provider reported, never for a plan guessed from the provider name.
+
+Two stages are off unless you turn them on, because they can take tools away from
+the model: `TOKENSAFE_MICRO_OFFLOAD=1` (a smaller model answers simple turns) and
+`TOKENSAFE_WIRE_TOOL_MULTIPLEX=1` (tool schemas behind a catalog).
+
+If an optimization stage fails, the request goes out without it. If the connection
+breaks after the answer has started, the stream ends with an error event, so the
+client does not take half an answer for a whole one.
+
 ## Diagnosing "the proxy is up but nothing reaches it"
 
 `tokensafe proxy status` prints the age of the last proxied request. A live

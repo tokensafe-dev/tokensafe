@@ -14,7 +14,7 @@ import stat
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any, split_negations
-from tokensafe.repo_layout import CACHE_SCHEMA_VERSION, DEFAULT_IGNORED_DIRS
+from tokensafe.repo_layout import CACHE_SCHEMA_VERSION, DEFAULT_IGNORED_DIRS, split_lines
 from tokensafe.graph.cache import CodeSymbol
 
 if TYPE_CHECKING:
@@ -634,7 +634,8 @@ class _GraphParsersMixin(_GraphMixinBase):
             if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
                 return
             with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
+                # A BOM is not source: ast.parse rejects it and the file lost every symbol.
+                content = f.read().lstrip("\ufeff")
         except OSError:
             return
 
@@ -678,7 +679,7 @@ class _GraphParsersMixin(_GraphMixinBase):
     def _extend_decorated_ranges(self, content: str, rel_path: str, ext: str) -> None:
         """Starts each symbol at its first decorator, so replacing the symbol's
         range (OUMV `mutate`) replaces its decorators instead of duplicating them."""
-        lines = content.splitlines()
+        lines = split_lines(content)
         for sym_key in self.file_symbols.get(rel_path, []):
             sym = self.symbols.get(sym_key)
             if sym is None or sym.line_start <= 1 or sym.line_start > len(lines):
@@ -759,7 +760,7 @@ class _GraphParsersMixin(_GraphMixinBase):
             # pathologically nested code. The file stays an empty node.
             return
 
-        lines = code.splitlines()
+        lines = split_lines(code)
 
         def walk_py(node: ast.AST, class_name: Optional[str] = None, fn_key: Optional[str] = None):
             for child in ast.iter_child_nodes(node):
@@ -832,7 +833,7 @@ class _GraphParsersMixin(_GraphMixinBase):
     def _parse_braces(self, code: str, rel_path: str, file_node: str, ext: str):
         from tokensafe.skeletonizer import BraceLexer, Skeletonizer
 
-        lines = code.splitlines()
+        lines = split_lines(code)
         count_lines = Skeletonizer.blank_template_literals(lines)
         lexer = BraceLexer()
 
@@ -965,7 +966,7 @@ class _GraphParsersMixin(_GraphMixinBase):
         """Stdlib Ruby parser: keyword-delimited blocks (`def`/`class`/`module` ...
         `end`) instead of braces. Mirrors the brace-parser conventions (kinds,
         quals, call edges) so both backends stay in parity."""
-        lines = code.splitlines()
+        lines = split_lines(code)
         require_re = re.compile(r'^\s*require(?:_relative)?\s+["\']([^"\']+)["\']')
         opener_re = re.compile(
             r'^\s*(?:def|class|module|if|unless|while|until|case|for|begin)\b|\bdo\s*(?:\|[^|]*\|)?\s*$'

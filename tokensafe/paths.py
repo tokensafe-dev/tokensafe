@@ -180,7 +180,7 @@ def pick_workspace_root(workspace_paths: Any = None, cwd: str = "") -> str:
                 return cand
         except Exception:
             continue
-    return fallback or safe_getcwd() or os.getcwd()
+    return fallback or safe_getcwd()
 
 
 _INSTALLED_PACKAGE_SEGMENTS = frozenset({

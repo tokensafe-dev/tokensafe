@@ -257,8 +257,9 @@ def _is_lock_stale(lock_file: str, stale_sec: float) -> bool:
             return True
         return False
     # Empty or partially written lock file: wait past grace window so a live creator is never evicted.
-    grace = max(stale_sec, _EMPTY_LOCK_GRACE_SEC)
-    return (time.time() - st.st_mtime) > grace
+    # Its creator writes the owner right after creating the file; one still empty
+    # after the grace was killed in between, and blocked every later write for stale_sec.
+    return (time.time() - st.st_mtime) > _EMPTY_LOCK_GRACE_SEC
 
 
 def _try_acquire_reclaim_guard(reclaim_path: str) -> Optional[int]:

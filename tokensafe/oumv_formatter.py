@@ -136,22 +136,20 @@ def _item_id(item: Any) -> Optional[str]:
     return None
 
 
-def _diff_list(old_list: List[Any], new_list: List[Any]) -> Dict[str, List[Any]]:
-    old_map: Dict[str, Any] = {}
-    new_map: Dict[str, Any] = {}
-    for x in old_list:
-        k = _item_id(x)
-        if k is not None:
-            old_map[k] = x
-    for x in new_list:
-        k = _item_id(x)
-        if k is not None:
-            new_map[k] = x
-    if not old_map and not new_map:
-        return {"added": [], "removed": [], "modified": []} if old_list == new_list else {"added": new_list, "removed": old_list, "modified": []}
+def _diff_list(old_list: List[Any], new_list: List[Any]) -> Optional[Dict[str, List[Any]]]:
+    """Changes between two lists by item id; None when ids cannot tell the items apart.
+
+    An item without an id, two items sharing one, or a pure reorder would otherwise
+    be reported as a change that names nothing."""
+    old_map = {_item_id(x): x for x in old_list}
+    new_map = {_item_id(x): x for x in new_list}
+    if None in old_map or None in new_map or len(old_map) != len(old_list) or len(new_map) != len(new_list):
+        return None
     added = [new_map[k] for k in new_map if k not in old_map]
     removed = [old_map[k] for k in old_map if k not in new_map]
     modified = [new_map[k] for k in new_map if k in old_map and new_map[k] != old_map[k]]
+    if not (added or removed or modified):
+        return None
     return {"added": added, "removed": removed, "modified": modified}
 
 
@@ -203,8 +201,8 @@ def apply_delta_observe(
         elif k not in cur:
             removed[k] = prev[k]
         elif prev[k] != cur[k]:
-            if isinstance(prev[k], list) and isinstance(cur[k], list):
-                ld = _diff_list(prev[k], cur[k])
+            ld = _diff_list(prev[k], cur[k]) if isinstance(prev[k], list) and isinstance(cur[k], list) else None
+            if ld is not None:
                 if ld["added"]:
                     added[k] = ld["added"]
                 if ld["removed"]:

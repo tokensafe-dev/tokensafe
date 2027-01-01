@@ -69,7 +69,7 @@ class MCPConfigManager:
     @classmethod
     def _read_config(cls, path: str) -> Optional[Dict[str, Any]]:
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             return data if isinstance(data, dict) else None
         except Exception:
@@ -82,11 +82,9 @@ class MCPConfigManager:
             bak_path = f"{path}.bak.tokensafe"
             if not os.path.exists(bak_path):
                 shutil.copy2(path, bak_path)
-            tmp_path = f"{path}.tmp.{os.getpid()}"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-                f.write("\n")
-            os.replace(tmp_path, path)
+            # Keeps a 0600 mode (the file may hold tokens) and a dotfiles symlink.
+            from tokensafe.installer import AgentInstaller
+            AgentInstaller._atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
             return True
         except Exception:
             return False

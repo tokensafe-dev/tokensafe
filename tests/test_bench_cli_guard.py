@@ -4,6 +4,11 @@ Regression: `tokensafe bench-oumv --help` ignored the unknown flag, fell through
 the defaults (all tasks, $1 budget) and started a paid DeepSeek run.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import os
 import subprocess
 import sys

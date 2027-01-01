@@ -288,7 +288,9 @@ _HOT_CORE_TOOLS = frozenset({
 
 
 def wire_tool_multiplex_enabled() -> bool:
-    return os.environ.get("TOKENSAFE_WIRE_TOOL_MULTIPLEX", "1").strip().lower() not in ("0", "false", "no", "off")
+    """Opt-in: the model is told to look schemas up with `ts_tool_catalog`, and
+    nothing in the proxy or the client answers that call."""
+    return os.environ.get("TOKENSAFE_WIRE_TOOL_MULTIPLEX", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _tool_desc(tool: Dict[str, Any]) -> str:

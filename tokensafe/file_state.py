@@ -435,10 +435,11 @@ def check_read_delta(
 
 def clear_session_read_deltas(session_id: str) -> int:
     """Clear delta cache for a session (called on /compact or post-compaction recovery)."""
-    state = _load_deltas()
-    sid = str(session_id or "default")
-    keep = {k: v for k, v in state.items() if isinstance(v, dict) and v.get("session_id") != sid}
-    removed = len(state) - len(keep)
-    if removed:
-        _save_deltas(keep)
+    with _state_lock(_delta_cache_path()):
+        state = _load_deltas()
+        sid = str(session_id or "default")
+        keep = {k: v for k, v in state.items() if isinstance(v, dict) and v.get("session_id") != sid}
+        removed = len(state) - len(keep)
+        if removed:
+            _save_deltas(keep)
     return removed

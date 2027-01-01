@@ -140,7 +140,7 @@ class TabularReducer:
         except Exception:
             return content, False
 
-        log = data.get("log")
+        log = data.get("log") if isinstance(data, dict) else None
         if not isinstance(log, dict) or "entries" not in log:
             return content, False
 

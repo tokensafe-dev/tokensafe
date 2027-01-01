@@ -59,8 +59,8 @@ class Phase4CacheHardeningTests(unittest.TestCase):
         self.assertEqual(norm[0]["content"][-1]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
         # 4th anchor at frozen_from - 1 == index 2
         self.assertEqual(norm[2]["content"][-1]["cache_control"], {"type": "ephemeral"})
-        # Rolling penultimate at len - 2 == index 4
-        self.assertEqual(norm[4]["content"][-1]["cache_control"], {"type": "ephemeral"})
+        # The newest message is written to the cache now, for the next turn to read
+        self.assertEqual(norm[5]["content"][-1]["cache_control"], {"type": "ephemeral"})
 
     def test_anthropic_default_5m_ttl_has_no_ttl_key(self):
         big_sys = "System instructions. " * 400

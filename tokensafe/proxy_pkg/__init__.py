@@ -38,7 +38,6 @@ from tokensafe.proxy_pkg.providers import (
     _ANTHROPIC_PASSTHROUGH_HEADERS,
     _OPENAI_ONLY_FIELDS,
     _RESPONSES_ID_PREFIX,
-    _TOOL_RESULT_MEDIA_TYPES,
     _anthropic_upstream_headers,
     _blocks_from_content,
     _collapse_plain_text,

@@ -195,14 +195,10 @@ def main():
                 graph = GraphEngine.get_cached(explicit_root)
                 banner = graph.format_topology_banner() if graph is not None else ""
                 if banner:
-                    extra.append(
-                        f"{banner}\n"
-                        "⚡ Core God Nodes and dependency hubs mapped above. "
-                        "Call 'tokensafe:repo_map(view=\"graph\", project_path=...)' for full dependency trees."
-                    )
+                    extra.append(banner)
                 elif graph is None:
                     extra.append(
-                        "⚡ Graph index warming in background; call 'tokensafe:repo_map(view=\"graph\", project_path=...)' if needed immediately."
+                        "⚡ Graph index warming in background."
                     )
             # Routing brief was built before the directives (its verdicts
             # decide which conditional bullets apply).

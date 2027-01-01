@@ -453,7 +453,7 @@ def _child_verdict(container: str, child: str, deadline: float) -> tuple:
     """(rank, line): one compact verdict per child repo of a container folder."""
     name = os.path.relpath(child, container) + "/"
     if time.monotonic() > deadline:
-        return (6, f"- {name}: not classified (time budget) → oumv(action='status', workspace_dir='<repo>')")
+        return (6, f"- {name}: not classified (time budget)")
     try:
         from tokensafe.retrofit import detect_project_stack_cached
         stack = detect_project_stack_cached(child)
@@ -461,18 +461,13 @@ def _child_verdict(container: str, child: str, deadline: float) -> tuple:
         stack = {}
     labels = _stack_labels(stack or {})
     if not labels:
-        return (5, f"- {name}: no frontend/backend stack detected → repo_map/scoped_search(project_path='<repo>')")
+        return (5, f"- {name}: no frontend/backend stack detected")
     ready = any(label[3] for label in labels)
     parts = ", ".join(
         f"{kind} {provider}/{framework} ({'OUMV ready' if supported else 'no adapter'})"
         for kind, provider, framework, supported, _adapter in labels
     )
-    tail = (
-        "oumv(action='brief', target='<file|symbol>', workspace_dir='<repo>')"
-        if ready
-        else "repo_map/smart_read_file(project_path='<repo>')"
-    )
-    return (2 if ready else 4, f"- {name}: {parts} → {tail}")
+    return (2 if ready else 4, f"- {name}: {parts}")
 
 
 def _pending_line(root: str, max_chars: int = 150) -> str:
@@ -560,7 +555,9 @@ def _container_brief(
         f"- scope: {base} is a folder of {len(shown)}{'+' if len(children) > len(shown) else ''} repos, "
         f"not a project; verdicts are per repo (<repo> = {base}/<name>). Pass root='<repo>' to explore, "
         "workspace_dir='<repo>' to oumv, project_path='<repo>' to repo_map/scoped_search (or repo='<id>' "
-        "for remote team graphs); oumv(action='status', workspace_dir='<repo>') when unsure.",
+        "for remote team graphs). OUMV ready: oumv(action='brief', target='<file|symbol>', workspace_dir='<repo>') "
+        "before reading a file; no adapter or stack: repo_map/scoped_search/smart_read_file; unsure: "
+        "oumv(action='status', workspace_dir='<repo>').",
     ))
     for child in shown:
         entries.append(_child_verdict(base, child, deadline))

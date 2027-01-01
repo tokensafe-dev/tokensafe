@@ -1,10 +1,12 @@
 """Governor clamping, stream usage options, and cache telemetry for the proxy."""
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
+import hashlib
 import os
 import re
 import threading
 import time
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.proxy_pkg._shared import fget, fset
@@ -27,6 +29,8 @@ _COLD_CACHE_PENDING: Dict[Tuple[str, str, str], bool] = {}
 
 _FROZEN_FROM: Dict[Tuple[str, str, str], int] = {}
 _SESSION_LAST_TS: Dict[Tuple[str, str, str], float] = {}
+# Messages of a conversation whose thinking the upstream refused and no longer gets.
+_THINKING_DROPPED: Dict[Tuple[str, str, str], int] = {}
 _SESSION_TTL_1H: Dict[Tuple[str, str, str], bool] = {}
 # What the clamp decided last: (settings it was decided for, level).
 _SESSION_EFFORT: Dict[Tuple[str, str, str], Tuple[str, int]] = {}
@@ -51,12 +55,61 @@ def _bound_cache_state() -> None:
         fget("_FROZEN_FROM", _FROZEN_FROM),
         fget("_SESSION_LAST_TS", _SESSION_LAST_TS),
         fget("_SESSION_TTL_1H", _SESSION_TTL_1H),
+        _THINKING_DROPPED,
         fget("_SESSION_EFFORT", _SESSION_EFFORT),
     ):
         overflow = len(state) - limit
         if overflow > 0:
             for key in list(state)[:overflow]:
                 state.pop(key, None)
+
+
+def _note_cache_result(
+    key: Tuple[str, str, str], provider: str, upstream_url: str, *,
+    cached: int, cache_written: int, prompt_tokens: int, message_count: int,
+    retention: str = "", routed: bool = False,
+) -> None:
+    """Records what the last reply said about the prompt cache of a conversation.
+
+    No cached token on a first request, or after the cache expired, means the
+    prefix was just written: the next turn reads it, so it must not change.
+    Only a miss inside the lifetime shows an upstream that does not cache."""
+    now = time.time()
+    auto_ttl = os.environ.get("TOKENSAFE_CACHE_TTL", "auto").strip().lower() == "auto"
+    official = (urllib.parse.urlsplit(upstream_url).hostname or "").lower() == "api.anthropic.com"
+    with _CACHE_STATE_LOCK:
+        previous = _SESSION_LAST_TS.get(key)
+        idle = None if previous is None else now - previous
+        ttl = provider_cache_ttl_seconds(
+            provider, key[1], ttl_1h_active=bool(_SESSION_TTL_1H.get(key)), retention=retention)
+        if (
+            provider == "anthropic" and official and auto_ttl
+            and idle and idle > 240.0 and cached == 0 and prompt_tokens + cache_written >= 20000
+        ):
+            _SESSION_TTL_1H[key] = True
+        _SESSION_LAST_TS[key] = now
+        if not routed:
+            warm = cached > 0 or cache_written > 0 or idle is None or idle >= ttl
+            _SESSION_CACHE_WARM[key] = warm
+            if warm:
+                _FROZEN_FROM[key] = message_count
+            else:
+                _FROZEN_FROM.pop(key, None)
+                if prompt_tokens >= 50000:
+                    _COLD_CACHE_PENDING[key] = True
+        _bound_cache_state()
+
+
+def _conversation_digest(messages: List[Dict[str, Any]]) -> str:
+    """Which conversation of a session this is: a digest of its first user turn."""
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = msg.get("content")
+            text = content if isinstance(content, str) else "".join(
+                str(b.get("text") or "") for b in content or [] if isinstance(b, dict)
+            )
+            return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+    return ""
 
 
 _DEEP_REASONING_RE = re.compile(
@@ -76,14 +129,15 @@ def provider_cache_ttl_seconds(
     p = (provider or "").strip().lower()
     m = (model or "").strip().lower()
     ret = (retention or "").strip().lower()
+    if "deepseek" in m or p == "deepseek":
+        # Also behind its Anthropic-dialect address; kept on disk for hours.
+        return 3540.0
     if p == "anthropic" or "claude" in m:
         return 3540.0 if ttl_1h_active else 290.0
     if "glm" in m or "z.ai" in p or "zai" in p:
         return 290.0
     if p == "openai" or m.startswith(("gpt-", "o1", "o3", "o4", "codex")):
         return 86000.0 if ret == "24h" else 540.0
-    if p == "deepseek" or "deepseek" in m:
-        return 540.0
     if p == "gemini" or "gemini" in m:
         return 290.0
     return 290.0

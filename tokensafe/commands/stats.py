@@ -97,6 +97,8 @@ def handle_status(command: str, args: List[str], cli: Any) -> None:
         print("  Upgrade:   https://tokensafe.dev/signup ($9/mo Solo · 7-Day Team Trial)")
     else:
         print(f"  Tier:      \033[32m{tier.upper()}\033[0m (Unlimited)")
+    for notice in LicenseManager.license_notices():
+        print(f"  License:   \033[33m⚠ {notice}\033[0m")
 
     profile, _sextant_tier = oumv_policy.current()
     if profile == oumv_policy.PROFILE_READ_ONLY:
@@ -180,8 +182,12 @@ def handle_budget(command: str, args: List[str], cli: Any) -> None:
 
     color = "\033[32m" if q_score["grade"] in ("S", "A") else ("\033[33m" if q_score["grade"] == "B" else "\033[31m")
     print("\n\033[1m\033[36m⚡ TOKENSAFE CONTEXT QUALITY & BUDGET HUD ⚡\033[0m\n")
-    print(f"  Health Grade:    {color}\033[1mGrade {q_score['grade']} ({q_score['label']})\033[0m — {q_score['score']}/100 pts")
-    print(f"  Window Headroom: {color}{q_score['headroom_pct']:.1f}% free\033[0m ({budget['used_estimated']:,} / {budget['window_tokens']:,} tokens estimated)")
+    points = "not scored" if q_score["score"] is None else f"{q_score['score']}/100 pts"
+    print(f"  Health Grade:    {color}\033[1mGrade {q_score['grade']} ({q_score['label']})\033[0m — {points}")
+    if q_score["headroom_pct"] is None:
+        print(f"  Window Headroom: not measured yet (window: {budget['window_tokens']:,} tokens)")
+    else:
+        print(f"  Window Headroom: {color}{q_score['headroom_pct']:.1f}% free\033[0m ({budget['used_estimated']:,} / {budget['window_tokens']:,} tokens estimated)")
     print(f"  Static Tax:      ~{q_score['static_tax_tokens']:,} tokens on every API turn")
     print(f"  Breakdown:       tools: {budget['breakdown']['tools']:,} | history: {budget['breakdown']['history']:,} | prompts: {budget['breakdown']['prompts']:,}")
     composition = budget.get("request_composition") or {}

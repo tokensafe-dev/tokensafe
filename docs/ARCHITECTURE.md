@@ -143,16 +143,18 @@ exposes live window usage as a native MCP tool:
 ```
 
 - **Window resolution**: explicit argument, then `TOKENSAFE_CONTEXT_WINDOW`, then
-  model-family default (Gemini 1M, Claude 200k, GPT 128k).
+  model default (Gemini and current Claude models 1M, Haiku 4.5 and older Claude 200k,
+  GPT-5 258k, other GPT 128k). A larger prompt the provider accepted corrects the figure,
+  and a window guessed from a bare family name never raises a warning.
 - **80% session warning**: injected once per session by the hook layer when context usage
   approaches the threshold.
 - **Append-Only Epoch Governor & multi-breakpoint prefix normalizer**: in proxy mode,
   `ContextGovernor` never mutates historical turns (`messages[0..N-2]`) inside an epoch,
-  preserving provider KV-cache hits until context reaches **80% of the model's window**,
-  when an atomic `EPOCH_ROLLOVER` consolidates middle turns into an Epoch Ledger.
+  preserving provider KV-cache hits until context reaches **70% of the model's window, at
+  most 200k tokens** (`TOKENSAFE_FOLD_BAND`, `TOKENSAFE_CONTEXT_CEILING`), when an atomic `EPOCH_ROLLOVER` consolidates middle turns into an Epoch Ledger.
   `PromptCacheNormalizer` runs *after* governance, sorts `tools` deterministically, strips
   volatile IDs/hit counters, and injects multi-breakpoint Anthropic `cache_control` (tools,
-  static system, penultimate turn) or OpenAI `prompt_cache_key`.
+  static system, newest message, end of the previous request) or OpenAI `prompt_cache_key`.
 - **Session memory**: `remember` / `recall` / `recall_transcript` persist decisions and
   dead-ends; `get_mistakes` answers "what already failed" before a retry; the anti-stuck
   guard re-surfaces recent failures in the session brief.

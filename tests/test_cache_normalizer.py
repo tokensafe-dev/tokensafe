@@ -68,7 +68,7 @@ class TestCacheNormalizer(unittest.TestCase):
             {"role": "user", "content": "Now patch it"},
         ]
         norm, meta = PromptCacheNormalizer.normalize_messages(msgs, provider="anthropic", tools=tools)
-        self.assertEqual(meta["breakpoints_injected"], 3)
+        self.assertEqual(meta["breakpoints_injected"], 4)
         norm_tools = meta["normalized_tools"]
         self.assertEqual([t["name"] for t in norm_tools], ["alpha_tool", "zeta_tool"])
         self.assertEqual(list(norm_tools[0]["input_schema"].keys()), ["y", "z"])
@@ -116,7 +116,9 @@ class TestCacheNormalizer(unittest.TestCase):
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
         ]
         norm, meta = PromptCacheNormalizer.normalize_messages(msgs, provider="anthropic")
-        self.assertEqual(meta["breakpoints_injected"], 2)
+        self.assertEqual(meta["breakpoints_injected"], 3)
+        # The newest message is written to the cache on the turn it is first sent.
+        self.assertEqual(norm[3]["content"][0]["cache_control"], {"type": "ephemeral"})
         self.assertEqual(norm[0]["content"][0]["cache_control"], {"type": "ephemeral"})
         self.assertEqual(norm[2]["content"][0]["cache_control"], {"type": "ephemeral"})
         # Caller's original message list blocks remain untouched (no in-place mutation)

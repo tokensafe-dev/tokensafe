@@ -85,7 +85,6 @@ class TestClaudeCodeSessionStartBrief(unittest.TestCase):
         ctx = res["hookSpecificOutput"]["additionalContext"]
         self.assertIn("Mandatory Directives", ctx)
         self.assertIn("TokenSafe Architecture Map", ctx)
-        self.assertIn("Core God Nodes and dependency hubs mapped above", ctx)
         mock_get_cached.assert_called_once_with(proj)
 
     def test_plain_chat_cwd_stays_banner_free(self):

@@ -46,8 +46,15 @@ def load_gateway_config(config_path: Optional[str] = None) -> Dict[str, Dict[str
     path = config_path or default_gateway_config_path()
     if not os.path.exists(path):
         return {}
-    with open(path, "r", encoding="utf-8") as fh:
-        raw = json.load(fh)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if not data.strip():
+        return {}
+    try:
+        raw = json.loads(data.decode("utf-8-sig"))
+    except ValueError as exc:
+        # Not {}: a migration would then save over the servers listed in it.
+        raise ValueError(f"Gateway config {path} is not valid JSON ({exc}). Fix or remove that file.") from exc
     servers = raw.get("servers") if isinstance(raw, dict) else None
     if not isinstance(servers, dict):
         servers = raw.get("mcpServers") if isinstance(raw, dict) else None

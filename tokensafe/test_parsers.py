@@ -16,6 +16,7 @@ the raw traceback to the reversible local stash with a hash anchor.
 import re
 from typing import Dict, Any, List, Optional, Tuple
 from tokensafe.stash import stash_block
+from tokensafe.test_failure_compactor import keep_failing_names, reports_failure
 
 # Runner signatures
 _PYTEST_SUMMARY_RE = re.compile(
@@ -84,7 +85,7 @@ class TestOutputParser:
             return "jest"
         if "cargo test" in s or "test result:" in s:
             return "cargo test"
-        if "go test" in s or ("--- fail:" in s and "--- pass:" in s):
+        if "go test" in s or re.search(r"^(?:\s*--- fail: |fail\t|ok  \t)", s, re.M):
             return "go test"
         if "tsc" in s or "error ts" in s or ("found " in s and " error" in s):
             return "tsc"
@@ -104,7 +105,17 @@ class TestOutputParser:
         detected = runner or cls.detect_runner(raw)
         if not detected:
             return raw, False
+        compacted, was_compacted = cls._compact_detected(raw, detected)
+        if not was_compacted:
+            return raw, False
+        if compacted.startswith("✓") and reports_failure(raw):
+            # One green summary among several (a failed suite file, a second
+            # cargo binary, `[build failed]`) must never become the verdict.
+            return raw, False
+        return keep_failing_names(compacted, raw), True
 
+    @classmethod
+    def _compact_detected(cls, raw: str, detected: str) -> Tuple[str, bool]:
         if detected == "bun test":
             return cls._compact_bun_test(raw)
         elif detected == "pytest":
@@ -325,7 +336,20 @@ class TestOutputParser:
 
         _, marker = stash_block(raw, source=runner)
         # Grab lines mentioning FAIL
-        fails = [ln.strip() for ln in lines if "FAIL " in ln or "● " in ln][:8]
+        # The first failures keep their message and location; the rest keep the name.
+        fails: List[str] = []
+        described = 0
+        room = 0
+        for ln in lines:
+            s = ln.strip()
+            if "FAIL " in ln or "● " in ln:
+                described += 1
+                room = 6 if described <= 8 else 0
+                if room:
+                    fails.append(s)
+            elif room and s and not s.startswith(("Test", "⎯")):
+                fails.append("  " + s)
+                room -= 1
         out = [
             f"✗ FAIL: {failed} failed, {passed} passed ({runner})",
             "Failed tests:"
@@ -402,6 +426,8 @@ class TestOutputParser:
         ]
         for pkg, dur in fails:
             out.append(f"  ✗ {pkg} ({dur})")
+        # A package that does not compile has no FAIL line with a duration.
+        out.extend(ln for ln in raw.splitlines() if re.match(r"\S+\.go:\d+:\d+: ", ln))
         if detail_lines:
             out.extend(detail_lines[:20])
         out.append(marker)

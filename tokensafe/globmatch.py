@@ -119,6 +119,21 @@ def split_negations(patterns: Sequence[str]) -> Tuple[List[str], List[str]]:
     return positive, negative
 
 
+def split_path_glob(path: str) -> Optional[Tuple[str, str]]:
+    """Splits `src/**/*.ts` into (`src`, `**/*.ts`); None when it has no glob."""
+    parts = str(path or "").replace("\\", "/").split("/")
+    for i, part in enumerate(parts):
+        if any(ch in part for ch in "*?[{"):
+            head = "/".join(parts[:i])
+            return (head or ("/" if i else ".")), "/".join(parts[i:])
+    return None
+
+
 def matches_any(patterns: Sequence[str], rel_path: str, basename: Optional[str] = None) -> bool:
     base = basename if basename is not None else os.path.basename(rel_path)
-    return any(fnmatch.fnmatch(rel_path, p) or fnmatch.fnmatch(base, p) for p in patterns)
+    # `**/` also stands for no directory at all: `src/**/*.py` covers `src/a.py`.
+    return any(
+        fnmatch.fnmatch(rel_path, p) or fnmatch.fnmatch(base, p)
+        or ("**/" in p and fnmatch.fnmatch(rel_path, p.replace("**/", "")))
+        for p in patterns
+    )

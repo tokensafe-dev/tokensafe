@@ -96,6 +96,7 @@ class _BackupsMixin(_InstallerMixinBase):
                 key: {
                     "success": bool(value.get("success")),
                     "message": value.get("message", ""),
+                    "partial": bool(value.get("partial")),
                 }
                 for key, value in details.items()
             }
@@ -228,23 +229,55 @@ class _BackupsMixin(_InstallerMixinBase):
 
     @staticmethod
     def _load_json_with_backup(config_file: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """Reads a JSON config file after creating a .backup copy.
-        If parsing fails or root is non-dict, refuses to overwrite existing data."""
+        """Reads a JSON config file for an edit.
+
+        If parsing fails or root is non-dict, refuses to overwrite existing data
+        and saves a .backup copy. A readable file is backed up by
+        `_atomic_write_json`, only when it really changes: backing it up on every
+        read rotated the user's pre-TokenSafe copy out after a few repairs."""
         if not fget("os", os).path.exists(config_file):
             return {}, None
-        get_installer()._backup_config(config_file)
         try:
-            with open(config_file, "r", encoding="utf-8") as f:
+            # utf-8-sig: PowerShell and Notepad save JSON with a BOM.
+            with open(config_file, "r", encoding="utf-8-sig") as f:
                 data = fget("json", json).load(f)
             if not isinstance(data, dict):
+                get_installer()._backup_config(config_file)
                 return None, f"Existing JSON config '{config_file}' is not an object; left untouched (.backup saved)."
             return data, None
         except Exception as e:
+            get_installer()._backup_config(config_file)
             return None, f"Could not parse existing JSON config '{config_file}' ({e}); left untouched (.backup saved)."
 
     @staticmethod
     def _atomic_write_json(config_file: str, data: Dict[str, Any]) -> None:
-        get_installer()._atomic_write_text(config_file, fget("json", json).dumps(data, indent=2))
+        """Atomic JSON write in the file's own style.
+
+        Keeps the existing indent, final newline and readable non-ASCII text,
+        and leaves the file alone when the data did not change. A user's config
+        is backed up first; TokenSafe's own state files are not."""
+        indent: Any = 2
+        tail = ""
+        try:
+            with open(config_file, "r", encoding="utf-8-sig") as existing:
+                old = existing.read()
+            if json.dumps(json.loads(old)) == json.dumps(data):
+                return
+            match = re.search(r"\n([ \t]+)\S", old)
+            if match:
+                indent = match.group(1)
+            tail = "\n" if old.endswith("\n") else ""
+        except (OSError, ValueError):
+            pass
+        text = json.dumps(data, indent=indent, ensure_ascii=False)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate survives only as \\uXXXX
+            text = json.dumps(data, indent=indent)
+        own_state = os.path.join(os.path.realpath(fget("_tokensafe_home", _tokensafe_home)()), "")
+        if not os.path.realpath(config_file).startswith(own_state):
+            get_installer()._backup_config(config_file)
+        get_installer()._atomic_write_text(config_file, text + tail)
 
     @staticmethod
     def _atomic_write_text(config_file: str, content: str) -> None:
@@ -259,10 +292,15 @@ class _BackupsMixin(_InstallerMixinBase):
         # Hosts watch these files: rewriting identical bytes bumps the mtime and
         # makes the host reload/re-register MCP servers for nothing. A repair
         # that changes nothing must leave the file alone.
+        newline: Optional[str] = None
         try:
-            with open(target, "r", encoding="utf-8") as existing:
-                if existing.read() == content:
-                    return
+            with open(target, "rb") as existing:
+                raw = existing.read()
+            crlf = raw.count(b"\r\n")
+            newline = "\r\n" if crlf * 2 > raw.count(b"\n") else "\n"
+            content = content.replace("\r\n", "\n")
+            if raw == content.replace("\n", newline).encode("utf-8", "surrogatepass"):
+                return
         except OSError:
             pass
         parent = fget("os", os).path.dirname(target)
@@ -276,7 +314,7 @@ class _BackupsMixin(_InstallerMixinBase):
             mode = None
         tmp = f"{target}.tmp.{fget('os', os).getpid()}"
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
+            with open(tmp, "w", encoding="utf-8", newline=newline) as f:
                 f.write(content)
                 f.flush()
                 try:
@@ -350,8 +388,7 @@ class _BackupsMixin(_InstallerMixinBase):
         parent = fget("os", os).path.dirname(file_path)
         if parent:
             fget("os", os).makedirs(parent, exist_ok=True)
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(content)
+        cls._atomic_write_text(file_path, content)
 
     @staticmethod
     def _host_wiring_outcome(exc: Exception) -> Tuple[bool, str]:

@@ -122,6 +122,14 @@ class TestPdfReaderUnit(unittest.TestCase):
         self.assertTrue(result["success"], result)
         self.assertTrue(result["no_text_layer"])
 
+    def test_pdftoppm_returns_the_image_and_leaves_no_file(self):
+        if not pdf_reader._pdftoppm_bin():
+            self.skipTest("pdftoppm not installed")
+        before = set(os.listdir("."))
+        result = pdf_reader._render_pdftoppm(self.pdf, 2, 256)
+        self.assertTrue(result and result["data"].startswith(b"\x89PNG"))
+        self.assertEqual(set(os.listdir(".")) - before, set())
+
     def test_render_page_returns_a_png(self):
         if not pdf_reader.backends_available()["render"]:
             self.skipTest("no PDF render backend installed")

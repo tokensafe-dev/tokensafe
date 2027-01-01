@@ -25,6 +25,7 @@ import re
 from typing import Dict, Any, List, Optional, Tuple
 from tokensafe.stash import stash_block
 from tokensafe.format_parsers.ansi import strip_ansi
+from tokensafe.test_failure_compactor import reports_failure
 
 # Patterns for build detection
 _VITE_START_RE = re.compile(r"\bvite\s+v?[\d.]+\s+building\s+for\s+production\b", re.IGNORECASE)
@@ -145,7 +146,7 @@ class BuildOutputParser:
             return raw, False
 
         cleaned = cls.clean_progress_noise(clean_text)
-        is_failure = (exit_code != 0) or bool(_FAILURE_SIGNALS_RE.search(cleaned))
+        is_failure = (exit_code != 0) or bool(_FAILURE_SIGNALS_RE.search(cleaned)) or reports_failure(cleaned)
 
         if is_failure:
             return cls._compact_failure(cleaned, runner, raw)
@@ -325,7 +326,10 @@ class BuildOutputParser:
 
         out_lines = [f"✓ Finished {profile}{flags_str} target(s){dur_str}{crates_str}"]
 
-        if len(compiling_matches) > 4:
+        warnings = list(dict.fromkeys(ln.strip() for ln in cleaned.splitlines() if ln.startswith("warning")))
+        out_lines.extend(warnings)
+
+        if len(compiling_matches) > 4 or warnings:
             _, marker = stash_block(raw_original, source="cargo_build")
             out_lines.append(marker)
 

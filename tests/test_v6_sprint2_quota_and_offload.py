@@ -121,6 +121,13 @@ class TestV6Sprint2(unittest.TestCase):
             "tools": [{"type": "function", "function": {"name": "smart_read_file", "parameters": {}}}],
         }
         # Tier 1 fast API beats 150k warm cache on Sonnet when using 3k micro-context!
+        # Below gear 1 only for a user who asked for it.
+        self.assertIsNone(micro_offload.select_micro_offload_target(
+            payload, big_hist, "anthropic", gear=0, cache_warm=True, key_fp="k1", probe_local=False
+        ))
+        opt_in = patch.dict(os.environ, {"TOKENSAFE_MICRO_OFFLOAD": "1"})
+        opt_in.start()
+        self.addCleanup(opt_in.stop)
         sel = micro_offload.select_micro_offload_target(
             payload, big_hist, "anthropic", gear=0, cache_warm=True, key_fp="k1", probe_local=False
         )

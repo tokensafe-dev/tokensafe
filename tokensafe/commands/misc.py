@@ -420,11 +420,15 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
         # ghost rule files on every `doctor --fix`.
         try:
             from tokensafe.installer import AgentInstaller
-            repair_res = AgentInstaller.repair_all(
-                include_project="--project" in args or "--all" in args,
-            )
+            if "--dry-run" in args:
+                print("  \033[2mDry run: agent wiring and rules were not touched; `tokensafe repair` rewrites them.\033[0m")
+                repair_res: Dict[str, Any] = {"agents": {}, "rules": {}}
+            else:
+                repair_res = AgentInstaller.repair_all(
+                    include_project="--project" in args or "--all" in args,
+                )
             for key, item in repair_res["agents"].items():
-                status = "\033[32m✔\033[0m" if item["success"] else "\033[31m✖\033[0m"
+                status = AgentInstaller.result_mark(item)
                 print(f"  {status} {item['name']}: {item['message']}")
             for path in repair_res["rules"].get("changed", []):
                 print(f"  \033[32m✔\033[0m rules refreshed: {path}")
@@ -451,6 +455,12 @@ def handle_doctor(command: str, args: List[str], cli: Any) -> None:
         print("\n\033[1m\033[36m\U0001f6e1\ufe0f GUARD SCANS \U0001f6e1\ufe0f\033[0m")
         print("  " + _guard_scan_line())
         print()
+    except Exception as _ts_exc:
+        _ts_record_swallowed('commands.misc', _ts_exc)
+    try:
+        from tokensafe.license_manager import LicenseManager as _LM
+        for _notice in _LM.license_notices():
+            print(f"  \033[33m⚠\033[0m License: {_notice}")
     except Exception as _ts_exc:
         _ts_record_swallowed('commands.misc', _ts_exc)
     # MCP registration: which tool prefix the host actually exposes, and how

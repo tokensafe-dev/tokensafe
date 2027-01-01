@@ -7,7 +7,7 @@ invented number, because an unlabelled guess is worse than an admitted gap.
 Rates are USD per 1M tokens and follow how providers publish them:
 
 ``input_miss``   fresh prompt tokens, billed at the full input rate
-``input_hit``    cache-read tokens (usually 0.1x of the miss rate)
+``input_hit``    cache-read tokens (0.1x of the miss rate or less)
 ``input_write``  cache-write tokens (usually 1.25x on Anthropic, 1x elsewhere)
 ``output``       completion tokens
 
@@ -33,11 +33,35 @@ from tokensafe.paths import resolve_data_dir
 
 PRICE_SNAPSHOT = "2026-12-10"
 
-# Only families whose published list prices were verified for this snapshot.
+
+
+def _claude(miss: float, output: float, hit: Optional[float] = None) -> Dict[str, float]:
+    return {"input_miss": miss, "input_hit": miss / 10 if hit is None else hit,
+            "input_write": miss * 1.25, "output": output}
+
+
+# Only families whose published list prices were verified for this snapshot. A
+# bare family name covers versions this table has not seen yet.
 DEFAULT_MODELS: Tuple[Tuple[str, Dict[str, float]], ...] = (
-    ("claude-sonnet", {"input_miss": 3.0, "input_hit": 0.30, "input_write": 3.75, "output": 15.0}),
-    ("claude-haiku", {"input_miss": 1.0, "input_hit": 0.10, "input_write": 1.25, "output": 5.0}),
-    ("claude-opus", {"input_miss": 15.0, "input_hit": 1.50, "input_write": 18.75, "output": 75.0}),
+    ("claude-sonnet", _claude(3.0, 15.0)),
+    ("claude-sonnet-5", _claude(2.0, 10.0)),
+    ("claude-sonnet-5-5", _claude(2.0, 10.0, hit=0.10)),
+    ("claude-sonnet-5-6", _claude(2.0, 10.0, hit=0.10)),
+    ("claude-haiku", _claude(1.0, 5.0)),
+    # Prompts up to 100k tokens; longer ones cost five times as much.
+    ("claude-haiku-5-5", _claude(0.10, 0.50)),
+    ("claude-opus", _claude(5.0, 25.0)),
+    ("claude-opus-4-0", _claude(15.0, 75.0)),
+    ("claude-opus-4-1", _claude(15.0, 75.0)),
+    ("claude-opus-4-2025", _claude(15.0, 75.0)),
+    ("claude-opus-5-5", _claude(4.0, 20.0, hit=0.20)),
+    ("claude-opus-5-6", _claude(4.0, 20.0, hit=0.20)),
+    ("claude-fable-5", _claude(10.0, 50.0)),
+    ("claude-fable-5-1", _claude(10.0, 50.0, hit=0.25)),
+    ("claude-fable-5-2", _claude(8.0, 40.0, hit=0.20)),
+    ("claude-mythos-5", _claude(10.0, 50.0)),
+    ("claude-mythos-5-1", _claude(10.0, 50.0, hit=0.25)),
+    ("claude-mythos-5-2", _claude(8.0, 40.0, hit=0.20)),
     # DeepSeek bills a cache hit at 0.07 and has no separate write premium.
     ("deepseek-chat", {"input_miss": 0.27, "input_hit": 0.07, "input_write": 0.27, "output": 1.10}),
     ("deepseek-flash", {"input_miss": 0.27, "input_hit": 0.07, "input_write": 0.27, "output": 1.10}),
@@ -130,15 +154,12 @@ def price_for(model: str) -> Optional[Dict[str, float]]:
     key = (model or "").strip().lower()
     if not key:
         return None
-    matches = [
-        (name, rates)
-        for name, rates in table().items()
-        if name and (key == name or key.startswith(name) or name in key)
-    ]
-    if not matches:
-        return None
-    matches.sort(key=lambda item: len(item[0]), reverse=True)
-    return dict(matches[0][1])
+    # A rate the user set for a family also covers versions listed below it.
+    for models in (_env_models(), _file_models(), dict(DEFAULT_MODELS)):
+        matches = [name for name in models if name and (name in key or name in key.replace(".", "-"))]
+        if matches:
+            return dict(models[max(matches, key=len)])
+    return None
 
 
 def usd(

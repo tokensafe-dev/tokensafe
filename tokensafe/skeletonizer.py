@@ -7,6 +7,7 @@ from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
 import re
+import time
 import ast
 import warnings
 import hashlib
@@ -14,6 +15,7 @@ import json
 from typing import List, Optional, Tuple, Set
 from tokensafe.tokenizer import count_tokens
 from tokensafe.paths import resolve_data_dir
+from tokensafe.repo_layout import split_lines
 
 CONTROL_KEYWORDS = {
     'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default',
@@ -276,6 +278,7 @@ class Skeletonizer:
         collapse_imports: bool = False,
     ) -> str:
         """Skeletons source code based on file extension, optionally preserving keep_symbols."""
+        code = (code or "").lstrip("\ufeff")
         ext = file_ext.lower().lstrip(".")
         ext = f".{ext}" if ext else ""
         if ext == ".py":
@@ -344,7 +347,7 @@ class Skeletonizer:
             if folded and not keep_block:
                 out.append(marker_ws + "# ...")
 
-        for raw in code.splitlines():
+        for raw in split_lines(code):
             if not raw.strip():
                 continue
             stripped = raw.strip()
@@ -592,7 +595,7 @@ class Skeletonizer:
         4. Arrow functions, React components, and multi-line signatures.
         5. Multi-line comment & string immunity for brace depth tracking.
         """
-        lines = code.splitlines()
+        lines = split_lines(code)
         # Pre-blank multi-line template literals once per buffer (stateless) so braces
         # inside them cannot skew the folding depth tracker.
         count_src_lines = cls.blank_template_literals(lines)
@@ -826,7 +829,7 @@ class Skeletonizer:
         if ext == ".sass" and "{" not in code:
             return code
 
-        lines = code.splitlines()
+        lines = split_lines(code)
         out = []
         lexer = BraceLexer()
         in_folding = False
@@ -954,7 +957,7 @@ class Skeletonizer:
     @classmethod
     def _skeletonize_markdown(cls, code: str) -> str:
         """Structural outline for long Markdown/SKILL docs preserving headings, rules, tables & line ranges."""
-        lines = code.splitlines()
+        lines = split_lines(code)
         n = len(lines)
         if n == 0:
             return code
@@ -1065,16 +1068,34 @@ class Skeletonizer:
         flush_prose()
         return "\n".join(out)
 
+    _PRUNE_MARKER = ".pruned"
+
+    @classmethod
+    def _prune_hourly(cls) -> None:
+        """Runs ``prune`` at most once an hour, whichever process gets there."""
+        marker = os.path.join(cls.CACHE_DIR, cls._PRUNE_MARKER)
+        try:
+            # abs(): a clock set back must not postpone pruning for months.
+            if abs(time.time() - os.path.getmtime(marker)) < 3600:
+                return
+        except OSError:
+            pass
+        try:
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write("")
+        except OSError:
+            return
+        cls.prune()
+
     @classmethod
     def prune(cls, max_files: int = 5000, max_age_days: float = 30.0) -> int:
         """Bounds the rendered-skeleton cache and returns the removed count.
 
         The cache had no eviction path at all (6274 files / 35 MB on a working
         machine): every (path, symbol, dep_mode) combination stayed forever.
-        Called by ``tokensafe oumv doctor --prune``.
+        Called by ``tokensafe oumv doctor --prune`` and hourly by the writer
+        (the manual command alone let a real cache reach 14,000 files).
         """
-        import time
-
         try:
             names = os.listdir(cls.CACHE_DIR)
         except OSError:
@@ -1082,6 +1103,8 @@ class Skeletonizer:
         now = time.time()
         entries = []
         for name in names:
+            if name == cls._PRUNE_MARKER:
+                continue
             path = os.path.join(cls.CACHE_DIR, name)
             try:
                 st = os.stat(path)
@@ -1163,7 +1186,10 @@ class Skeletonizer:
                     # mtime alone can miss a same-tick rewrite; size guards against it
                     if (meta.get("mtime") == current_mtime and meta.get("size") == file_size
                             and meta.get("code") == cls._code_version()):
-                        # Cache hit! Return immediately in 0.05ms
+                        # Cache hit: refresh its age so eviction drops unused
+                        # entries first, never the one about to be read.
+                        for used in (skeleton_path, meta_path):
+                            os.utime(used)
                         return skeleton_path, meta.get("orig_tokens", 0), meta.get("skel_tokens", 0)
             except Exception as _ts_exc:
                 _ts_record_swallowed('skeletonizer', _ts_exc)
@@ -1175,7 +1201,7 @@ class Skeletonizer:
         except Exception:
             return None, 0, 0
 
-        lines_count = len(code.splitlines())
+        lines_count = len(split_lines(code))
         if ext in (".md", ".mdx"):
             min_md_lines = 300 if is_skill else 250
             if lines_count < min_md_lines:
@@ -1256,5 +1282,6 @@ class Skeletonizer:
                 "skel_tokens": skel_tokens,
                 "lines_count": lines_count
             }, mf)
+        cls._prune_hourly()
 
         return skeleton_path, orig_tokens, skel_tokens

@@ -682,7 +682,12 @@ def generate_config(
             with open(target_file, "r", encoding="utf-8") as f:
                 existing = json.load(f)
             return existing, target_file, False
-        except Exception as _ts_exc:
+        except ValueError as exc:
+            # This is the user's policy file (`permissions`): replacing it with the
+            # defaults would switch on what it may have denied.
+            config["_skipped_reason"] = f".tokensafe/oumv.json is not valid JSON ({exc}); fix it or pass force"
+            return config, "", False
+        except OSError as _ts_exc:
             _ts_record_swallowed('retrofit', _ts_exc)
 
     # An unknown stack must not get a manifest claiming two profiles it does

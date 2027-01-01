@@ -16,6 +16,7 @@ import time
 from typing import List, Dict, Any, Optional, Tuple
 
 from tokensafe.context_index import (
+    WAL_SIZE_LIMIT_BYTES,
     _ensure_line_spans,
     delete_line_rows,
     index_db_path,
@@ -27,6 +28,7 @@ from tokensafe.repo_layout import (
     CODE_EXTS as _BASE_CODE_EXTS,
     DEFAULT_IGNORED_DIRS,
     IGNORED_EXTS as _BASE_IGNORED_EXTS,
+    split_lines,
 )
 
 # Ignored directories and extensions reused for clean index
@@ -64,6 +66,7 @@ class CodeFTSIndex:
         try:
             con.execute("PRAGMA journal_mode = WAL;")
             con.execute("PRAGMA synchronous = NORMAL;")
+            con.execute(f"PRAGMA journal_size_limit = {WAL_SIZE_LIMIT_BYTES};")
         except Exception:
             con.close()
             raise
@@ -119,6 +122,7 @@ class CodeFTSIndex:
         scanned_files = 0
         updated_files = 0
         indexed_lines = 0
+        pending_files = 0
 
         con = self._get_connection()
         try:
@@ -140,7 +144,6 @@ class CodeFTSIndex:
 
                         full_path = os.path.join(root, f)
                         rel_path = os.path.relpath(full_path, self.project_root)
-                        found_paths.add(rel_path)
                         scanned_files += 1
 
                         try:
@@ -150,8 +153,11 @@ class CodeFTSIndex:
                         except OSError:
                             continue
 
+                        # Over the cap it is not indexed; leaving it out of
+                        # found_paths prunes rows from when it was smaller.
                         if f_size > max_file_size_bytes:
                             continue
+                        found_paths.add(rel_path)
 
                         prev = known_meta.get(rel_path)
                         if prev and abs(prev[0] - f_mtime) < 0.001 and prev[1] == f_size:
@@ -159,13 +165,15 @@ class CodeFTSIndex:
 
                         if len(files_to_index) < max_files:
                             files_to_index.append((rel_path, full_path, f_mtime, f_size))
+                        else:
+                            pending_files += 1
 
                 # Index modified/new files in batches
                 for rel_path, full_path, f_mtime, f_size in files_to_index:
                     check_cancelled()  # cooperative: stops a cancelled/timed-out tools/call
                     try:
                         with open(full_path, "r", encoding="utf-8", errors="replace") as fp:
-                            lines = fp.splitlines() if hasattr(fp, "splitlines") else fp.read().splitlines()
+                            lines = split_lines(fp.read())
                     except Exception as _ts_exc:
                         _ts_record_swallowed('fts_index', _ts_exc)
                         continue
@@ -205,10 +213,28 @@ class CodeFTSIndex:
         return {
             "scanned_files": scanned_files,
             "updated_files": updated_files,
+            "pending_files": pending_files,
             "indexed_lines": indexed_lines,
             "pruned_files": len(deleted_paths) if deleted_paths else 0,
             "duration_ms": duration_ms
         }
+
+    def refresh(self, max_changed: int = 100) -> bool:
+        """Re-indexes edited, new and deleted files before an answer is read.
+
+        Edits made outside TokenSafe never reached the index, so a search could
+        report text that is gone, at line numbers that had moved. An unchanged
+        tree costs one stat walk (about 10 ms per 1,000 files). Returns False
+        when the index was never built or is still behind: the caller must then
+        read the disk. A large change is caught up over several calls.
+        """
+        if not self.indexed_file_count():
+            return False
+        try:
+            return not self.index_files(max_files=max_changed)["pending_files"]
+        except (sqlite3.Error, OSError) as exc:
+            _ts_record_swallowed('fts_index', exc)
+            return False
 
     def indexed_file_count(self) -> int:
         """Distinct files in the index (0 when it was never built)."""
@@ -223,7 +249,8 @@ class CodeFTSIndex:
         self,
         query: str,
         limit: int = 25,
-        path_filter: Optional[str] = None
+        path_filter: Optional[str] = None,
+        loose: bool = True,
     ) -> List[Dict[str, Any]]:
         """
         Performs BM25-ranked full-text search over line CONTENT only.
@@ -281,7 +308,8 @@ class CodeFTSIndex:
                 # Phrase search can miss when the user types several loose words.
                 # Strictly additive retry: AND of individually quoted terms —
                 # only runs when the exact-phrase pass returned nothing.
-                if not results and " " in clean_q.strip():
+                # ``loose=False`` keeps the caller's query a literal phrase.
+                if loose and not results and " " in clean_q.strip():
                     and_query = " AND ".join(
                         f'content : "{term.replace(chr(34), chr(34) * 2)}"'
                         for term in clean_q.split()
@@ -368,10 +396,9 @@ class CodeFTSIndex:
         params: List[Any] = [contains, exact, suffix]
         if path_filter:
             sql = sql.replace(
-                "LIMIT ?;",
-                "AND rel_path LIKE ? ESCAPE '\\'\n            LIMIT ?;",
+                "ORDER BY", "AND rel_path LIKE ? ESCAPE '\\'\n            ORDER BY", 1
             )
-            params.append(f"%{_escape_like(path_filter)}%")
+            params.insert(1, f"%{_escape_like(path_filter)}%")
         params.append(limit)
         try:
             con = self._get_connection()

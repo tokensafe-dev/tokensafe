@@ -1289,7 +1289,7 @@ class TestContextBudgetHUD(unittest.TestCase):
         transcript = os.path.join(self._tmp, "model-io-session.jsonl")
         with open(transcript, "w", encoding="utf-8") as tf:
             tf.write(json.dumps({
-                "model": {"modelId": "claude-x"},
+                "model": {"modelId": "claude-sonnet-4-5"},
                 "response": {
                     "usage": {"inputTokens": 170000, "cacheReadTokens": 160000, "outputTokens": 100},
                     "text": "ok",
@@ -1301,7 +1301,7 @@ class TestContextBudgetHUD(unittest.TestCase):
             "invocationNum": 5,
             "transcriptPath": transcript
         })
-        env = {**os.environ, "AGY_MODEL": "claude-x"}
+        env = {**os.environ, "AGY_MODEL": "claude-sonnet-4-5"}
 
         res1 = subprocess.run(
             [sys.executable, os.path.join(PROJECT_ROOT, "hooks", "pre_invocation.py")],
@@ -1321,13 +1321,13 @@ class TestContextBudgetHUD(unittest.TestCase):
         transcript = os.path.join(self._tmp, "model-io-session.jsonl")
         with open(transcript, "w", encoding="utf-8") as tf:
             tf.write(json.dumps({
-                "model": {"modelId": "claude-x"},
+                "model": {"modelId": "claude-sonnet-4-5"},
                 "response": {
                     "usage": {"inputTokens": 170000, "cacheReadTokens": 160000, "outputTokens": 100},
                     "text": "ok",
                 },
             }) + "\n")
-        env = {**os.environ, "AGY_MODEL": "claude-x"}
+        env = {**os.environ, "AGY_MODEL": "claude-sonnet-4-5"}
 
         def run(prompt):
             payload = json.dumps({

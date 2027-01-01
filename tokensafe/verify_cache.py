@@ -12,8 +12,9 @@ agent is about to fix, so caching it would hide the fix. The key covers
   different verdict),
 * the sha256 of every edited file's new content (already computed by the writer
   as ``applied_files_info[].version``),
-* a digest of the graph's ``(mtime, size)`` manifest for the rest of the tree,
-  when a graph is warm — cheap, and it catches "another file changed too".
+* the ``(mtime, size)`` of every other file in the workspace, so a file changed
+  by an unverified edit, an editor or git forces a fresh run. A tree too large to
+  stamp is never reused.
 
 The reuse is never silent: the caller gets ``reused: True`` with ``age_seconds``
 and the measured ``duration_seconds``, so "passed" cannot be read as "just ran".
@@ -27,8 +28,9 @@ from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 import hashlib
 import json
 import os
+import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 TTL_SECONDS = 600
 MAX_ENTRIES = 64
@@ -52,41 +54,60 @@ def _command_key(real_base: str, argv: List[str]) -> str:
     return hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
-def tree_stamp(root: str) -> str:
-    """Digest of the graph's (mtime, size) manifest, or '' when no graph is warm."""
-    try:
-        from tokensafe.graph_engine import GraphEngine
+_SKIP_DIRS = frozenset({
+    "node_modules", "__pycache__", "venv", "dist", "build", "target", "coverage", "out",
+})
+_SKIP_SUFFIXES = (".pyc", ".log", ".tsbuildinfo")
+_STAMP_MAX_FILES = 20000
 
-        graph = GraphEngine.get_cached(root)
-        stats = getattr(graph, "file_stats", None) if graph is not None else None
-        if not isinstance(stats, dict) or not stats:
-            return ""
-        digest = hashlib.sha256()
-        for rel in sorted(stats):
-            entry = stats[rel]
-            try:
-                mtime, size = entry[0], entry[1]
-            except Exception as _ts_exc:
-                _ts_record_swallowed('verify_cache', _ts_exc)
+
+def tree_stamp(root: str, exclude: Iterable[str] = ()) -> str:
+    """Digest of (path, mtime, size) of the files under ``root``; '' when too many.
+
+    Generated output and dot-directories are left out: a test run rewrites them.
+    """
+    base = os.path.realpath(root)
+    skipped = {os.path.normpath(str(rel)) for rel in exclude}
+    digest = hashlib.sha256()
+    count = 0
+    for current, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not d.startswith("."))
+        for name in sorted(files):
+            if name.endswith(_SKIP_SUFFIXES) or name.startswith((".coverage", ".tokensafe")):
                 continue
-            digest.update(f"{rel}\x00{mtime}\x00{size}\n".encode("utf-8", errors="replace"))
-        return digest.hexdigest()[:24]
-    except Exception:
-        return ""
+            path = os.path.join(current, name)
+            rel = os.path.relpath(path, base)
+            if rel in skipped:
+                continue
+            count += 1
+            if count > _STAMP_MAX_FILES:
+                return ""
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            digest.update(f"{rel}\x00{info.st_mtime_ns}\x00{info.st_size}\n".encode("utf-8", errors="replace"))
+    return digest.hexdigest()[:24]
 
 
-def key_for(real_base: str, argv: List[str], applied_files_info: List[Dict[str, Any]]) -> str:
-    """Verdict key: command + edited file hashes + tree digest."""
+def key_for(real_base: str, argv: List[str], applied_files_info: List[Dict[str, Any]],
+            root: str = "") -> Optional[str]:
+    """Verdict key: command + edited file hashes + the rest of the tree at ``root``.
+
+    None when the tree cannot be stamped."""
     files = []
     for info in applied_files_info or []:
         if not isinstance(info, dict):
             continue
         files.append((str(info.get("path") or ""), str(info.get("version") or "")))
     files.sort()
+    stamp = tree_stamp(root or real_base, exclude=[rel for rel, _sha in files])
+    if not stamp:
+        return None
     payload = "\x00".join(
         [
             _command_key(real_base, argv),
-            tree_stamp(real_base),
+            stamp,
             "\n".join(f"{rel}\x01{sha}" for rel, sha in files),
         ]
     )
@@ -195,7 +216,8 @@ def lookup(key: Optional[str]) -> Optional[Dict[str, Any]]:
         }
 
 
-def store(key: Optional[str], duration_seconds: float, *, real_base: str = "", argv: Optional[List[str]] = None) -> None:
+def store(key: Optional[str], duration_seconds: float, *, real_base: str = "", argv: Optional[List[str]] = None,
+          stamp: str = "") -> None:
     """Stores a PASS under ``key`` (a failure must never be stored)."""
     if not key or not enabled():
         return
@@ -208,12 +230,13 @@ def store(key: Optional[str], duration_seconds: float, *, real_base: str = "", a
         data.setdefault("entries", {})[key] = {"ts": now, "duration_seconds": dur}
         if real_base and argv:
             data.setdefault("passed_commands", {})[_command_key(real_base, argv)] = {
-                "ts": now, "duration_seconds": dur,
+                "ts": now, "duration_seconds": dur, "stamp": stamp,
             }
         save()
 
 
-def note_command(real_base: str, argv: List[str], duration_seconds: float, *, passed: bool = False) -> None:
+def note_command(real_base: str, argv: List[str], duration_seconds: float, *, passed: bool = False,
+                 stamp: str = "") -> None:
     """Remembers how long the command takes; only ``passed=True`` feeds semantic PASS reuse."""
     if not enabled() or not argv:
         return
@@ -226,7 +249,7 @@ def note_command(real_base: str, argv: List[str], duration_seconds: float, *, pa
         ck = _command_key(real_base, argv)
         data.setdefault("commands", {})[ck] = {"ts": now, "duration_seconds": dur}
         if passed:
-            data.setdefault("passed_commands", {})[ck] = {"ts": now, "duration_seconds": dur}
+            data.setdefault("passed_commands", {})[ck] = {"ts": now, "duration_seconds": dur, "stamp": stamp}
         else:
             (data.get("passed_commands") or {}).pop(ck, None)
         save()
@@ -252,14 +275,39 @@ def slow_hint(real_base: str, argv: List[str], duration_seconds: Optional[float]
 
 
 # --- Semantic Verify Cache Reuse (v5.25) ---
+_C_LIKE_EXTS = frozenset({
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".go", ".rs", ".java", ".kt", ".swift",
+    ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php", ".scala", ".dart",
+})
+# Comments that change what a compiler, type checker, linter or runner does.
+_TOOL_COMMENT_RE = re.compile(r"@\w|go:|\+build|eslint|noqa|nolint|type:|pragma|ruff:|mypy:|pylint|istanbul|c8 |///")
+# A string is kept whole. A comment only counts after a blank or punctuation that
+# ends code, so a regex such as /a\\// is never taken for one.
+_C_TOKEN_RE = re.compile(
+    r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)"""
+    r"""|(?:(?<=[\s;{}(),])|^)(//[^\n]*|/\*.*?\*/)""",
+    re.DOTALL | re.MULTILINE,
+)
+
+
+def _drop_plain_comment(match: "re.Match[str]") -> str:
+    comment = match.group(2)
+    if comment is None or _TOOL_COMMENT_RE.search(comment):
+        return match.group(0)
+    return "\n" if "\n" in comment else " "
+
+
 def ast_digest(path: str, content: str) -> str:
     """Compute a comment/docstring/whitespace-insensitive semantic digest.
 
     - For Python (`.py`): `ast.dump` after stripping module/class/function
       docstrings (so comment/docstring/formatting-only edits preserve the
       exact same digest and reuse a prior PASS verdict).
-    - For JS/TS/Go/Rust/Java/C-like: strips `//` and `/* ... */` comments and
-      collapses whitespace runs.
+    - For JS/TS/Go/Rust/Java/C-like: strips `//` and `/* ... */` comments
+      outside string literals, indentation and blank lines. Comments a tool
+      reads (`@ts-ignore`, `//go:build`, `eslint-...`) count as code, and so do
+      `# type:`/`noqa` comments and doctests in Python.
+    - For anything else (YAML, JSON, shell, ...): the text itself.
     - For docs/markdown/text (`.md`, `.mdx`, `.txt`, `.rst`): returns a
       constant sentinel `'doc_only'` so doc edits never invalidate code tests.
     """
@@ -274,6 +322,8 @@ def ast_digest(path: str, content: str) -> str:
             with _warnings.catch_warnings():
                 _warnings.simplefilter("ignore", SyntaxWarning)
                 tree = _ast.parse(text)
+            read_by_tools = [line for line in text.splitlines()
+                             if "#" in line and _TOOL_COMMENT_RE.search(line)]
             for node in _ast.walk(tree):
                 if isinstance(node, (_ast.Module, _ast.ClassDef, _ast.FunctionDef, _ast.AsyncFunctionDef)):
                     body = getattr(node, "body", None)
@@ -283,17 +333,17 @@ def ast_digest(path: str, content: str) -> str:
                         and isinstance(body[0], _ast.Expr)
                         and isinstance(body[0].value, _ast.Constant)
                         and isinstance(body[0].value.value, str)
+                        and ">>>" not in body[0].value.value  # a doctest is code
                     ):
                         node.body = body[1:] or [_ast.Pass()]
-            dumped = _ast.dump(tree, include_attributes=False)
+            dumped = "\n".join([_ast.dump(tree, include_attributes=False), *read_by_tools])
             return hashlib.sha256(dumped.encode("utf-8", "replace")).hexdigest()[:24]
         except Exception:
             return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
-    import re as _re
-    stripped = _re.sub(r"/\*.*?\*/", "", text, flags=_re.DOTALL)
-    stripped = _re.sub(r"//[^\n]*", "", stripped)
-    stripped = " ".join(stripped.split())
-    return hashlib.sha256(stripped.encode("utf-8", "replace")).hexdigest()[:24]
+    if ext in _C_LIKE_EXTS:
+        text = _C_TOKEN_RE.sub(_drop_plain_comment, text)
+        text = "\n".join(line.strip() for line in text.split("\n") if line.strip())
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
 
 
 def is_semantically_unchanged(path: str, before_text: str, after_text: str) -> bool:
@@ -310,8 +360,14 @@ def lookup_semantic(
     real_base: str,
     argv: List[str],
     changed_pairs: List[Any],
+    stamp: str = "",
+    new_stamp: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Return prior PASS verdict for `(real_base, argv)` if ALL changed files are semantically unchanged."""
+    """Return prior PASS verdict for `(real_base, argv)` if ALL changed files are semantically unchanged.
+
+    ``stamp`` is the tree right before this edit: it must be the tree that passed.
+    ``new_stamp`` (the tree now) takes its place on a hit, so the next such edit hits too.
+    """
     if not enabled() or not argv or not changed_pairs:
         return None
     if not all(is_semantically_unchanged(p, b, a) for p, b, a in changed_pairs):
@@ -319,14 +375,17 @@ def lookup_semantic(
     with _locked_state() as state:
         if not state:
             return None
-        data, _save = state
+        data, save = state
         cmd_k = _command_key(real_base, argv)
         cmd_entry = (data.get("passed_commands") or {}).get(cmd_k)
-        if not isinstance(cmd_entry, dict):
+        if not isinstance(cmd_entry, dict) or str(cmd_entry.get("stamp") or "") != stamp:
             return None
         age = time.time() - float(cmd_entry.get("ts") or 0)
         if TTL_SECONDS <= 0 or age >= TTL_SECONDS:
             return None
+        if new_stamp:
+            cmd_entry["stamp"] = new_stamp
+            save()
         return {
             "age_seconds": int(max(0, age)),
             "duration_seconds": round(float(cmd_entry.get("duration_seconds") or 0.0), 2),

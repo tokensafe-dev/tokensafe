@@ -11,8 +11,13 @@ Tool Result Ledger, and assistant output never contains input images.
 """
 
 import base64
+import copy
+import hashlib
+import json
 import os
 import re
+import threading
+from collections import OrderedDict
 from typing import Any, Dict, Optional
 
 from tokensafe.binary_files import is_vision_mime
@@ -140,6 +145,27 @@ def _shrink_anthropic_block(block: Any, max_edge: int) -> Optional[Dict[str, Any
     return shrunk
 
 
+_CLAIMED_LOCK = threading.Lock()
+_CLAIMED: "OrderedDict[str, None]" = OrderedDict()
+_CLAIMED_MAX = 4096
+
+
+def _first_time(session_id: str, block: Any) -> bool:
+    """False for an image this session already reported: the client resends it every turn."""
+    if not session_id:
+        return True
+    raw = json.dumps(block, sort_keys=True, default=str)
+    key = hashlib.sha256(f"{session_id}\x00{raw}".encode("utf-8", "replace")).hexdigest()
+    with _CLAIMED_LOCK:
+        if key in _CLAIMED:
+            _CLAIMED.move_to_end(key)
+            return False
+        _CLAIMED[key] = None
+        while len(_CLAIMED) > _CLAIMED_MAX:
+            _CLAIMED.popitem(last=False)
+    return True
+
+
 def shrink_request_images(
     payload: Dict[str, Any],
     session_id: str = "",
@@ -147,7 +173,8 @@ def shrink_request_images(
 ) -> Dict[str, Any]:
     """Downscale oversized user image blocks in ``payload['messages']`` in place.
 
-    Returns {changed, images, orig_tokens, new_tokens, saved_tokens, details}.
+    Returns {changed, images, orig_tokens, new_tokens, saved_tokens, details};
+    the counts cover the images this session had not sent before.
     """
     stats: Dict[str, Any] = {
         "changed": False,
@@ -171,20 +198,26 @@ def shrink_request_images(
         if not isinstance(content, list):
             continue
         for index, block in enumerate(content):
+            before = copy.deepcopy(block)
             try:
                 shrunk = _shrink_openai_block(block, edge) or _shrink_anthropic_block(block, edge)
             except Exception:
                 shrunk = None
             if not shrunk:
                 continue
+            fresh = _first_time(session_id, before)
             if shrunk.get("omitted"):
                 # The block cannot travel: say so where the model will read it.
                 content[index] = {"type": "text", "text": _omitted_image_note(shrunk["mime"])}
                 stats["changed"] = True
+                if not fresh:
+                    continue
                 stats["omitted"] += 1
                 stats["details"].append({"omitted": True, "mime": shrunk["mime"]})
                 continue
             stats["changed"] = True
+            if not fresh:
+                continue
             stats["images"] += 1
             stats["orig_tokens"] += shrunk["orig_tokens"]
             stats["new_tokens"] += shrunk["new_tokens"]

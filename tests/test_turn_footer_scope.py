@@ -74,6 +74,16 @@ class TestFooterReportsFolds(unittest.TestCase):
         self.assertEqual(turn["expanded_blocks"], 1)
         self.assertIn("1 folded, 1 expanded", turn["footer"])
 
+    def test_subagent_savings_reach_the_parents_footer(self):
+        t = self.tracker
+        t.record_event("c", "TURN_START", 0, 0, {"root": "/w"}, conversation_id="c")
+        for conv, saved in (("c", 100), ("c:subagent:a1", 1000), ("c:subagent:b2", 2000), ("c2", 50000)):
+            t.record_event("mcp:s", "TOOL_CALL", saved, 0, {"tool": "smart_read_file"},
+                           measurement="measured", conversation_id=conv)
+        turn = t.get_turn_summary(root="/w", conversation_id="c")
+        self.assertEqual(turn["saved_tokens"], 3100)
+        self.assertIn("Session 3,100", turn["footer"])
+
     def test_no_folds_leaves_footer_unchanged(self):
         t = self.tracker
         t.record_event("conv3", "TURN_START", 0, 0, {"root": "/w"}, conversation_id="conv3")

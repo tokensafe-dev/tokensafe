@@ -54,7 +54,8 @@ class TestV6Sprint1(unittest.TestCase):
         self.assertEqual(provider_cache_ttl_seconds("anthropic", "claude-sonnet-4", True), 3540.0)
         self.assertEqual(provider_cache_ttl_seconds("openai", "gpt-5", False, ""), 540.0)
         self.assertEqual(provider_cache_ttl_seconds("openai", "gpt-5", False, "24h"), 86000.0)
-        self.assertEqual(provider_cache_ttl_seconds("deepseek", "deepseek-chat"), 540.0)
+        self.assertEqual(provider_cache_ttl_seconds("deepseek", "deepseek-chat"), 3540.0)
+        self.assertEqual(provider_cache_ttl_seconds("anthropic", "deepseek-flash"), 3540.0)
         self.assertEqual(provider_cache_ttl_seconds("gemini", "gemini-2.5-pro"), 290.0)
         self.assertEqual(provider_cache_ttl_seconds("generic", "glm-5.4"), 290.0)
 
@@ -62,7 +63,7 @@ class TestV6Sprint1(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TOKENSAFE_CONTEXT_CEILING", None)
             self.assertEqual(ContextBudget.effective_limit("gemini-2.5-pro"), 200_000)
-            self.assertEqual(ContextBudget.effective_limit("gemini-2.5-pro", gear=0), 80_000)
+            self.assertEqual(ContextBudget.effective_limit("gemini-2.5-pro", gear=0), 200_000)
             self.assertEqual(ContextBudget.effective_limit("gemini-2.5-pro", gear=1), 45_000)
             self.assertEqual(ContextBudget.effective_limit("gemini-2.5-pro", gear=2), 24_000)
             self.assertEqual(ContextBudget.effective_limit("gemini-2.5-pro", gear=3), 16_000)
@@ -71,7 +72,7 @@ class TestV6Sprint1(unittest.TestCase):
     def test_force_cold_rollover_collapses_large_history(self):
         big = "def foo():\n" + ("    x = 1234567890\n" * 600)
         msgs = [{"role": "system", "content": "sys"}]
-        for i in range(12):
+        for i in range(36):
             msgs.append({"role": "user", "content": f"turn {i}\n{big}"})
             msgs.append({"role": "assistant", "content": f"ack {i}"})
         msgs.append({"role": "user", "content": "latest question"})

@@ -4,13 +4,15 @@ High-efficiency, token-bounded symbol and text search across codebases.
 Replaces uncontrolled grep/find commands with bounded, clean, token-efficient results.
 """
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
+import itertools
 import os
 import re
 import stat
-import fnmatch
 import time
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from tokensafe import regex_guard
 from tokensafe.call_context import check_cancelled
+from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any, validate as validate_glob
 from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS, IGNORED_EXTS as _BASE_IGNORED_EXTS
 
 IGNORED_DIRS = set(DEFAULT_IGNORED_DIRS)
@@ -25,6 +27,20 @@ IGNORED_EXTENSIONS = set(_BASE_IGNORED_EXTS)
 # Obvious regex syntax in a query sent as a literal: an unescaped '|', a
 # backslash class or escaped metachar (\b \d \w \s \( \. ...), or '.*' / '.+'.
 _REGEX_SYNTAX_HINT = re.compile(r"(?<!\\)\||\\[dwsbDWSB().\[\]{}+*?^$]|\.[*+]")
+
+# Ignored by default because they usually hold dependencies or generated output,
+# but often real source too (`src/data/`): a zero-hit answer names the ones it
+# skipped, so "no matches" is never read as "not in the repository".
+_AMBIGUOUS_IGNORED_DIRS = frozenset({
+    "data", "vendor", "build", "target", "out", "tmp", "Library", "Downloads",
+}) & IGNORED_DIRS
+
+# One line this long is generated output. A literal is still looked up in it;
+# a regex is not, because its worst case grows with the line.
+_LONG_LINE_CHARS = 8192
+
+# A file named explicitly is read past the tree walk's 1 MiB ceiling, up to this.
+_SINGLE_FILE_MAX_BYTES = 64 * 1024 * 1024
 
 LOCKFILES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
@@ -65,7 +81,8 @@ PATH_LIKE_FILENAMES = {
 class ScopedSearch:
     """Safe, bounded search engine replacing terminal grep/find."""
 
-    _GITIGNORE_CACHE: Dict[str, Tuple[float, set]] = {}
+    _GITIGNORE_CACHE: Dict[str, Tuple[Any, set]] = {}
+    _GITIGNORE_TTL_S = 60.0
 
     @classmethod
     def _gitignored(cls, root_dir: str, timeout: float = 1.0) -> set:
@@ -74,37 +91,53 @@ class ScopedSearch:
         The Python walkers honoured only the hardcoded IGNORED_DIRS list, so a
         `.gitignore`d file was still searched (2026-12-11 audit) while the
         ripgrep path, which honours it natively, was not — two answers for the
-        same query. Best effort: no git, no repo or a timeout means an empty
-        set and the old behaviour.
+        same query. Works from a subdirectory and in a linked worktree, where
+        `.git` is a file. Best effort: no git, no repo or a timeout means an
+        empty set and the old behaviour.
         """
         key = os.path.abspath(root_dir)
-        try:
-            stamp = os.stat(key).st_mtime
-        except OSError:
-            return set()
+
+        def _mtime(path: str) -> float:
+            try:
+                return os.stat(path).st_mtime
+            except OSError:
+                return 0.0
+
+        # The TTL covers what the two mtimes cannot: a new ignored file in a
+        # subdirectory, a nested .gitignore, a probe that timed out.
+        now = time.monotonic()
+        stamp = (_mtime(key), _mtime(os.path.join(key, ".gitignore")))
         cached = cls._GITIGNORE_CACHE.get(key)
-        if cached and cached[0] == stamp:
+        if cached and cached[0][0] == stamp and now - cached[0][1] < cls._GITIGNORE_TTL_S:
             return cached[1]
         ignored: set = set()
         try:
             import shutil
             import subprocess
             git = shutil.which("git")
-            if git and os.path.isdir(os.path.join(key, ".git")):
+            probe = key
+            while True:
+                marker = os.path.join(probe, ".git")
+                in_repo = os.path.isdir(marker) or os.path.isfile(marker)
+                parent = os.path.dirname(probe)
+                if in_repo or parent == probe:
+                    break
+                probe = parent
+            if git and in_repo:
                 proc = subprocess.run(
-                    [git, "-C", key, "ls-files", "--others", "--ignored",
+                    [git, "-C", key, "ls-files", "-z", "--others", "--ignored",
                      "--exclude-standard", "--directory"],
-                    capture_output=True, text=True,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
                     timeout=max(0.2, min(4.0, float(timeout))),
                 )
                 if proc.returncode == 0:
-                    ignored = {line.strip().rstrip("/").replace("\\", "/")
-                               for line in proc.stdout.splitlines() if line.strip()}
+                    ignored = {line.rstrip("/").replace("\\", "/")
+                               for line in proc.stdout.split("\0") if line}
         except Exception:
             ignored = set()
         if len(cls._GITIGNORE_CACHE) > 32:
             cls._GITIGNORE_CACHE.clear()
-        cls._GITIGNORE_CACHE[key] = (stamp, ignored)
+        cls._GITIGNORE_CACHE[key] = ((stamp, now), ignored)
         return ignored
 
     @classmethod
@@ -145,13 +178,57 @@ class ScopedSearch:
             # "the directory asked for, not its parents": every file the walker
             # reaches under that path already satisfies it.
             return True
-        elif "*" in scope or "?" in scope:
-            return fnmatch.fnmatch(lower_base, scope) or fnmatch.fnmatch(rel_path.lower(), scope)
+        elif any(ch in scope for ch in "*?{["):
+            try:
+                patterns = compile_patterns(scope)
+            except GlobPatternError:
+                return False
+            return matches_any(patterns, rel_path.lower(), lower_base)
         elif scope.startswith("."):
             return ext == scope.lower()
         elif re.fullmatch(r"[a-z0-9]{1,10}", scope):
             return ext == f".{scope}"
         return False
+
+    @staticmethod
+    def _clip(line: str, pattern: Any, width: int = 100) -> str:
+        """One compact hit line that always shows the match itself."""
+        text = line.strip()
+        if len(text) <= width:
+            return text
+        found = pattern.search(text)
+        if found is None or found.end() <= width - 3:
+            return text[:width - 3] + "..."
+        start = max(0, min(found.start() - width // 3, len(text) - width))
+        tail = "..." if start + width < len(text) else ""
+        return "..." + text[start:start + width] + tail
+
+    @staticmethod
+    def _current_declaration_line(
+        root_dir: str, rel: str, line: int, name: str, signature: str,
+        indexed_stat: Optional[Tuple[float, int]],
+    ) -> Optional[int]:
+        """Where an indexed declaration is now; None when it is gone.
+
+        The symbol table is refreshed by graph scans, not by edits made outside
+        them, so its line numbers are trusted only for an unchanged file.
+        """
+        path = os.path.join(root_dir, rel)
+        try:
+            st = os.stat(path)
+            if indexed_stat and abs(indexed_stat[0] - st.st_mtime) < 0.001 and indexed_stat[1] == st.st_size:
+                return line
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().split("\n")
+        except OSError:
+            return None
+        head = str(signature or "").strip().split("\n")[0].rstrip(" .…{:")
+        needle = head if name in head else name
+        found = [i for i, text in enumerate(lines, 1) if needle in text]
+        if not found and needle != name:
+            word = re.compile(rf"(?:def|class|function|func|fn|const|let|var|type|interface|struct|enum)\s+{re.escape(name)}\b")
+            found = [i for i, text in enumerate(lines, 1) if word.search(text)]
+        return min(found, key=lambda i: abs(i - line)) if found else None
 
     @classmethod
     def _looks_like_regex(cls, query: str) -> bool:
@@ -394,6 +471,7 @@ class ScopedSearch:
             rows = index.find_symbols(
                 query, limit=max(200, max_results * 8), kind=kind, mode=mode
             )
+            stats = index.file_stats({str(row.get("file") or "") for row in rows})
         except Exception:
             return None
         per_file_cap = cls._resolve_per_file(per_file, max_results)
@@ -408,6 +486,12 @@ class ScopedSearch:
             seen = counts.get(rel, 0)
             if seen >= per_file_cap:
                 continue
+            line = cls._current_declaration_line(
+                root_dir, rel, int(row.get("line_start") or 0), str(row.get("name") or ""),
+                str(row.get("signature") or ""), stats.get(rel),
+            )
+            if line is None:
+                continue
             counts[rel] = seen + 1
             text = f"{row.get('kind') or 'symbol'} {row.get('name') or ''}".strip()
             signature = row.get("signature")
@@ -415,7 +499,7 @@ class ScopedSearch:
                 text += f" — {signature}"
             if len(text) > 100:
                 text = text[:97] + "..."
-            matches.append({"file": rel, "line": row.get("line_start") or 0, "text": text})
+            matches.append({"file": rel, "line": line, "text": text})
         return matches
 
     @classmethod
@@ -471,13 +555,19 @@ class ScopedSearch:
             seen = per_file_counts.get(sym.file_path, 0)
             if seen >= per_file_cap:
                 continue
+            line = cls._current_declaration_line(
+                graph.root_dir, sym.file_path, sym.line_start, sym.name, sym.signature,
+                graph.file_stats.get(sym.file_path),
+            )
+            if line is None:
+                continue
             per_file_counts[sym.file_path] = seen + 1
             text = f"{sym.kind} {sym.name}"
             if sym.signature:
                 text += f" — {sym.signature}"
             if len(text) > 100:
                 text = text[:97] + "..."
-            matches.append({"file": sym.file_path, "line": sym.line_start, "text": text})
+            matches.append({"file": sym.file_path, "line": line, "text": text})
         return matches
 
     @classmethod
@@ -702,6 +792,18 @@ class ScopedSearch:
 
         query = query.strip()
         scope = (scope or "all").lower().strip()
+        if any(ch in scope for ch in "*?[{"):
+            # A malformed glob matches nothing; "0 matches, complete" would hide it.
+            try:
+                validate_glob(scope)
+            except GlobPatternError as exc:
+                return {
+                    "success": False,
+                    "error": f"Invalid glob: {exc}",
+                    "matches": [],
+                    "total_matches": 0,
+                    "markdown": f"Invalid glob: {exc}",
+                }
         # use_regex=None (omitted) -> auto-detect; explicit False forces literal, True forces regex
         auto_regex = use_regex is None and cls._looks_like_regex(query)
         regex_mode = bool(use_regex) if use_regex is not None else auto_regex
@@ -723,7 +825,7 @@ class ScopedSearch:
         flags = 0 if case_sensitive else re.IGNORECASE
         try:
             if regex_mode:
-                pattern = re.compile(query, flags)
+                pattern = regex_guard.compile_guarded(query, flags, _left())
             else:
                 pattern = re.compile(re.escape(query), flags)
         except Exception as e:
@@ -741,12 +843,15 @@ class ScopedSearch:
                     "markdown": f"Regex compilation error: {str(e)}"
                 }
 
-        res = cls._dispatch(
-            query, root_dir, scope, pattern, regex_mode, auto_regex,
-            case_sensitive, max_results, per_file, target_file,
-            timeout_seconds=max(0.5, _left()),
-            graph_boost=graph_boost,
-        )
+        try:
+            res = cls._dispatch(
+                query, root_dir, scope, pattern, regex_mode, auto_regex,
+                case_sensitive, max_results, per_file, target_file,
+                timeout_seconds=max(0.5, _left()),
+                graph_boost=graph_boost,
+            )
+        finally:
+            regex_guard.close(pattern)
         # A literal pass that found nothing for a pattern written in regex
         # syntax ('A|B', '\bfoo', 'a.*b') almost always meant the regex: retry
         # once as regex and label it, instead of a silent "0 matches". An
@@ -774,12 +879,24 @@ class ScopedSearch:
                     "before the regex retry — re-run with mode='regex'._"
                 )
                 return res
-            retry = cls._dispatch(
-                query, root_dir, scope, re.compile(query, flags), True, False,
-                case_sensitive, max_results, per_file, target_file,
-                timeout_seconds=max(0.5, _left()),
-                graph_boost=graph_boost,
-            )
+            retry_pattern = regex_guard.compile_guarded(query, flags, _left())
+            try:
+                retry = cls._dispatch(
+                    query, root_dir, scope, retry_pattern, True, False,
+                    case_sensitive, max_results, per_file, target_file,
+                    timeout_seconds=max(0.5, _left()),
+                    graph_boost=graph_boost,
+                )
+            finally:
+                regex_guard.close(retry_pattern)
+            if retry.get("partial") and not retry.get("total_matches"):
+                res["partial"] = True
+                res["markdown"] = (
+                    str(res.get("markdown") or "")
+                    + f"\n_0 matches for literal '{query}'; the regex retry did not finish._\n"
+                    + str(retry.get("regex_note") or "")
+                ).rstrip()
+                return res
             if retry.get("success", True) and retry.get("total_matches"):
                 retry["retried_as_regex"] = True
                 retry["markdown"] = (
@@ -884,13 +1001,21 @@ class ScopedSearch:
     ) -> Dict[str, Any]:
         """Plain-text answer: the FTS trigram index first, then the bounded disk walk."""
         path_like = cls._looks_like_path_query(query)
+        word_index: Any = None
         # Fast-path: SQLite FTS5 trigram BM25 search for plain case-insensitive queries
         if not regex_mode and not case_sensitive and len(query) >= 3 and not any(c in query for c in "*?[]{}()^$+\\|"):
             try:
                 from tokensafe.fts_index import CodeFTSIndex
                 fts = CodeFTSIndex(root_dir)
-                path_rels = cls._fts_path_hits(fts, query, scope, max_results)
-                fts_results = fts.search(query, limit=min(1000, max(max_results * 8, 100)))
+                # An index that cannot be brought up to date (never built, a
+                # branch switch, a locked database) leaves the answer to the disk.
+                fresh = fts.refresh()
+                if fresh and " " in query:
+                    word_index = fts
+                path_rels = cls._fts_path_hits(fts, query, scope, max_results) if fresh else []
+                fts_results = fts.search(
+                    query, limit=min(1000, max(max_results * 8, 100)), loose=False
+                ) if fresh else []
                 per_file_cap = cls._resolve_per_file(per_file, max_results)
                 per_file_counts: Dict[str, int] = {}
                 overflow: Dict[str, int] = {}
@@ -916,9 +1041,7 @@ class ScopedSearch:
                     if seen >= per_file_cap:
                         overflow[f_rel] = overflow.get(f_rel, 0) + 1
                         continue
-                    clean_line = str(r.get("content") or "").strip()
-                    if len(clean_line) > 100:
-                        clean_line = clean_line[:97] + "..."
+                    clean_line = cls._clip(str(r.get("content") or ""), pattern)
                     per_file_counts[f_rel] = seen + 1
                     content_matches.append({
                         "file": f_rel,
@@ -998,6 +1121,8 @@ class ScopedSearch:
         path_matches: List[Dict[str, Any]] = []
         seen_path_rels = set()
         oversized: List[str] = []  # matching files too large to scan; reported, never silent
+        long_lines: List[str] = []  # files with lines a regex was not run on
+        skipped_dirs: List[str] = []
         total_scanned_files = 0
         hit_files = set()
         per_file_cap = cls._resolve_per_file(per_file, max_results)
@@ -1006,6 +1131,7 @@ class ScopedSearch:
         start_time = time.monotonic()
         max_scanned_files = 2500
         timed_out = False
+        regex_note = ""
         stopped_reason = "complete"
         # `git ls-files` used to add a silent 4 s on top of the scan budget;
         # it now shares the call's budget and is skipped when little is left.
@@ -1026,6 +1152,11 @@ class ScopedSearch:
 
             # Prune ignored directories in-place (allow safe dot-config dirs like .github/.claude)
             _in_claude = os.path.basename(dirpath) == ".claude"
+            rel_dir = os.path.relpath(dirpath, root_dir).replace("\\", "/")
+            prefix = "" if rel_dir == "." else rel_dir + "/"
+            if ignored_paths:
+                dirnames[:] = [d for d in dirnames if prefix + d not in ignored_paths]
+            skipped_dirs.extend(prefix + d + "/" for d in sorted(dirnames) if d in _AMBIGUOUS_IGNORED_DIRS)
             dirnames[:] = [
                 d for d in sorted(dirnames)
                 if d not in IGNORED_DIRS
@@ -1049,7 +1180,13 @@ class ScopedSearch:
                     continue
                 if ignored_paths and cls._is_gitignored(rel_path, ignored_paths):
                     continue
-                if rel_path not in seen_path_rels and pattern.search(rel_path):
+                try:
+                    path_hit = rel_path not in seen_path_rels and pattern.search(rel_path)
+                except regex_guard.RegexStopped as stopped:
+                    timed_out, stopped_reason = True, "time_budget"
+                    regex_note = regex_guard.stopped_note(stopped, rel_path)
+                    break
+                if path_hit:
                     seen_path_rels.add(rel_path)
                     path_matches.append({
                         "file": rel_path,
@@ -1076,7 +1213,9 @@ class ScopedSearch:
 
                 try:
                     with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-                        for line_idx, line in enumerate(f, 1):
+                        lines = f.readlines()
+                        regex_guard.prefetch(pattern, [ln for ln in lines if len(ln) <= _LONG_LINE_CHARS])
+                        for line_idx, line in enumerate(lines, 1):
                             # Every 512 lines: a cancelled call and an expired
                             # budget both stop here. pattern.search() itself is
                             # not interruptible, so the check has to surround it.
@@ -1086,14 +1225,12 @@ class ScopedSearch:
                                     timed_out = True
                                     stopped_reason = "time_budget"
                                     break
-                            if len(line) > 8192:
+                            if regex_mode and len(line) > _LONG_LINE_CHARS:
+                                if rel_path not in long_lines:
+                                    long_lines.append(rel_path)
                                 continue
                             if pattern.search(line):
-                                clean_line = line.strip()
-                                # Truncate long lines to 100 characters for compact token output
-                                if len(clean_line) > 100:
-                                    clean_line = clean_line[:97] + "..."
-
+                                clean_line = cls._clip(line, pattern)
                                 seen_in_file = per_file_counts.get(rel_path, 0)
                                 if seen_in_file >= per_file_cap:
                                     overflow[rel_path] = overflow.get(rel_path, 0) + 1
@@ -1109,6 +1246,10 @@ class ScopedSearch:
                                 if len(matches) >= max_results:
                                     stopped_reason = "max_results"
                                     break
+                except regex_guard.RegexStopped as stopped:
+                    timed_out, stopped_reason = True, "time_budget"
+                    regex_note = regex_guard.stopped_note(stopped, rel_path)
+                    break
                 except Exception as _ts_exc:
                     _ts_record_swallowed('scoped_search', _ts_exc)
                     continue
@@ -1164,7 +1305,23 @@ class ScopedSearch:
             if len(matches) >= max_results:
                 truncated = True
 
-        markdown = cls._render_markdown(
+        # No line has the phrase: lines holding every word of it are still worth
+        # showing, as long as they are not presented as the phrase itself.
+        loose_note = ""
+        if not matches and word_index is not None:
+            for row in word_index.search(query, limit=max_results * 4):
+                rel = str(row["file"]).replace("\\", "/")
+                if len(matches) >= max_results:
+                    break
+                if per_file_counts.get(rel, 0) >= per_file_cap or not cls.is_match_file(os.path.basename(rel), rel, scope):
+                    continue
+                per_file_counts[rel] = per_file_counts.get(rel, 0) + 1
+                matches.append({"file": rel, "line": row["line"], "text": cls._clip(str(row["content"]), pattern)})
+                hit_files.add(rel)
+            if matches:
+                loose_note = "_No line contains the exact phrase; these lines contain all of its words._\n"
+
+        markdown = loose_note + cls._render_markdown(
             query,
             matches,
             total_scanned_files,
@@ -1181,8 +1338,17 @@ class ScopedSearch:
             per_file_cap=per_file_cap,
             total_files=total_candidate_files,
             stopped_reason=stopped_reason,
-            coverage_complete=coverage_complete and not oversized,
+            coverage_complete=coverage_complete,
+            skipped_note="large files not searched" if oversized else "",
         )
+        if regex_note:
+            markdown += "\n" + regex_note
+        if long_lines:
+            markdown += cls._long_line_note(long_lines)
+        if skipped_dirs and not matches:
+            named = ", ".join(f"`{name}`" for name in skipped_dirs[:6])
+            more = f" and {len(skipped_dirs) - 6} more" if len(skipped_dirs) > 6 else ""
+            markdown += f"\n_Folders skipped by default: {named}{more}. Pass one as `path` to search it._"
         if oversized:
             named = ", ".join(f"`{name}`" for name in oversized[:5])
             more = f" and {len(oversized) - 5} more" if len(oversized) > 5 else ""
@@ -1214,9 +1380,10 @@ class ScopedSearch:
             "total_files": total_candidate_files,
             "timed_out": timed_out,
             "partial": partial,
+            "regex_note": regex_note,
             "truncated": truncated,
             "coverage": {
-                "complete": coverage_complete and not oversized,
+                "complete": coverage_complete and not oversized and not long_lines,
                 "skipped_large_files": oversized[:20],
                 "stopped_reason": stopped_reason,
                 "source": "disk_scan",
@@ -1318,7 +1485,7 @@ class ScopedSearch:
         markdown += (
             f"\n_{len(decls)} declaration(s) first, from the AST symbol index"
             f"{f' ({indexed} indexed files{age_note})' if indexed else ''}; "
-            f"then {n_text} text match(es) from {text_source}._"
+            f"then {n_text} text match(es)._"
         )
 
         result = dict(symbol_result)
@@ -1369,37 +1536,44 @@ class ScopedSearch:
         per_file_cap = cls._resolve_per_file(per_file, max_results)
         matches: List[Dict[str, Any]] = []
         overflow = 0
+        long_lines = 0
+        lines_read = 0
         started = time.monotonic()
         timed_out = False
+        regex_note = ""
         try:
-            # Same 1 MiB ceiling the tree walk applies; a path pointing at a
-            # generated bundle used to be read line by line with no bound.
-            if os.path.getsize(target_file) > 1024 * 1024:
+            # The tree walk skips files over 1 MiB and tells the caller to name
+            # one directly, so this path has to accept them; the time budget
+            # bounds the work and the cap bounds memory for one-line files.
+            cap_mib = _SINGLE_FILE_MAX_BYTES // (1024 * 1024)
+            if os.path.getsize(target_file) > _SINGLE_FILE_MAX_BYTES:
                 return {
                     "success": False,
-                    "error": f"target file is over the 1 MiB search cap: {target_file}",
+                    "error": f"target file is over the {cap_mib} MiB search cap: {target_file}",
                     "matches": [],
                     "total_matches": 0,
-                    "markdown": f"Target file too large to search: {target_file}",
+                    "markdown": f"Target file too large to search (over {cap_mib} MiB): {target_file}",
                 }
             with open(target_file, "r", encoding="utf-8", errors="replace") as f:
-                for line_idx, line in enumerate(f, 1):
+                for line_idx, line in enumerate(cls._prefetched(f, pattern), 1):
                     if line_idx % 512 == 0:
                         check_cancelled()
                         if time.monotonic() - started > timeout_seconds:
                             timed_out = True
                             break
-                    if len(line) > 8192:
+                    lines_read = line_idx
+                    if regex_mode and len(line) > _LONG_LINE_CHARS:
+                        long_lines += 1
                         continue
                     if not pattern.search(line):
                         continue
                     if len(matches) >= max_results:
                         overflow += 1
                         continue
-                    clean_line = line.strip()
-                    if len(clean_line) > 100:
-                        clean_line = clean_line[:97] + "..."
-                    matches.append({"file": rel, "line": line_idx, "text": clean_line})
+                    matches.append({"file": rel, "line": line_idx, "text": cls._clip(line, pattern)})
+        except regex_guard.RegexStopped as stopped:
+            timed_out = True
+            regex_note = regex_guard.stopped_note(stopped, f"{rel}:{lines_read + 1}")
         except OSError as e:
             return {
                 "success": False,
@@ -1411,17 +1585,22 @@ class ScopedSearch:
         stopped_reason = "time_budget" if timed_out else ("max_results" if overflow else "complete")
         markdown = cls._render_markdown(
             query, matches, 1, timed_out, max_results,
-            hit_files={rel}, scope=scope, root_dir=root_dir,
+            hit_files={rel} if matches else set(), scope=scope, root_dir=root_dir,
             auto_regex=auto_regex, regex_mode=regex_mode,
             overflow={rel: overflow} if overflow else None,
             per_file_cap=per_file_cap,
             total_files=1,
             stopped_reason=stopped_reason,
-            coverage_complete=True,
+            coverage_complete=not timed_out,
             coverage_source="file_scan",
             path_is_file=True,
             query_path=rel,
+            lines_read=lines_read,
         )
+        if regex_note:
+            markdown += "\n" + regex_note
+        if long_lines:
+            markdown += cls._long_line_note([rel])
         return {
             "success": True,
             "query": query,
@@ -1435,11 +1614,12 @@ class ScopedSearch:
             "total_matches": len(matches),
             "overflow_matches": overflow,
             "per_file_cap": per_file_cap,
-            "timed_out": False,
-            "partial": False,
+            "timed_out": timed_out,
+            "partial": timed_out,
+            "regex_note": regex_note,
             "truncated": bool(overflow),
             "coverage": {
-                "complete": True,
+                "complete": not timed_out and not long_lines,
                 "stopped_reason": stopped_reason,
                 "source": "file_scan",
                 "file": rel,
@@ -1447,6 +1627,26 @@ class ScopedSearch:
             "matches": matches,
             "markdown": markdown,
         }
+
+    @staticmethod
+    def _prefetched(lines: Iterable[str], pattern: Any) -> Iterator[str]:
+        """The same lines, matched in blocks when the pattern runs in its own process."""
+        source = iter(lines)
+        while True:
+            block = list(itertools.islice(source, 2000))
+            if not block:
+                return
+            regex_guard.prefetch(pattern, [ln for ln in block if len(ln) <= _LONG_LINE_CHARS])
+            yield from block
+
+    @staticmethod
+    def _long_line_note(files: List[str]) -> str:
+        named = ", ".join(f"`{name}`" for name in files[:5])
+        more = f" and {len(files) - 5} more" if len(files) > 5 else ""
+        return (
+            f"\n_Lines over {_LONG_LINE_CHARS:,} characters were not checked against the regex in "
+            f"{named}{more}; a literal query (use_regex=false) covers them._"
+        )
 
     @classmethod
     def _count_candidate_files(cls, root_dir: str, scope: str, budget_s: float = 1.5) -> Tuple[Optional[int], bool]:
@@ -1458,15 +1658,17 @@ class ScopedSearch:
         """
         start = time.monotonic()
         count = 0
-        allowed_dot = (".github", ".gitlab", ".claude", ".gemini", ".agents")
+        ignored = cls._gitignored(root_dir, timeout=min(1.0, budget_s))
         for dirpath, dirnames, filenames in os.walk(root_dir):
             if time.monotonic() - start > budget_s:
                 return None, False
             _in_claude = os.path.basename(dirpath) == ".claude"
+            rel_dir = os.path.relpath(dirpath, root_dir).replace("\\", "/")
+            prefix = "" if rel_dir == "." else rel_dir + "/"
             dirnames[:] = [
                 d for d in sorted(dirnames)
-                if d not in IGNORED_DIRS
-                and (not d.startswith(".") or d in allowed_dot)
+                if d not in IGNORED_DIRS and prefix + d not in ignored
+                and (not d.startswith(".") or d in ALLOWED_DOT_DIRS)
                 and not (_in_claude and d == "worktrees")
             ]
             for fname in filenames:
@@ -1474,7 +1676,7 @@ class ScopedSearch:
                     return None, False
                 full_path = os.path.join(dirpath, fname)
                 rel_path = os.path.relpath(full_path, root_dir).replace("\\", "/")
-                if not cls.is_match_file(fname, rel_path, scope):
+                if rel_path in ignored or not cls.is_match_file(fname, rel_path, scope):
                     continue
                 try:
                     st = os.stat(full_path)
@@ -1508,6 +1710,8 @@ class ScopedSearch:
         coverage_source: str = "disk_scan",
         path_is_file: bool = False,
         query_path: str = "",
+        skipped_note: str = "",
+        lines_read: int = 0,
     ) -> str:
         """Generates compact bounded Markdown output for both FTS5 and disk search paths.
 
@@ -1522,7 +1726,9 @@ class ScopedSearch:
         more_hidden = sum(overflow.values())
         count_label = f"{len(matches)} match{'es' if len(matches) != 1 else ''}"
         if more_hidden:
-            count_label = f"{len(matches)} shown, {more_hidden} more"
+            # A walk that stopped early has only counted the files it reached.
+            at_least = "+" if stopped_reason in ("max_results", "file_budget", "time_budget") and not path_is_file else ""
+            count_label = f"{len(matches)} shown, {more_hidden}{at_least} more"
         if path_is_file:
             target_label = f"file: `{query_path}`"
         else:
@@ -1590,8 +1796,13 @@ class ScopedSearch:
             lines.append(f"_Scan bounded at {max_scanned_files} files limit. Narrow 'project_path' if needed._")
 
         source_suffix = "" if coverage_source == "disk_scan" else f" · source: {coverage_source}"
-        if path_is_file:
-            lines.append(f"_coverage: file `{query_path}`, complete{source_suffix}._")
+        if path_is_file and timed_out:
+            lines.append(
+                f"_coverage: file `{query_path}`, PARTIAL: time budget ended at line {lines_read:,}; "
+                "later lines were not searched._"
+            )
+        elif path_is_file:
+            lines.append(f"_coverage: file `{query_path}`, complete._")
         elif total_files is None:
             lines.append(
                 f"_coverage: scanned {total_scanned_files:,} files, total unknown "
@@ -1603,7 +1814,8 @@ class ScopedSearch:
                 f"{total_files:,} files ({total_files - total_scanned_files:,} not scanned){source_suffix}._"
             )
         elif coverage_complete:
-            lines.append(f"_coverage: scanned {total_scanned_files:,}/{total_files:,} files, complete{source_suffix}._")
+            state = skipped_note or "complete"
+            lines.append(f"_coverage: scanned {total_scanned_files:,}/{total_files:,} files, {state}{source_suffix}._")
         else:
             label = "index-only" if stopped_reason == "index_only" else "partial"
             lines.append(
@@ -1611,6 +1823,9 @@ class ScopedSearch:
                 f"{label}: {stopped_reason}{source_suffix}._"
             )
         if coverage_source in ("fts_trigram", "graph_symbol_index"):
-            lines.append("_Index-only answer: pass `use_regex=true` to force a bounded disk scan._")
+            lines[-1] = lines[-1][:-2] + (
+                ". Index-only answer: .html/.css/.txt and files over 512 KB are not in it; "
+                "`use_regex=true` scans the disk._"
+            )
 
         return "\n".join(lines)

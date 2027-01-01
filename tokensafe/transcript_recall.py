@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -167,6 +168,126 @@ def lookup_session(session_id: str) -> Optional[Dict[str, Any]]:
     if not path or not os.path.exists(path):
         return None
     return info
+
+
+# ---------------------------------------------------------------------------
+# host compaction
+# ---------------------------------------------------------------------------
+
+_BOUNDARY_MARKS = (
+    b'"compact_boundary"', b'"compactMetadata"', b'"compact_metadata"',  # Claude Code
+    b'"compacted"',  # Codex
+    b'"CHECKPOINT"',  # Antigravity
+)
+_MAX_COMPACTION_STATES = 200
+_COMPACTION_LOCK = threading.Lock()
+# conversation -> {transcript file: bytes already checked}
+_COMPACTION_SEEN: Dict[str, Dict[str, int]] = {}
+
+
+def _compaction_state_path() -> str:
+    return os.path.join(resolve_data_dir(), "compaction_seen.json")
+
+
+def _load_compaction_state() -> Dict[str, Any]:
+    try:
+        with open(_compaction_state_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _is_boundary(raw: bytes) -> bool:
+    if not any(mark in raw for mark in _BOUNDARY_MARKS):
+        return False
+    # A transcript also quotes other transcripts; only a top-level field counts.
+    try:
+        rec = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(rec, dict) and (
+        rec.get("subtype") == "compact_boundary"
+        or bool(rec.get("compactMetadata") or rec.get("compact_metadata"))
+        or rec.get("type") in ("compacted", "CHECKPOINT")
+    )
+
+
+def _scan_for_boundary(path: str, start: int) -> Tuple[bool, int]:
+    """(boundary found, offset of the first unchecked byte) from `start` on."""
+    found, offset = False, start
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        for raw in fh:
+            if not raw.endswith(b"\n"):
+                break  # still being written; checked next time
+            offset += len(raw)
+            found = found or _is_boundary(raw)
+    return found, offset
+
+
+def context_was_replaced(session_id: str) -> bool:
+    """True when earlier tool results may have left this conversation's context.
+
+    The transcript is the one signal every host with hooks leaves, and only the
+    bytes added since the last call are read. A Claude Code subagent whose hook
+    registered its own window is a conversation of its own. One that did not
+    shares the parent's session id, so its transcript is followed too: a new one
+    is a context that has seen nothing. A conversation met for the first time also
+    answers True, which costs nothing when nothing was delivered yet.
+    """
+    main = str((lookup_session(session_id) or {}).get("path") or "")
+    if not main:
+        return False
+    files = [main]
+    try:
+        with os.scandir(os.path.join(os.path.splitext(main)[0], "subagents")) as entries:
+            files.extend(sorted(
+                e.path for e in entries
+                if e.name.endswith(".jsonl")
+                and not lookup_session(f"{session_id}:subagent:{e.name[:-len('.jsonl')].removeprefix('agent-')}")
+            ))
+    except OSError:
+        pass
+    with _COMPACTION_LOCK:
+        seen = _COMPACTION_SEEN.get(session_id)
+        if seen is None:
+            stored = _load_compaction_state().get(session_id)
+            seen = dict(stored["files"]) if isinstance(stored, dict) and isinstance(stored.get("files"), dict) else {}
+        replaced = main not in seen
+        now: Dict[str, int] = {}
+        for path in files:
+            try:
+                size = os.path.getsize(path)
+                before = seen.get(path)
+                if before is None:
+                    # Everything in it predates this check, and is forgotten with it.
+                    replaced, now[path] = True, size
+                elif size < before:
+                    replaced, now[path] = True, size  # rewritten in place
+                elif size > before:
+                    found, now[path] = _scan_for_boundary(path, before)
+                    replaced = replaced or found
+                else:
+                    now[path] = before
+            except OSError:
+                continue
+        _COMPACTION_SEEN[session_id] = now
+        while len(_COMPACTION_SEEN) > _MAX_COMPACTION_STATES:
+            _COMPACTION_SEEN.pop(next(iter(_COMPACTION_SEEN)))
+        if replaced:
+            # Saved only when something was forgotten: after a restart the rest
+            # is simply checked again.
+            try:
+                from tokensafe.atomic_io import write_text_atomic
+
+                state = _load_compaction_state()
+                state[session_id] = {"files": now, "updated_at": int(time.time())}
+                newest = sorted(state.items(), key=lambda kv: int((kv[1] or {}).get("updated_at") or 0), reverse=True)
+                write_text_atomic(_compaction_state_path(), json.dumps(dict(newest[:_MAX_COMPACTION_STATES])))
+            except Exception as _ts_exc:
+                _ts_record_swallowed('transcript_recall', _ts_exc)
+    return replaced
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,11 @@ The site checkout is optional, so the test skips when it is absent, matching
 the tokensafe-site/public/install.sh parity rule in test_install_scripts.py.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import unittest
 from pathlib import Path
 

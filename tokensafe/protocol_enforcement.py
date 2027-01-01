@@ -1370,10 +1370,8 @@ def _safe_positive_int(raw: Any, default: int = 30) -> int:
 TURN_STEP_REMINDER_EVERY = _safe_positive_int(os.environ.get("TOKENSAFE_TURN_STEP_REMINDER_EVERY"), 30)
 TURN_STEP_REMINDER_TEXT = (
     "[TokenSafe footer] {steps} tool calls in this turn without a turn boundary{mix}: when the work is done, "
-    "call session_context(action='turn') and quote the ⚡ **TokenSafe** line from its footer field; "
-    "the host's reminder prefix (tokensafe.turn | hook unavailable | recommend: ...) is an instruction, "
-    "not a footer. If a single prompt is still growing, call session_context(action='compact', "
-    "transcript_path='<transcript>') to fold earlier steps first."
+    "quote the last ⚡ **TokenSafe** line (session_context(action='turn') returns it too). If the context is "
+    "still growing, session_context(action='compact', transcript_path='<transcript>') folds earlier steps."
 )
 
 

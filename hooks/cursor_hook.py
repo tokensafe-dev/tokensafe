@@ -45,7 +45,19 @@ def _allow(event: str) -> dict:
 
 def handle(event: str, payload: dict) -> dict:
     session_id = str(payload.get("conversation_id") or payload.get("session_id") or "") or f"hook_{AGENT}"
-    cwd = str(payload.get("cwd") or "")
+    # Only the shell event carries `cwd`; every event carries `workspace_roots`.
+    ws_roots = payload.get("workspace_roots")
+    first_root = ws_roots[0] if isinstance(ws_roots, list) and ws_roots else ""
+    cwd = str(payload.get("cwd") or first_root or "")
+
+    if event in ("beforeSubmitPrompt", "afterFileEdit"):
+        # A new prompt, or an edit between two test runs, is not a loop.
+        try:
+            from tokensafe.loop_detector import LoopDetector
+            LoopDetector.reset_session(session_id)
+            LoopDetector.reset_session(f"conv:{session_id}")  # the MCP server's count
+        except Exception:
+            pass
 
     # Loop guard across Cursor pre-tool hooks
     if event in ("beforeShellExecution", "beforeReadFile", "beforeEditFile"):
@@ -122,9 +134,7 @@ def handle(event: str, payload: dict) -> dict:
         try:
             from tokensafe.adapter_core import record_turn_start
             from tokensafe.metrics import MetricsTracker
-            ws_roots = payload.get("workspace_roots")
-            turn_root = cwd or (str(ws_roots[0]) if isinstance(ws_roots, list) and ws_roots and ws_roots[0] else "") or os.getcwd()
-            record_turn_start(MetricsTracker(), session_id, root=turn_root, agent=AGENT)
+            record_turn_start(MetricsTracker(), session_id, root=cwd or os.getcwd(), agent=AGENT)
         except Exception:
             pass
         try:

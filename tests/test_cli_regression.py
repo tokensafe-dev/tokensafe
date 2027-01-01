@@ -5,6 +5,11 @@ run since v4.2.0 because the retired interactive proxy prompt was still
 referenced AFTER install_all had already asserted proxy default-on
 (_ensure_proxy_default inside installer). The suite never executes the
 interactive cli branch, so a source-level assertion is the guard."""
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import os
 import unittest
 

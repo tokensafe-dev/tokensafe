@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -409,12 +410,10 @@ def write_text(path: str, text: str) -> None:
     """Atomic write with a one-time `.bak.tokensafe` backup."""
     backup = f"{path}.bak.tokensafe"
     if not os.path.exists(backup):
-        with open(backup, "w", encoding="utf-8") as handle:
-            handle.write(read_text(path))
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.replace(tmp, path)
+        shutil.copy2(path, backup)
+    # Keeps a 0600 mode (the file may hold tokens), CRLF and a dotfiles symlink.
+    from tokensafe.installer import AgentInstaller
+    AgentInstaller._atomic_write_text(path, text)
 
 
 def is_toml_path(path: str) -> bool:

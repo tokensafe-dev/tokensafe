@@ -169,9 +169,11 @@ class _OUMVMutateMixin(_OUMVMixinBase):
     @staticmethod
     def _splice_range(content: str, start_line: int, end_line: int, replacement: str) -> str:
         """Replaces lines [start_line, end_line] (1-based, inclusive) in `content`."""
-        lines = content.splitlines(keepends=True)
+        # Parsers end a line at "\n" only; str.splitlines also splits at form feeds
+        # and U+2028, which moved the splice off the symbol.
+        lines = re.findall(r"[^\n]*\n|[^\n]+", content)
         newline = "\r\n" if "\r\n" in content[:4096] else "\n"
-        rep = replacement
+        rep = replacement.replace("\r\n", "\n").replace("\n", newline)
         if not rep.endswith(("\n", "\r")):
             rep += newline
         return "".join(lines[:start_line - 1]) + rep + "".join(lines[end_line:])
@@ -423,7 +425,8 @@ class _OUMVMutateMixin(_OUMVMixinBase):
                 f"(expected {current_version}, now {cls._hash_version(abs_path)}); nothing was written."
             )
         # New files get ordinary permissions, not mkstemp's 0600.
-        write_atomic(abs_path, new_content, mode=None if current_version is not None else 0o644)
+        # The link target is written, never the link replaced by a file.
+        write_atomic(os.path.realpath(abs_path), new_content, mode=None if current_version is not None else 0o644)
 
         new_version = "sha256:" + hashlib.sha256(new_content.encode("utf-8")).hexdigest()
         cls._invalidate_graph_after_write(ws, [abs_path])

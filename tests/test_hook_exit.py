@@ -16,6 +16,11 @@ A shared SSLContext warmed on the main thread removes only the
 them: measured 7 crashes / 600 normal exits vs 0 / 600 with ``_exit``.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import ast
 import glob
 import os

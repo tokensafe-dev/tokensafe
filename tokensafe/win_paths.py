@@ -88,8 +88,21 @@ def _has_segment_sequence(path: str, sequence: Iterable[str]) -> bool:
     return any(parts[idx:idx + width] == want for idx in range(len(parts) - width + 1))
 
 
+# Operating-system state: never a project, at any depth. `/usr/src`, `/usr/local`,
+# `/opt`, `/srv` and `/var/www` are left out because real projects live there.
+_SYSTEM_TREES = tuple(
+    prefix + tree
+    for tree in ("/etc", "/var/db", "/var/log", "/var/root", "/var/run")
+    for prefix in ("", "/private")
+) + (
+    "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/boot", "/dev", "/proc", "/sys", "/run",
+    "/system/library", "/library/keychains", "/library/preferences",
+)
+_SYSTEM_PARENTS = ("/users", "/home", "/root", "/usr", "/var", "/private", "/private/var", "/system", "/library")
+
+
 def is_system_root(path: str) -> bool:
-    """Drive root, POSIX root, the user's home, or a top-level system dir."""
+    """Drive root, POSIX root, the user's home, or an operating-system dir."""
     key = norm_key(path)
     if not key:
         return True
@@ -100,17 +113,17 @@ def is_system_root(path: str) -> bool:
     if drive:
         if tail in ("", _path.sep, "/"):
             return True
-        if os.name == "nt" and tail.lower() in (_path.sep + "users", _path.sep + "windows"):
-            return True
+        if os.name == "nt":
+            low = tail.lower()
+            if low in (_path.sep + "users", _path.sep + "windows") or low.startswith(_path.sep + "windows" + _path.sep):
+                return True
     else:
         if key == _path.normcase(_path.sep):
             return True
-        if os.name != "nt" and key in {
-            _path.normcase("/users"),
-            _path.normcase("/home"),
-            _path.normcase("/root"),
-        }:
-            return True
+        if os.name != "nt":
+            low = key.lower()
+            if low in _SYSTEM_PARENTS or any(low == tree or low.startswith(tree + "/") for tree in _SYSTEM_TREES):
+                return True
     return False
 
 

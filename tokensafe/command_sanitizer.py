@@ -107,8 +107,26 @@ class CommandSanitizer:
             buf.clear()
             pairs.append((pending_op, stage))
 
+        def heredoc_end(pos: int) -> int:
+            """End of the heredoc opened at pos (its body is data), or 0 if none is."""
+            if cmd[pos:pos + 2] != "<<" or cmd[pos + 2:pos + 3] == "<":
+                return 0
+            m_hd = re.match(r"""<<-?\s*['"]?([A-Za-z_]\w*)['"]?""", cmd[pos:])
+            nl = cmd.find("\n", pos + m_hd.end()) if m_hd else -1
+            if not m_hd or nl == -1:
+                return 0
+            closing = re.compile(r"^[ \t]*" + re.escape(m_hd.group(1)) + r"[ \t\r]*$\n?", re.M).search(cmd, nl + 1)
+            return closing.end() if closing else n
+
         while i < n:
             ch = cmd[i]
+            # `"$(cat <<'EOF' … )"`: quotes in the body do not close the string.
+            if ch == "<" and cmd[i + 1:i + 2] == "<" and (not quote or (quote == '"' and re.search(r"\$\([^()\n]*$", "".join(buf)))):
+                end_pos = heredoc_end(i)
+                if end_pos:
+                    buf.append(cmd[i:end_pos])
+                    i = end_pos
+                    continue
             if quote:
                 # Backslash escapes inside "..." and `...` (not inside '...').
                 if ch == "\\" and quote in ('"', "`") and i + 1 < n:
@@ -126,6 +144,11 @@ class CommandSanitizer:
                 buf.append(ch)
                 buf.append(cmd[i + 1])
                 i += 2
+                continue
+            if ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+                # A comment: its apostrophe (`# don't`) is not an open quote.
+                nl = cmd.find("\n", i)
+                i = n if nl == -1 else nl
                 continue
             if ch in ("'", '"', "`"):
                 quote = ch
@@ -154,26 +177,6 @@ class CommandSanitizer:
                 continue
 
             if paren_depth == 0 and brace_depth == 0:
-                if ch == "<" and i + 1 < n and cmd[i + 1] == "<" and not (i + 2 < n and cmd[i + 2] == "<"):
-                    m_hd = re.match(r"""<<-?\s*['"]?([A-Za-z_]\w*)['"]?""", cmd[i:])
-                    if m_hd:
-                        tag = m_hd.group(1)
-                        nl = cmd.find("\n", i + m_hd.end())
-                        if nl != -1:
-                            pos = nl + 1
-                            end_pos = n
-                            while pos < n:
-                                next_nl = cmd.find("\n", pos)
-                                line_end = n if next_nl == -1 else next_nl
-                                if cmd[pos:line_end].strip() == tag:
-                                    end_pos = n if next_nl == -1 else next_nl + 1
-                                    break
-                                if next_nl == -1:
-                                    break
-                                pos = next_nl + 1
-                            buf.append(cmd[i:end_pos])
-                            i = end_pos
-                            continue
                 if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
                     flush()
                     pending_op = "&&"
@@ -1556,7 +1559,9 @@ class CommandSanitizer:
         """
         if not raw or (not raw.strip()):
             return raw
-        if exit_code != 0:
+        from tokensafe.test_failure_compactor import reports_failure
+        # `go test ./... | tail` exits 0: the runner's own verdict outranks the code.
+        if exit_code != 0 or reports_failure(raw):
             stripped = cls._strip_failure_noise(raw)
             try:
                 from tokensafe.test_failure_compactor import compact_failing_test_output
@@ -1805,6 +1810,10 @@ class CommandSanitizer:
             if len(stripped) >= len(raw) * 0.85:
                 return None
             return _accept(stripped)
+        from tokensafe.test_failure_compactor import reports_failure
+        if reports_failure(raw):
+            compacted = cls.compact_test_output(raw, resolved_exit)
+            return _accept(compacted) if len(compacted) < len(raw) * 0.85 else None
         # Check build output parser first (vite, next, webpack, cargo, go build)
         from tokensafe.build_parsers import BuildOutputParser
         compacted_build, was_build = BuildOutputParser.compact(raw, resolved_exit)

@@ -2,7 +2,7 @@
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import json
-from typing import Any
+from typing import Any, Optional
 
 from tokensafe.paths import safe_getcwd
 
@@ -34,6 +34,13 @@ _OUMV_ACTIONS = {
     "cancel": "oumv_cancel",
     "diagnose": "oumv_diagnose",
 }
+
+
+def _replacement_text(value: Any) -> Optional[str]:
+    """`replacement` as text; an array of lines is joined, as in apply_edits."""
+    if isinstance(value, list) and all(isinstance(line, str) for line in value):
+        return "\n".join(value)
+    return value if isinstance(value, str) else None
 
 
 def _format_oumv_out(name: str, res: Any, args: dict) -> dict:
@@ -150,7 +157,10 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             from tokensafe.oumv_gateway import OUMVGateway
             p = str(args.get("path") or "").strip()
             sym = str(args.get("symbol") or "").strip() or None
-            rep = args.get("replacement")
+            rep = _replacement_text(args.get("replacement"))
+            if not p or rep is None:
+                return fget("_fallback_error", _fallback_error)(
+                    "oumv_mutate", "needs 'path' and 'replacement' (text, or an array of lines); nothing was written")
             ev = str(args.get("expectedVersion") or "").strip() or None
             rt = str(args.get("runtime") or "auto").strip()
             ws, ws_err = fget("_oumv_workspace_arg", _oumv_workspace_arg)(args)
@@ -236,7 +246,7 @@ def handle_oumv_action(name: str, args: dict, tracker: Any, quota: dict, is_quot
             from tokensafe.oumv_gateway import OUMVGateway
             p = str(args.get("path") or "").strip()
             sym = str(args.get("symbol") or "").strip() or None
-            rep = args.get("replacement")
+            rep = _replacement_text(args.get("replacement"))
             ev = str(args.get("expectedVersion") or "").strip() or None
             batch = args.get("batch") if isinstance(args.get("batch"), list) else None
             rt = str(args.get("runtime") or "auto").strip()

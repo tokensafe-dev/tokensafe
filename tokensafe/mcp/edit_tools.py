@@ -1,6 +1,7 @@
 """Apply-edits, structural line edits, and rename handlers."""
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
+import hashlib
 import os
 import re
 from typing import (
@@ -31,6 +32,20 @@ _RECENT_EDIT_FILE: Dict[Tuple[str, str], Tuple[float, str]] = {}
 _REVIEW_HINTED_SESSIONS: set = set()
 _BATCH_EDIT_CREDITED: Dict[Tuple[str, str], int] = {}
 _BATCH_EDIT_CREDITED_MAX = 1024
+
+
+_NOTED_ONCE: set = set()
+
+
+def _first_time(kind: str, cwd: str) -> bool:
+    """True the first time a standing note is due for this session and root."""
+    key = (kind, str(fget("_mcp_session_id", _mcp_session_id)() or ""), str(cwd or ""))
+    if key in _NOTED_ONCE:
+        return False
+    if len(_NOTED_ONCE) > 512:
+        _NOTED_ONCE.clear()
+    _NOTED_ONCE.add(key)
+    return True
 
 
 def _cap_batch_edit_orig(session_id: str, abs_path: str, file_tokens: int, edit_tokens: int) -> int:
@@ -96,12 +111,14 @@ def _compact_verify_output(out_txt: str, limit: int = 1800) -> Tuple[str, bool]:
     return "\n".join(selected), True
 
 from tokensafe import oumv_policy
+from tokensafe.call_context import remaining
 from tokensafe import ssl_context as _ssl_context  # noqa: F401
 from tokensafe.graph_engine import GraphEngine
 from tokensafe.paths import is_plugin_or_system_dir
 from tokensafe.tokenizer import count_tokens
 from tokensafe.workspace_roots import rebase_edits
 from tokensafe.mcp._shared import (
+    _split_lines,
     get_dispatch_fn,
     _mcp_session_id,
     _delivered_session_id,
@@ -155,7 +172,7 @@ def _autoscope_edits(edits: Any, cwd: str) -> Tuple[Any, List[str]]:
         except OSError:
             out.append(edit)
             continue
-        lines = content.splitlines()
+        lines = _split_lines(content)
         # Windows were recorded against the file as it was read; if it changed
         # since (an earlier apply_edits inserted lines above them), move them
         # with their text before scoping, or a hunk lands on another occurrence.
@@ -256,6 +273,21 @@ def _structural_edit_target(tool_name: str, args: dict):
     return cwd, rel_path, abs_path, None
 
 
+def _planned_edit(path: str, hunks: List[Any], source_text: str, skip_read_check: bool) -> Dict[str, Any]:
+    """An edit entry whose line numbers the server computed from `source_text`.
+
+    The engine refuses it when the file no longer holds that text. A rename names
+    identifiers, not lines, so it needs no prior read of the lines it touches.
+    """
+    edit: Dict[str, Any] = {
+        "path": path, "hunks": hunks,
+        "_planned_sha256": hashlib.sha256(source_text.encode("utf-8")).hexdigest(),
+    }
+    if skip_read_check:
+        edit["allow_unread_range"] = True
+    return edit
+
+
 def _example_path_from(args: Any) -> str:
     """The caller's own path for an error example, else the placeholder."""
     if isinstance(args, dict):
@@ -294,6 +326,12 @@ def _suggested_root_for(args: Any, default_ws: Optional[str] = None) -> str:
             discovered = _discover_repo_root(abs_paths)
             if discovered:
                 return discovered
+            if not (args.get("root") or args.get("cwd")):
+                # No repository around it (a scratch file): its own directory is the
+                # root that works. The workspace root would fail the same way again.
+                parent = os.path.commonpath([os.path.dirname(os.path.realpath(p)) for p in abs_paths])
+                if os.path.isdir(parent) and not is_plugin_or_system_dir(parent):
+                    return parent
     except Exception as _ts_exc:
         _ts_record_swallowed('mcp.edit_tools', _ts_exc)
     if isinstance(args, dict) and (args.get("root") or args.get("cwd")):
@@ -303,7 +341,7 @@ def _suggested_root_for(args: Any, default_ws: Optional[str] = None) -> str:
 
 def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
     try:
-        from tokensafe.batch_editor import execute_batch_edits
+        from tokensafe.batch_editor import as_flag, execute_batch_edits
         edits = args.get("edits")
         if not edits:
             if not args:
@@ -466,8 +504,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     f"conflicting per-edit verify values: {', '.join(str(v) for v in distinct)}",
                     fix="pass one top-level `verify` instead of a different one per edit",
                 )
-        best_effort = bool(args.get("best_effort", False))
-        dry_run = bool(args.get("dry_run", False))
+        best_effort = as_flag(args.get("best_effort"))
+        dry_run = as_flag(args.get("dry_run"))
         verify = args.get("verify")
         # `verify: true/false` is the shape models naturally emit and the
         # schema now documents it. Without this, True reached
@@ -503,7 +541,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             verify_timeout = min(verify_timeout, max(3, int(_outer_budget - 4.0)))
         except Exception as _ts_exc:
             _ts_record_swallowed('mcp.edit_tools', _ts_exc)
-        strict_verify = bool(args.get("strict_verify", False))
+        strict_verify = as_flag(args.get("strict_verify"))
         raw_cwd = args.get("root") or args.get("cwd")
         active_ws = fget("_workspace_root", _workspace_root)()
         if raw_cwd and not fget("os", os).path.isabs(str(raw_cwd)) and active_ws and fget("os", os).path.isdir(fget("os", os).path.join(active_ws, str(raw_cwd))):
@@ -534,7 +572,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     "apply_edits",
                     err or "unspecified project workspace cwd",
                     fix="pass `root` or `cwd` pointing to the repository root directory",
-                    example={"root": "/abs/path/to/repo", "edits": edits},
+                    example={"root": "/abs/path/to/repo", "edits": "<the same edits>"},
                 )
         if fget("is_plugin_or_system_dir", is_plugin_or_system_dir)(cwd):
             return fget("_input_error", _input_error)(
@@ -636,7 +674,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                                 )
                             continue
                         if whunks:
-                            expanded_edits.append({"path": wt, "hunks": whunks})
+                            expanded_edits.append(_planned_edit(wt, whunks, wsrc, True))
                             ws_any = True
                     if not ws_any:
                         return fget("_input_error", _input_error)(
@@ -664,7 +702,9 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         fix="check the line numbers, or use hunks for a free-form edit",
                         example={"root": cwd, "edits": [{"path": rel_path, "op": op_norm}]},
                     )
-                expanded_edits.append({"path": rel_path, "hunks": plan_hunks})
+                expanded_edits.append(_planned_edit(
+                    rel_path, plan_hunks, source_text,
+                    op_norm == "rename" or as_flag(edit.get("allow_unread_range"))))
             edits = expanded_edits
 
         # Deterministic recovery for a repeated hunk target: if the session just
@@ -718,16 +758,24 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             strict_verify=strict_verify,
             cwd=cwd,
             read_coverage=fget("_slice_coverage", _slice_coverage),
-            allow_unread_range=bool(args.get("allow_unread_range", False)),
+            allow_unread_range=as_flag(args.get("allow_unread_range")),
         )
         if not dry_run:
-            if verify != "off" and res.get("applied_files"):
+            if not verify_off and res.get("applied_files"):
                 try:
                     from tokensafe.edit_autofix import run_safe_autofix
                     _af_paths = [str(i.get("path") or "") for i in (res.get("applied_files") or []) if i.get("path")]
                     _af_abs = [p if os.path.isabs(p) else os.path.join(cwd or "", p) for p in _af_paths]
                     if _af_abs:
                         res["autofix"] = run_safe_autofix(_af_abs, cwd=cwd or "")
+                        for _info, _abs in zip(
+                                [i for i in res["applied_files"] if i.get("path")], _af_abs):
+                            if _abs in res["autofix"]["fixed"]:
+                                # The formatter rewrote the file after the edit: the
+                                # reported version must be the one on disk.
+                                with open(_abs, "rb") as _fh:
+                                    _info["version"] = hashlib.sha256(_fh.read()).hexdigest()
+                                _info["autofixed"] = True
                 except Exception as _ts_exc:
                     _ts_record_swallowed("mcp.edit_tools", _ts_exc)
             # A write invalidates the windows it touched; the conservative
@@ -751,7 +799,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 _path = str(_info.get("path") or "")
                 if _path:
                     _abs_path = fget("os", os).path.join(cwd, _path)
-                    _af_touched = bool(res.get("autofix") and os.path.basename(_abs_path) in (res["autofix"].get("fixed") or ()))
+                    _af_touched = bool(_info.get("autofixed"))
                     fget("_invalidate_read_windows", _invalidate_read_windows)(_abs_path, [] if _af_touched else _ranges)
                     # Our own write is the newest "seen" state: without this the
                     # next native Edit on the same file asks "changed on disk"
@@ -774,18 +822,12 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         if _st.st_size <= 128 * 1024:
                             with open(_abs_path, "r", encoding="utf-8", errors="replace") as _fh:
                                 _new_text = _fh.read()
-                            import hashlib as _hl
-                            _post_sha = (
-                                _hl.sha256(_new_text.encode("utf-8", errors="replace")).hexdigest()[:12]
-                                if _af_touched
-                                else str(_info.get("version") or "")
-                            )
                             _store_baseline(
                                 fget("_delivered_session_id", _delivered_session_id)(),
                                 _abs_path,
                                 _new_text,
                                 mtime_ns=_st.st_mtime_ns,
-                                sha256=_post_sha,
+                                sha256=str(_info.get("version") or ""),
                                 tracker=fget("_get_safe_tracker", _get_safe_tracker)(),
                             )
                     except Exception as _ts_exc:
@@ -802,7 +844,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 "apply_edits",
                 str(res.get("error") or "verify command blocked"),
                 fix="pass a safe project test command in `verify` or set verify='off'",
-                example={"root": cwd, "edits": edits, "verify": "off"},
+                example={"root": cwd, "edits": "<the same edits>", "verify": "off"},
             )
         if verify_default_off and not dry_run and res.get("edits_applied") and not res.get("verify"):
             # Omitting verify used to produce no verdict at all: the 2026-12-08
@@ -841,8 +883,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         pass
                 # Self-healing window registration: if the miss included a numbered
                 # context window, allow an immediate targetless retry on those lines.
-                _m_win = _ctx_win_re.search(error)
-                if _m_win and _f_rel:
+                for _m_win in (_ctx_win_re.finditer(error) if _f_rel else ()):
                     try:
                         _lo, _hi = int(_m_win.group(1)), int(_m_win.group(2))
                         _f_abs = os.path.realpath(_f_rel if os.path.isabs(_f_rel) else os.path.join(cwd, _f_rel))
@@ -863,9 +904,9 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             # The edit landed; only the verdict is red. "Batch edits failed (0 error(s))"
             # sent agents into re-applying an edit that was already on disk.
             lines.append(
-                f"✔ Applied {res.get('applied_count', 0)} file(s); ✖ inline verify failed — edits kept "
-                f"(strict_verify={'true' if strict_verify else 'false'}; "
-                "strict_verify=true rolls back on a red verify)."
+                f"✔ Applied {res.get('applied_count', 0)} file(s); ✖ inline verify "
+                f"{'timed out' if res['verify'].get('timed_out') else 'failed'} — edits kept "
+                "(strict_verify=true rolls back on a red verify)."
             )
         elif verify_red and not edit_errors and res.get("rolled_back"):
             lines.append("✖ Inline verify failed — edits rolled back (strict_verify).")
@@ -874,8 +915,13 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
             if top_err and not edit_errors:
                 lines.append(f"✖ Batch edits failed: {top_err}")
             else:
-                lines.append(f"✖ Batch edits failed ({edit_errors} error(s)).")
-                if top_err:
+                # The reasons follow once per file below: repeating the summary that
+                # lists them too doubled every failure message.
+                lines.append(
+                    f"✖ Batch edits failed ({edit_errors} error(s))."
+                    + (" 0 files modified." if not res.get("applied_files") else "")
+                )
+                if top_err and "0 files modified" not in top_err:
                     lines.append(f"  {top_err}")
                 for f in res.get("failed_files", []):
                     lines.append(f"  - `{f.get('path')}`: {f.get('error')}")
@@ -891,6 +937,9 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 if _ver:
                     label = f"{label}, ver={_ver}"
                 lines.append(f"  - `{f.get('path')}` ({label})")
+                if f.get("autofixed"):
+                    lines.append("  ↳ then reformatted by gofmt" if str(f.get("path")).endswith(".go")
+                                 else "  ↳ then ruff sorted its imports and removed unused ones")
                 for entry in f.get("relocated") or []:
                     # A unique target outside the declared range is applied, but the
                     # move is stated: the edit landed where the agent did not point.
@@ -899,67 +948,50 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                         f"{entry.get('actual_line')} (declared "
                         f"{entry.get('declared_start')}..{entry.get('declared_end')}); applied there."
                     )
-                for entry in f.get("range_hunks") or []:
+                _ranges_done = f.get("range_hunks") or []
+                if _ranges_done:
                     # A range hunk carries no target, so nothing else would say
                     # what it replaced: name the lines (v5.8.x).
-                    lines.append(
-                        f"  ↳ hunk #{entry.get('hunk')}: replaced lines "
-                        f"{entry.get('start_line')}-{entry.get('end_line')} without a target."
-                    )
+                    _shown = ", ".join(
+                        f"#{e.get('hunk')} {e.get('start_line')}"
+                        + (f"-{e.get('end_line')}" if e.get("end_line") != e.get("start_line") else "")
+                        for e in _ranges_done[:12])
+                    _rest = f" (+{len(_ranges_done) - 12} more)" if len(_ranges_done) > 12 else ""
+                    lines.append(f"  ↳ replaced by line range: {_shown}{_rest}")
+                # A passed or skipped syntax check changes nothing for the caller.
                 _syntax = f.get("syntax") if isinstance(f, dict) else None
-                if isinstance(_syntax, dict) and _syntax.get("status"):
-                    # Parsed before the write even when verify='off': a green
-                    # test run cannot undo a file that no longer parses.
-                    lines.append(
-                        f"  ↳ syntax: {_syntax.get('status')} "
-                        f"({_syntax.get('tool') or 'none'})"
-                    )
-                    if _syntax.get("warning"):
-                        lines.append(f"  ↳ syntax warning: {_syntax['warning']}")
+                if isinstance(_syntax, dict) and _syntax.get("warning"):
+                    lines.append(f"  ↳ syntax warning: {_syntax['warning']}")
         for note in scope_notes:
             lines.append(f"  ↳ {note}")
         for warning in res.get("warnings") or []:
             if isinstance(warning, dict) and warning.get("message"):
+                if warning.get("code") == "STRING_REPLACEMENT" and (
+                        multiline_fields or not _first_time("string_replacement", cwd)):
+                    continue  # said once; the multi-line hint below covers the rest
                 label = f"{warning.get('path')}: " if warning.get("path") else ""
                 lines.append(f"  ↳ {label}{warning['message']}")
         if foreign_note:
             lines.append(foreign_note)
 
-        # Explicitly disabled verification on a multi-file/multi-hunk batch:
-        # name the project command the caller chose not to run, once.
-        verify_advisory = None
+        # Explicitly disabled verification: name the project command the caller
+        # chose not to run, once per session and root.
         verify_command = None
         verify_source = None
-        if verify_off and not dry_run and applied_files:
+        if verify_off and not dry_run and applied_files and _first_time("verify_off", cwd):
             try:
                 import shlex as _shlex
-                from tokensafe.batch_editor import resolve_auto_verify
-                _files = [str(f.get("path") or "") for f in applied_files if f.get("path")]
-                _argv, _note, _source = resolve_auto_verify(cwd, _files, with_source=True)
+                from tokensafe.project_commands import resolve_for_files
+                _resolved = resolve_for_files(cwd, "test", files=[str(f.get("path") or "") for f in applied_files])[0]
+                _argv, verify_source = _resolved.argv, _resolved.source
             except Exception:
-                _argv, _note, _source = None, "", "none"
+                _argv = None
             if _argv:
                 verify_command = _shlex.join(_argv)
-                verify_source = _source
-                _display_argv = _argv
-                _extra = ""
-                if len(_argv) > 10:
-                    _pytest_head = [a for a in _argv[:4] if not a.endswith(".py")]
-                    if "pytest" in _argv[:4] and _pytest_head:
-                        _display_argv = _pytest_head
-                        _extra = f" (+{len(_argv) - len(_pytest_head)} mapped tests)"
-                    else:
-                        _display_argv = _argv[:8]
-                        _extra = f" (+{len(_argv) - 8} more)"
-                verify_advisory = (
-                    f"  ↳ verification skipped (verify='off'); project test command: "
-                    f"{_shlex.join(_display_argv)}{_extra} [{_source}]"
-                )
+                _display = _shlex.join(_argv[:8]) + (f" (+{len(_argv) - 8} more)" if len(_argv) > 8 else "")
+                lines.append(f"  ↳ verification skipped (verify='off'); project test command: {_display} [{verify_source}]")
             else:
-                verify_advisory = (
-                    "  ↳ verification skipped (verify='off'); no project test command declared"
-                )
-            lines.append(verify_advisory)
+                lines.append("  ↳ verification skipped (verify='off'); no project test command declared")
 
         if "verify" in res:
             v = res["verify"]
@@ -978,6 +1010,8 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                 )
             else:
                 status_sym = '✔ PASS (fresh, no re-run needed)' if v.get('passed') else '✖ FAIL'
+                if v.get("timed_out"):
+                    status_sym = '✖ TIMED OUT, no verdict'
                 if v.get('reused'):
                     status_sym = '✔ PASS (reused)'
                 lines.append(f"\nInline Verify ({v.get('command')}{origin_note}): {status_sym} (exit {v.get('exit_code')}, {v.get('duration_seconds', 0)}s)")
@@ -1007,7 +1041,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     )
                 except Exception as _ts_exc:
                     _ts_record_swallowed('mcp.edit_tools', _ts_exc)
-            if verify_implicit:
+            if verify_implicit and _first_time("verify_default", cwd):
                 lines.append("  ↳ verify ran by default (verify='auto'); pass verify='off' to skip it")
             if v.get("output"):
                 out_txt = str(v["output"])
@@ -1022,7 +1056,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     if _was_cut:
                         out_txt = f"{_compacted}\n... [compacted from {len(out_txt)} chars]{note_h}"
                 lines.append("```text\n" + out_txt + "\n```")
-            elif v.get("error"):
+            if v.get("error") and not v.get("timed_out"):
                 lines.append(f"Error: {v['error']}")
 
         # Deterministic OUMV routing (skip CSS/docs/config/i18n) + static blast
@@ -1072,8 +1106,11 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                     oumv_supported = False
         # Auto-live OUMV verify on behavioral edits (respects auto|attach|off & Solo+ policy).
         # guest/free edits never fail — live verify degrades cleanly to static with a notice.
+        # It runs on what is left of this call: a report lost to the deadline costs
+        # more than a live verdict the caller can ask for itself.
+        _left = remaining()
         if (res.get("edits_applied") and applied_files and not dry_run and not verify_off
-                and oumv_route == "live_eligible"):
+                and oumv_route == "live_eligible" and (_left is None or _left > 30.0)):
             try:
                 from tokensafe import dev_supervisor, oumv_policy
                 from tokensafe.oumv_gateway import OUMVGateway
@@ -1174,11 +1211,16 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
                             f"run oumv(action='verify', target='{first.get('rel_path') or ''}') once ready"
                         )
             except Exception as _exc:
-                try:
-                    from tokensafe.error_telemetry import record_swallowed
-                    record_swallowed("edit_tools.auto_live_verify", _exc)
-                except Exception as _ts_exc:
-                    _ts_record_swallowed('mcp.edit_tools', _ts_exc)
+                if getattr(_exc, "code", None) == -32008:
+                    # The dev server runs but no browser tab has the app open.
+                    if _first_time("no_browser_tab", cwd):
+                        lines.append("  ↳ OUMV Verify (live): not run, no browser tab has the app open")
+                else:
+                    try:
+                        from tokensafe.error_telemetry import record_swallowed
+                        record_swallowed("edit_tools.auto_live_verify", _exc)
+                    except Exception as _ts_exc:
+                        _ts_record_swallowed('mcp.edit_tools', _ts_exc)
         try:
             if res.get("edits_applied") and applied_files:
                 warm = fget("GraphEngine", GraphEngine).get_cached(cwd)
@@ -1261,7 +1303,7 @@ def handle_apply_edits(name: str, args: dict, tracker: Any, quota: dict, is_quot
         # parsed this time, but the next one may not. The host rejects an
         # unparseable call before TokenSafe sees it, so the only durable fix
         # is the caller emitting arrays (or a target-less range hunk).
-        if multiline_fields:
+        if multiline_fields and _first_time("multiline", cwd):
             lines.append(
                 f"\n↳ hint: {multiline_fields} hunk field(s) carried raw multi-line strings; "
                 "prefer arrays of lines (with target or start_line+end_line; keep each hunk small) "
@@ -1483,7 +1525,7 @@ def handle_edit_file_variants(name: str, args: dict, tracker: Any, quota: dict, 
     # context: a line it never read is still refused unless it asks with
     # allow_unread_range (the flag is copied through from `args` below).
     synthetic = {
-        "edits": [{"path": rel_path, "hunks": hunks}],
+        "edits": [_planned_edit(rel_path, hunks, source_text, name == "rename_symbol")],
         "root": cwd,
     }
     for key in ("verify", "verify_timeout_sec", "strict_verify", "dry_run", "allow_unread_range"):

@@ -374,6 +374,13 @@ class VersionChecker:
             return payload
 
         try:
+            from tokensafe.license_manager import LicenseManager as _Licenses
+            if _Licenses.renew_if_due(timeout=timeout):
+                license_key = _Licenses.get_active_license_key()
+        except Exception as _ts_exc:
+            _ts_record_swallowed('version_checker', _ts_exc)
+
+        try:
             import platform as _plat
             plat_str = f"{_plat.system().lower()}-{_plat.machine().lower()}"
             # The license is a credential: it travels in the Authorization

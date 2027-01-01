@@ -5,6 +5,11 @@ local wall-clock value differs from UTC by two hours and a regression cannot
 pass by accident on a UTC machine.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import os
 import subprocess
 import sys

@@ -6,6 +6,11 @@ Covers the v2.4.2-era coupling fixes:
 - HistoryCompactor.measure_transcript lightweight probe
 - claude_code_hook folds history automatically (parity with Antigravity)
 """
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import unittest
 import os
 import json

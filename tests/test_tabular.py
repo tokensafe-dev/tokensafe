@@ -57,6 +57,10 @@ class TestTabularReducer(unittest.TestCase):
         self.assertIn("`orders`: 50 rows folded", reduced)
         self.assertIn("[TokenSafe folded: #", reduced)
 
+    def test_reduce_har_ignores_json_that_is_not_an_archive(self):
+        for raw in ("[1, 2]", "null", '"x"', '{"log": []}'):
+            self.assertEqual(TabularReducer.reduce_har(raw), (raw, False))
+
     def test_reduce_har(self):
         har_data = {
             "log": {

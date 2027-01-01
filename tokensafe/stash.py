@@ -20,6 +20,7 @@ import threading
 from typing import Tuple, Optional, Dict, Any
 
 from tokensafe.paths import resolve_data_dir
+from tokensafe.repo_layout import split_lines
 
 STASH_DIRNAME = "stash"
 MAX_STASH_CHARS = 5 * 1024 * 1024  # Cap single artifact at 5 MB
@@ -175,7 +176,7 @@ def retrieve_block_page(
     content = retrieve_block(hash_or_marker)
     if content is None:
         return None, 0, 0
-    lines = content.splitlines()
+    lines = split_lines(content)
     total_lines = len(lines)
     total_chars = len(content)
 

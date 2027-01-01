@@ -29,13 +29,14 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from tokensafe.atomic_io import write_text_atomic
 from tokensafe.tokenizer import count_tokens
 
 # Deterministic marker used both for idempotence detection and as the model-
 # visible anchor header. No timestamps, no hit counters (KV-cache stability).
 FOLD_MARKER = "[TokenSafe Ledger:"
 ARCHIVE_DIRNAME = "tool_ledger"
-MAX_ARCHIVE_CHARS = 256 * 1024  # refuse to archive oversized artifacts
+MAX_ARCHIVE_CHARS = 5 * 1024 * 1024  # a larger result is not archived, and so not folded
 HEAD_LINES = 12
 TAIL_LINES = 12
 
@@ -72,8 +73,10 @@ def _archive_result(text: str, sha: str) -> Optional[str]:
         os.makedirs(archive_dir, exist_ok=True)
         path = os.path.join(archive_dir, f"{sha[:16]}.json")
         if not os.path.exists(path):
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump({"sha256": sha, "chars": len(text), "content": text}, f, ensure_ascii=False)
+            write_text_atomic(
+                path, json.dumps({"sha256": sha, "chars": len(text), "content": text}, ensure_ascii=False),
+                fsync=False,
+            )
         return path
     except Exception:
         return None
@@ -319,11 +322,19 @@ def _compact_command_result(text: str) -> Optional[str]:
         from tokensafe.command_sanitizer import CommandSanitizer
         compacted = CommandSanitizer.compact_test_output(text, 0)
         if compacted is not text and len(compacted) < len(text) * 0.6:
-            return compacted + "\n[... full output archived]"
+            return _keep_failing_names(compacted, text) + "\n[... full output archived]"
     except Exception as _ts_exc:
         _ts_record_swallowed('result_ledger', _ts_exc)
     folded = _head_tail(text)
-    return folded if folded != text else None
+    return _keep_failing_names(folded, text) if folded != text else None
+
+
+def _keep_failing_names(compacted: str, text: str) -> str:
+    """A failing test named only in the omitted middle stays named."""
+    from tokensafe import test_failure_compactor
+
+    keep = getattr(test_failure_compactor, "keep_failing_names", None)
+    return keep(compacted, text) if keep else compacted
 
 
 def _compact_generic_result(text: str) -> Optional[str]:
@@ -635,7 +646,10 @@ def fold_tool_results(
 
     for _, msg, tool_name, tool_args, text, orig_tokens, new_tokens, compacted in pending:
         sha = _content_hash(text)
-        anchor = _fold_anchor(tool_name, _args_preview(tool_args, tool_name), orig_tokens, new_tokens, sha, _archive_result(text, sha))
+        archived = _archive_result(text, sha)
+        if archived is None:
+            continue  # nothing to restore it from
+        anchor = _fold_anchor(tool_name, _args_preview(tool_args, tool_name), orig_tokens, new_tokens, sha, archived)
         final_text = f"{anchor}\n\n{compacted}" if not compacted.startswith(FOLD_MARKER) else compacted
         _set_result_text(msg, final_text)
         stats["folded"] += 1
@@ -918,7 +932,10 @@ def collapse_superseded_reads(
     if not messages or not _env_flag("TOKENSAFE_SUPERSEDED_READ_COLLAPSE", "1"):
         return messages, stats
     call_map: Dict[str, Tuple[str, Dict[str, Any]]] = {}
-    last_touch_by_path: Dict[str, int] = {}
+    last_edit_by_path: Dict[str, int] = {}
+    # What part of the file a read asked for. A later read of other lines, or a
+    # short "unchanged" answer, does not replace the text an earlier one brought.
+    read_scopes: Dict[int, str] = {}
     read_events: List[Tuple[int, str, str, str]] = []  # (idx, norm_path, display_path, raw_text)
     read_set = _READ_TOOLS | {"smart_read_file", "read_file", "view_file", "Read"}
     for idx, msg in enumerate(messages):
@@ -939,13 +956,16 @@ def collapse_superseded_reads(
             p = _arg_value(targs, _PATH_KEYS)
             np = _norm_superseded_path(p)
             if np and "search" not in tname:
-                last_touch_by_path[np] = idx
+                read_scopes[idx] = json.dumps(
+                    {k: v for k, v in targs.items() if k not in _PATH_KEYS and v not in (None, "", False)},
+                    sort_keys=True, default=str,
+                ).replace("{}", "")
                 read_events.append((idx, np, p, raw_text))
         else:
             is_err = bool(msg.get("_tokensafe_is_error")) or raw_text.lstrip().startswith(("Error:", "✖", "Failed"))
             if not is_err:
                 for np in _edited_paths_from_args(tname, targs):
-                    last_touch_by_path[np] = idx
+                    last_edit_by_path[np] = idx
 
     protected_from = max(0, len(messages) - max(0, int(keep_recent)))
     for idx, np, display_path, raw_text in read_events:
@@ -953,8 +973,16 @@ def collapse_superseded_reads(
             continue
         if frozen_from is not None and idx < frozen_from:
             continue
-        latest = last_touch_by_path.get(np, -1)
-        if latest <= idx:
+        if any(
+            later > idx and path == np and len(text) * 2 >= len(raw_text)
+            and (not scope or scope == read_scopes[idx])
+            for later, path, _shown, text in read_events
+            for scope in (read_scopes[later],)
+        ):
+            newer = "newer version"
+        elif last_edit_by_path.get(np, -1) > idx:
+            newer = "file edited"
+        else:
             continue
         if not raw_text or f"{FOLD_MARKER} superseded read" in raw_text:
             continue
@@ -962,10 +990,12 @@ def collapse_superseded_reads(
         if orig_tok < min_tokens:
             continue
         sha = _content_hash(raw_text)
-        _archive_result(raw_text, sha)
+        if _archive_result(raw_text, sha) is None:
+            continue
         stub = (
             f"{FOLD_MARKER} superseded read of {display_path} (~{orig_tok} tok) — "
-            f"newer version at message #{latest}; sha={sha[:8]}]"
+            f"{newer} later in this conversation; this copy: "
+            f"run_helper(action=\"expand\", hash=\"{sha[:8]}\")]"
         )
         new_tok = count_tokens(stub)
         if new_tok >= orig_tok:

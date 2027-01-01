@@ -8,7 +8,7 @@ import re
 import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
-from tokensafe.inject.common import (_backup_path, _delete_manifest, _sha256_file, _write_manifest)
+from tokensafe.inject.common import (_backup_path, _delete_manifest, _sha256_file, _write_manifest, _write_source)
 from tokensafe.inject.sidecars import (ensure_middleware)
 
 _SPRING_FILTER_CLASS = "OumvSandboxFilter"
@@ -426,8 +426,7 @@ def _apply_php_middleware(
             backup = _backup_path(workspace, bootstrap)
             os.makedirs(os.path.dirname(backup), exist_ok=True)
             shutil.copy2(bootstrap, backup)
-            with open(bootstrap, "w", encoding="utf-8", newline="") as handle:
-                handle.write(patched)
+            _write_source(bootstrap, patched)
             registration = {
                 "status": "registered",
                 "path": bootstrap_rel,

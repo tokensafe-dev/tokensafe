@@ -50,6 +50,115 @@ class TestCliLogin(unittest.TestCase):
             saved_tok = LicenseManager.get_device_token()
             self.assertEqual(saved_tok, "ts_dev_1234567890abcdef")
 
+    def _offer(self, key):
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = json.dumps({"success": True, "license_key": key}).encode()
+        response.__enter__.return_value = response
+        return mock.patch("urllib.request.urlopen", return_value=response)
+
+    def test_a_renewal_never_replaces_a_paid_license_with_a_free_one(self):
+        paid = LicenseManager.generate_license("solo", "u@example.com", duration_days=3)
+        LicenseManager.save_license(paid, device_token="ts_dev_mock_token")
+        free = LicenseManager.generate_license("free", "u@example.com", duration_days=30)
+        with self._offer(free):
+            self.assertFalse(LicenseManager.renew_if_due())
+        self.assertEqual(LicenseManager.get_active_license_key(), paid)
+        longer = LicenseManager.generate_license("solo", "u@example.com", duration_days=30)
+        with self._offer(longer):
+            self.assertTrue(LicenseManager.renew_if_due())
+        self.assertEqual(LicenseManager.get_active_license_key(), longer)
+
+    def _expired_since(self, days, tier="solo", trial=False):
+        key = LicenseManager.generate_license(tier, "u@example.com", duration_days=-days, is_trial=trial)
+        with open(LicenseManager._candidate_license_files()[0], "w", encoding="utf-8") as fh:
+            json.dump({"license_key": key, "device_token": "ts_dev_mock_token", "saved_at": 1}, fh)
+        return key
+
+    def test_a_paid_license_that_expired_offline_works_three_more_days(self):
+        key = self._expired_since(2)
+        tier, payload = LicenseManager.get_active_license()
+        self.assertEqual(tier, "solo")
+        self.assertIn("stay on until", LicenseManager.license_notices()[0])
+        self.assertFalse(LicenseManager.validate_license(key)[0])
+        self.assertEqual(LicenseManager.get_active_license_key(), "")
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            self.assertFalse(LicenseManager.renew_if_due())
+        self.assertEqual(LicenseManager.get_active_license()[0], "solo")
+        self._expired_since(4)
+        self.assertEqual(LicenseManager.get_active_license()[0], "guest")
+
+    def test_no_grace_for_trials_free_or_revoked_licenses(self):
+        for tier, trial in (("solo", True), ("free", False)):
+            self._expired_since(1, tier, trial)
+            self.assertEqual(LicenseManager.get_active_license()[0], "guest")
+        self._expired_since(1)
+        with mock.patch("tokensafe.revocation_feed.RevocationFeed.is_revoked", return_value=True):
+            self.assertEqual(LicenseManager.get_active_license()[0], "guest")
+
+    def test_the_server_ends_the_grace_period(self):
+        for tier in ("free", "solo"):  # a cancelled and a renewed subscription
+            self._expired_since(1)
+            offer = LicenseManager.generate_license(tier, "u@example.com", duration_days=30)
+            with self._offer(offer):
+                self.assertTrue(LicenseManager.renew_if_due())
+            self.assertEqual(LicenseManager.get_active_license()[0], tier)
+            self.assertEqual(LicenseManager.license_notices(), [])
+
+    def test_the_version_check_renews_when_telemetry_is_off(self):
+        from tokensafe.version_checker import VersionChecker
+        paid = LicenseManager.generate_license("solo", "u@example.com", duration_days=3)
+        LicenseManager.save_license(paid, device_token="ts_dev_mock_token")
+        with mock.patch.object(LicenseManager, "refresh_device_license", return_value=(False, "offline")) as renew, \
+             mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            VersionChecker.check_version(force_fetch=True)
+        renew.assert_called_once()
+        self.assertEqual(LicenseManager.get_active_license()[0], "solo")
+
+    def _status(self):
+        import contextlib
+        import io
+        from tokensafe.cli import main as cli_main
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli_main(["status"])
+        return out.getvalue()
+
+    def test_a_bad_env_key_does_not_hide_the_saved_license(self):
+        saved = LicenseManager.generate_license("solo", "u@example.com", duration_days=30)
+        LicenseManager.save_license(saved)
+        expired = LicenseManager.generate_license("team", "u@example.com", duration_days=-1)
+        for bad in (expired, "TS2.junk.junk", "nonsense"):
+            with mock.patch.dict(os.environ, {"TOKENSAFE_LICENSE_KEY": bad}):
+                self.assertEqual(LicenseManager.get_active_license()[0], "solo")
+                self.assertEqual(LicenseManager.get_active_license_key(), saved)
+                self.assertEqual(self._status().count("TOKENSAFE_LICENSE_KEY is ignored"), 1)
+
+    def test_a_valid_env_key_still_wins_and_is_not_renewed(self):
+        LicenseManager.save_license(
+            LicenseManager.generate_license("solo", "u@example.com", duration_days=3), device_token="ts_dev_mock_token")
+        override = LicenseManager.generate_license("team", "u@example.com", duration_days=3)
+        with mock.patch.dict(os.environ, {"TOKENSAFE_LICENSE_KEY": override}), \
+             mock.patch("urllib.request.urlopen") as network:
+            self.assertEqual(LicenseManager.get_active_license()[0], "team")
+            self.assertEqual(LicenseManager.license_notices(), [])
+            self.assertFalse(LicenseManager.renew_if_due())
+            network.assert_not_called()
+
+    def test_missing_cryptography_is_named_and_nothing_is_accepted(self):
+        self.assertEqual(LicenseManager.license_notices(), [])
+        LicenseManager.save_license(
+            LicenseManager.generate_license("solo", "u@example.com", duration_days=30), device_token="ts_dev_mock_token")
+        LicenseManager._VALIDATION_CACHE.clear()
+        blocked = {"cryptography.hazmat.primitives.asymmetric": None}
+        with mock.patch.dict(sys.modules, blocked), mock.patch("urllib.request.urlopen") as network:
+            self.assertEqual(LicenseManager.get_active_license()[0], "guest")
+            self.assertFalse(LicenseManager.renew_if_due())
+            network.assert_not_called()
+            text = self._status()
+        self.assertIn("'cryptography' is missing", text)
+        self.assertIn("-m pip install", text)
+
     def test_refresh_device_license_success(self):
         lic_file = os.path.join(self.test_dir, "license.json")
         with mock.patch("tokensafe.license_manager.LicenseManager._candidate_license_files", return_value=[lic_file]):

@@ -34,8 +34,9 @@ class TestEpochGovernor(unittest.TestCase):
         try:
             # 1M window: 70% = 700k, but the 200k cost ceiling wins.
             self.assertEqual(ContextGovernor.resolve_epoch_limit("gemini-3.8-flash"), 200_000)
-            self.assertEqual(ContextGovernor.resolve_epoch_limit("claude-opus-4.6"), 140_000)
-            self.assertEqual(ContextGovernor.resolve_epoch_limit("gpt-5"), 89_600)
+            self.assertEqual(ContextGovernor.resolve_epoch_limit("claude-opus-4.6"), 200_000)
+            self.assertEqual(ContextGovernor.resolve_epoch_limit("gpt-4o"), 89_600)
+            self.assertEqual(ContextGovernor.resolve_epoch_limit("gpt-5.5"), 180_880)
             self.assertEqual(ContextGovernor.resolve_epoch_limit(""), 140_000)
         finally:
             if old is not None:
@@ -147,9 +148,12 @@ class TestEpochGovernor(unittest.TestCase):
         # System prefix bytes identical across turns (KV-cache preserved);
         # Anthropic translation moved role=system to the top-level `system` field.
         self.assertEqual(p1["system"], p2["system"])
-        self.assertEqual(p1["messages"][0], p2["messages"][0])
-        # Rolling breakpoint placed on penultimate turn in p2 (assistant, now messages[1])
-        self.assertEqual(p2["messages"][1]["content"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(p1["messages"][0]["content"], "Turn 1")
+        # Same text again, now with the breakpoint at the end of the previous request.
+        self.assertEqual(p2["messages"][0]["content"], [
+            {"type": "text", "text": "Turn 1", "cache_control": {"type": "ephemeral"}}])
+        # Rolling breakpoint placed on the newest message
+        self.assertEqual(p2["messages"][-1]["content"][0]["cache_control"], {"type": "ephemeral"})
 
     def test_epoch_short_history_edge_case_and_openai_proxy_route(self):
         from tokensafe.proxy import TokenSafeProxyHandler

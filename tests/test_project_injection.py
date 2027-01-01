@@ -5,6 +5,11 @@ Regression: `tokensafe install --all` from the tokensafe repo root rewrote
 the repo's own TRACKED .cursor/mcp.json with the machine-specific PYTHON_BIN
 venv path and dropped a .backup file on every run (shipped as dirt in the
 working tree before v4.3.1). Missing entries are still injected fresh."""
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import json
 import os
 import shutil

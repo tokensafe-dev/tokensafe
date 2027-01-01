@@ -38,6 +38,20 @@ class TestPricing(unittest.TestCase):
         self.assertEqual(pricing.price_for("claude-opus-4-1")["output"], 75.0)
         self.assertEqual(pricing.price_for("claude-haiku-4-5")["output"], 5.0)
 
+    def test_opus_versions_are_not_billed_alike(self):
+        for model, rates in (("claude-opus-4-1-20250805", (15.0, 1.50, 18.75, 75.0)),
+                             ("claude-opus-4-8", (5.0, 0.50, 6.25, 25.0)),
+                             ("claude-opus-5-6", (4.0, 0.20, 5.0, 20.0)),
+                             ("claude-sonnet-5-6[1m]", (2.0, 0.10, 2.5, 10.0)),
+                             ("claude-fable-5-2", (8.0, 0.20, 10.0, 40.0))):
+            got = pricing.price_for(model)
+            self.assertEqual(
+                tuple(got[k] for k in ("input_miss", "input_hit", "input_write", "output")), rates, model)
+
+    def test_a_family_rate_from_the_user_covers_its_versions(self):
+        self._write_config({"models": {"claude-opus": {"input_miss": 1.0, "output": 2.0}}})
+        self.assertEqual(pricing.price_for("claude-opus-5-6")["output"], 2.0)
+
     def test_unknown_model_is_unpriced_not_zero(self):
         cost = pricing.usd("acme-1", 1_000_000, 0, 0, 0)
         self.assertFalse(cost["priced"])

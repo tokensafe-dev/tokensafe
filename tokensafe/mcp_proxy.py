@@ -269,7 +269,8 @@ def _remember_call(msg: Any) -> None:
 
 
 def _take_call(msg: Any) -> Tuple[str, Dict[str, Any]]:
-    if not isinstance(msg, dict):
+    # A request of the server's own numbers its ids apart from the client's.
+    if not isinstance(msg, dict) or "method" in msg:
         return "", {}
     with _CALL_META_LOCK:
         return _CALL_META.pop(msg.get("id"), ("", {}))

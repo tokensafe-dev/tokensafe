@@ -592,7 +592,7 @@ class _OUMVRpcMixin(_OUMVMixinBase):
         packet["errors"] = packet["errors"][:5]
         # Bound packet size strictly
         while count_tokens(json.dumps(packet, ensure_ascii=False)) > max_tokens:
-            if packet["causality"] is not None:
+            if packet["causality"] not in (None, {"truncated": True}):
                 packet["causality"] = {"truncated": True}
             elif len(packet["errors"]) > 2:
                 packet["errors"].pop()

@@ -376,14 +376,8 @@ class TelemetrySync:
         # Silent license renewal: if device has a device_token and license expires in < 7 days (or expired), refresh
         if allow_renewal:
             try:
-                dev_tok = LicenseManager.get_device_token()
-                if dev_tok:
-                    _, active_lic = LicenseManager.get_active_license()
-                    exp_ts = int(active_lic.get("expires_at") or 0)
-                    if not active_key or (exp_ts and (exp_ts - time.time()) < 7 * 86400):
-                        refreshed, _ = LicenseManager.refresh_device_license()
-                        if refreshed:
-                            active_key = LicenseManager.get_active_license_key()
+                if LicenseManager.renew_if_due():
+                    active_key = LicenseManager.get_active_license_key()
             except Exception as _ts_exc:
                 _ts_record_swallowed('telemetry_sync', _ts_exc)
 

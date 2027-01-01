@@ -27,7 +27,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from tokensafe.paths import resolve_data_dir
-from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS
+from tokensafe.repo_layout import DEFAULT_IGNORED_DIRS, split_lines
 
 #: Bumped only when the physical layout below changes incompatibly.
 #: v2: ``code_line_spans`` maps each file to the rowid range of its
@@ -297,6 +297,85 @@ def insert_line_rows(
     )
 
 
+#: A checkpointed -wal keeps its high-water size on disk until someone truncates
+#: it: one bulk re-index left a 115 MB -wal next to an idle index.
+WAL_SIZE_LIMIT_BYTES = 4 * 1024 * 1024
+#: Free pages worth a VACUUM: both a real amount and a real share of the file.
+_COMPACT_MIN_FREE_BYTES = 16 * 1024 * 1024
+_COMPACT_MIN_FREE_SHARE = 0.25
+
+
+def _index_usage(path: str) -> Tuple[float, int]:
+    """(last write, bytes on disk) of one index, its -wal included.
+
+    In WAL mode a busy index can keep an old mtime on the main file while every
+    recent write sits in the -wal, so the main file alone looks abandoned.
+    """
+    st = os.stat(path)
+    mtime, size = st.st_mtime, st.st_size
+    try:
+        wal = os.stat(path + "-wal")
+        mtime, size = max(mtime, wal.st_mtime), size + wal.st_size
+    except OSError:
+        pass
+    return mtime, size
+
+
+def _index_is_orphan(path: str) -> bool:
+    """True when the index can never be read again: no root, or a deleted one.
+
+    A root whose parent directory is missing too may just be an unmounted
+    volume; that index is left to the ordinary age limit.
+    """
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.2)
+        try:
+            row = con.execute("SELECT val FROM graph_meta WHERE key = 'root_dir'").fetchone()
+            if row is None or not row[0]:
+                # Text-only indexes record no root; only an empty one is junk.
+                return con.execute("SELECT 1 FROM file_meta LIMIT 1").fetchone() is None
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+    root = str(row[0])
+    return not os.path.exists(root) and os.path.isdir(os.path.dirname(root))
+
+
+def _unlink_idle_db(path: str) -> bool:
+    """Deletes an index only when no other connection has it open.
+
+    Leaving WAL mode needs an exclusive lock, so it fails while any process is
+    still attached. A file that is not a database has no users to protect.
+    """
+    try:
+        con = sqlite3.connect(path, timeout=0)
+        try:
+            con.execute("PRAGMA journal_mode = DELETE").fetchone()
+        finally:
+            con.close()
+    except sqlite3.OperationalError:
+        return False
+    except sqlite3.DatabaseError:
+        pass
+    _unlink_db(path)
+    return not os.path.exists(path)
+
+
+def _truncate_wal(path: str) -> None:
+    """Returns an oversized -wal to the filesystem; skipped while it is busy."""
+    try:
+        if os.path.getsize(path + "-wal") <= WAL_SIZE_LIMIT_BYTES:
+            return
+        con = sqlite3.connect(path, timeout=0)
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error):
+        pass
+
+
 def _unlink_db(path: str) -> None:
     for suffix in ("", "-wal", "-shm"):
         try:
@@ -321,6 +400,7 @@ class ContextIndex:
             con.execute("PRAGMA journal_mode = WAL;")
             con.execute("PRAGMA synchronous = NORMAL;")
             con.execute("PRAGMA busy_timeout = 5000;")
+            con.execute(f"PRAGMA journal_size_limit = {WAL_SIZE_LIMIT_BYTES};")
         except sqlite3.Error:
             con.close()
             raise
@@ -698,7 +778,7 @@ class ContextIndex:
                         continue
                     try:
                         with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
-                            lines = fh.read().splitlines()
+                            lines = split_lines(fh.read())
                     except OSError:
                         continue
                     self._delete_text_rows(cur, rel_path)
@@ -797,6 +877,24 @@ class ContextIndex:
             for row in rows
         ]
 
+    def file_stats(self, rel_paths: Iterable[str]) -> Dict[str, Tuple[float, int]]:
+        """(mtime, size) each file had when its symbols were indexed."""
+        out: Dict[str, Tuple[float, int]] = {}
+        try:
+            con = self._connect()
+            try:
+                for rel in rel_paths:
+                    row = con.execute(
+                        "SELECT mtime, size FROM file_stats WHERE rel_path = ?", (rel,)
+                    ).fetchone()
+                    if row:
+                        out[rel] = (float(row[0]), int(row[1]))
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return {}
+        return out
+
     # ---------------------------------------------------------- maintenance
     @staticmethod
     def _maintenance_version(con: sqlite3.Connection) -> int:
@@ -831,13 +929,25 @@ class ContextIndex:
             return False
 
     @classmethod
-    def _maintain_db(cls, db_path: str) -> Dict[str, Any]:
+    def _worth_compacting(cls, con: sqlite3.Connection) -> bool:
+        """True when deleted rows left enough free pages to pay for a VACUUM."""
+        free = int(con.execute("PRAGMA freelist_count").fetchone()[0])
+        pages = int(con.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(con.execute("PRAGMA page_size").fetchone()[0])
+        return (
+            free * page_size >= _COMPACT_MIN_FREE_BYTES
+            and free >= pages * _COMPACT_MIN_FREE_SHARE
+        )
+
+    @classmethod
+    def _maintain_db(cls, db_path: str, compact: bool = False) -> Dict[str, Any]:
         """Drops rows that new ignore rules exclude, then VACUUMs once per version.
 
         ``DELETE`` never returns pages to the filesystem, so an index whose
         corpus shrank (e.g. vendor files newly ignored) stays large until
         ``VACUUM``. A failure (busy database) leaves the marker unset so the
-        pass is retried later; the index is only a cache.
+        pass is retried later; the index is only a cache. ``compact`` also
+        VACUUMs an already maintained index that has grown large free space.
         """
         result: Dict[str, Any] = {
             "db": os.path.basename(db_path or ""),
@@ -861,7 +971,8 @@ class ContextIndex:
                 if "graph_meta" not in tables:
                     return result
                 if cls._maintenance_version(con) >= INDEX_MAINTENANCE_VERSION:
-                    return result
+                    if not (compact and cls._worth_compacting(con)):
+                        return result
                 purged = 0
                 if "file_meta" in tables and "code_lines" in tables:
                     drop = [
@@ -943,7 +1054,11 @@ class ContextIndex:
         max_age_days: float = 30.0,
         max_mb: Optional[int] = None,
     ) -> Dict[str, int]:
-        """Bounds ``data/index`` and removes migrated legacy directories."""
+        """Bounds ``data/index`` and removes migrated legacy directories.
+
+        At most hourly: indexes of deleted roots go after a day idle, others by
+        age or the size cap, and never while another process has one open.
+        """
         data_dir = resolve_data_dir()
         removed = 0
         freed = 0
@@ -973,11 +1088,11 @@ class ContextIndex:
                     continue
                 path = os.path.join(index_dir, name)
                 try:
-                    st = os.stat(path)
+                    mtime, size = _index_usage(path)
                 except OSError:
                     continue
-                entries.append((st.st_mtime, st.st_size, path))
-                total += st.st_size
+                entries.append((mtime, size, path))
+                total += size
             entries.sort(reverse=True)
             for idx, (mtime, size, path) in enumerate(entries):
                 if os.path.abspath(path) == keep_abs or (now - mtime) < 3600:
@@ -986,8 +1101,11 @@ class ContextIndex:
                 over_cap = idx >= 400
                 over_bytes = total > max_mb * 1024 * 1024
                 if not (too_old or over_cap or over_bytes):
+                    if (now - mtime) < 86400 or not _index_is_orphan(path):
+                        _truncate_wal(path)
+                        continue
+                if not _unlink_idle_db(path):
                     continue
-                _unlink_db(path)
                 total -= size
                 removed += 1
                 freed += size
@@ -998,7 +1116,7 @@ class ContextIndex:
             pass
         _prune_legacy_dirs(data_dir, keep_path, max_age_days)
         if keep_path:
-            freed += max(0, int(cls._maintain_db(keep_path).get("freed_bytes", 0)))
+            freed += max(0, int(cls._maintain_db(keep_path, compact=True).get("freed_bytes", 0)))
         return {"removed": removed, "freed_bytes": freed}
 
 

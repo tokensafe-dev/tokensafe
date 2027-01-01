@@ -6,10 +6,14 @@ across ALL providers, models, IDEs, and parallel subagents in one local ledger
 manual setup, self-calibrates empirical ceilings on real 429 / 1302 / 1308 / 1310
 rate-limit responses, and selects Gears 0..3:
 
-- Gear 0 (Cruise):          normal operation, 80k epoch ceiling
+- Gear 0 (Cruise):          normal operation, 200k epoch ceiling
 - Gear 1 (Eco):             45k epoch, aggressive offload, tighter budgets
 - Gear 2 (Endurance):       24k epoch, local-first / fast-tier default, low thinking
 - Gear 3 (Reserve Shield):  16k epoch, preserves final 10% frontier reserve until reset
+
+A plan that was only guessed from the provider name never raises the gear: the
+gears drop context and thinking, and a guess can be off by two orders of
+magnitude. Name the plan, set a budget, or let a real rate limit calibrate it.
 
 Pure Python stdlib. Fail-open everywhere. Kill switch: `TOKENSAFE_QUOTA_AUTOPILOT=0`.
 """
@@ -69,7 +73,7 @@ _PROVIDER_DEFAULT_PLAN = {
 _GEAR_POLICY: Dict[int, Dict[str, Any]] = {
     0: {
         "name": "Cruise",
-        "epoch_ceiling": 80_000,
+        "epoch_ceiling": 200_000,
         "mcp_response_budget_bytes": 24_000,
         "thinking_cap_tokens": None,
         "effort_cap": None,
@@ -186,7 +190,8 @@ def normalize_provider(provider: str = "", model: str = "") -> str:
     return p or "generic"
 
 
-def infer_plan(provider: str = "", model: str = "") -> str:
+def _plan_configured() -> str:
+    """The plan the user named (environment or config), "" when none was."""
     env_plan = os.environ.get("TOKENSAFE_QUOTA_PLAN", "").strip().lower()
     if env_plan and env_plan != "auto" and env_plan in PLAN_PRESETS:
         return env_plan
@@ -197,6 +202,13 @@ def infer_plan(provider: str = "", model: str = "") -> str:
             return cfg_plan
     except Exception as exc:
         _ts_record_swallowed("quota_autopilot", exc)
+    return ""
+
+
+def infer_plan(provider: str = "", model: str = "") -> str:
+    named = _plan_configured()
+    if named:
+        return named
     norm = normalize_provider(provider, model)
     return _PROVIDER_DEFAULT_PLAN.get(norm, "custom")
 
@@ -705,6 +717,10 @@ def _evaluate_bucket_from_state(
     b7 = float(_ov_b7 if _ov_b7 is not None else (_cal_b7 if _cal_b7 is not None else preset_7d))
     b5 = max(1.0, b5)
     b7 = max(1.0, b7)
+    budget_known = bool(
+        calibrated or _ov_b5 is not None or _ov_b7 is not None
+        or str(ov.get("plan") or "auto") in PLAN_PRESETS or _plan_configured()
+    )
 
     used_5h = sum(w for t, w in events if t >= ts - WINDOW_5H_S)
     used_7d = sum(w for t, w in events if t >= ts - WINDOW_7D_S)
@@ -732,7 +748,9 @@ def _evaluate_bucket_from_state(
     pressure = max(p5, p7, u5, u7)
 
     # Gear selection (Reserve Shield keeps final 10% intact when >15m left in window).
-    if (u5 >= 0.90 and t_rem_5h > RESERVE_SHIELD_MIN_REMAINING_S) or (u7 >= 0.90 and t_rem_7d > RESERVE_SHIELD_MIN_REMAINING_S):
+    if not budget_known:
+        gear = 0
+    elif (u5 >= 0.90 and t_rem_5h > RESERVE_SHIELD_MIN_REMAINING_S) or (u7 >= 0.90 and t_rem_7d > RESERVE_SHIELD_MIN_REMAINING_S):
         gear = 3
     elif pressure >= 0.90 or u5 >= 0.75 or u7 >= 0.75:
         gear = 2
@@ -743,7 +761,7 @@ def _evaluate_bucket_from_state(
 
     import datetime as _dt
     peak_active = norm_p == "zai" and is_zai_peak_hour(_dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc))
-    if peak_active and u5 >= 0.35 and gear < 3:
+    if peak_active and budget_known and u5 >= 0.35 and gear < 3:
         gear += 1
 
     eta_5h_h = round((max(0.0, b5 - used_5h) / eff_burn_5h) / 3600.0, 2) if eff_burn_5h > 0 else None

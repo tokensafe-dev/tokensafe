@@ -38,6 +38,10 @@ class TestProxyLedgerIntegration(unittest.TestCase):
     def _invoke(self, payload_obj):
         from tokensafe.proxy import TokenSafeProxyHandler
         captured = []
+        # Each call is the first the proxy sees of the conversation.
+        from tokensafe.proxy_pkg import governor as proxy_governor
+        for state in (proxy_governor._SESSION_CACHE_WARM, proxy_governor._FROZEN_FROM, proxy_governor._SESSION_LAST_TS):
+            state.clear()
         body = json.dumps(payload_obj).encode("utf-8")
 
         class _FakeResp:

@@ -62,7 +62,7 @@ class TestGuard(unittest.TestCase):
 
     def test_code_search_is_still_redirected(self):
         self.assertTrue(self._blocked("grep -n foo src/a.js"))
-        self.assertTrue(self._blocked("grep foo *.ts"))
+        self.assertTrue(self._blocked("grep -r foo *.ts"))
 
 
 class TestSecretPatterns(unittest.TestCase):

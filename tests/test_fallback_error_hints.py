@@ -34,7 +34,7 @@ class FallbackErrorHintsTest(unittest.TestCase):
 
     def test_unknown_tool_points_at_tools_list(self):
         text = _text(_fallback_error("nope_tool", "unknown tool 'nope_tool'"))
-        self.assertIn("tools/list", text)
+        self.assertIn("this server's tool list", text)
 
     def test_empty_result_is_its_own_advice(self):
         text = _text(_fallback_error("scoped_search", "empty result returned"))

@@ -340,7 +340,7 @@ def _render_pdftoppm(path: str, page: int, max_edge: int) -> Optional[Dict[str, 
     try:
         proc = subprocess.run(
             [binary, "-png", "-f", str(page), "-l", str(page), "-singlefile",
-             "-scale-to", str(int(max_edge)), path, "-"],
+             "-scale-to", str(int(max_edge)), path],  # no output root = stdout; "-" wrote ./-.png
             capture_output=True, timeout=RENDER_TIMEOUT_S,
         )
     except (OSError, subprocess.SubprocessError):

@@ -358,14 +358,31 @@ def _replace_dir_link(link: str, target: str) -> bool:
         return False
 
 
-def ensure_stable_root(package_root: Optional[str] = None) -> str:
+def _keeps_released_root(link: str, root: str) -> bool:
+    """True when re-pointing ``link`` at ``root`` would swap a working released
+    package for a linked git worktree.
+
+    A worktree is a scratch checkout that is deleted with its branch. One
+    self-heal or test run started in it used to move every agent host onto
+    it, and removing the worktree then broke all hooks and MCP servers."""
+    if not os.path.isfile(os.path.join(root, ".git")):
+        return False  # a linked worktree has a .git file, a clone a directory
+    target = os.path.realpath(link)
+    return (os.path.isfile(os.path.join(target, "tokensafe", "mcp_server.py"))
+            and not os.path.lexists(os.path.join(target, ".git")))
+
+
+def ensure_stable_root(package_root: Optional[str] = None, explicit: bool = False) -> str:
     """Returns the version-independent path agents should reference.
 
     ``<TOKENSAFE_HOME>/current`` when that link points (or could be re-pointed)
     at ``package_root``; the real package root otherwise (a real directory
     already sits there, links are unsupported, or the package itself lives at
     or above TOKENSAFE_HOME, e.g. a git clone at ~/.tokensafe, which would make
-    the link point at its own parent)."""
+    the link point at its own parent).
+
+    A link to a released package is moved to a linked git worktree only when
+    ``explicit`` is set (`tokensafe install` / `tokensafe repair` typed there)."""
     root = package_root or fget("PROJECT_ROOT", PROJECT_ROOT)
     if fget("_asset_root", _asset_root)() != fget("PROJECT_ROOT", PROJECT_ROOT) and fget("os", os).path.normcase(fget("os", os).path.abspath(root)) == fget("os", os).path.normcase(fget("os", os).path.abspath(fget("PROJECT_ROOT", PROJECT_ROOT))):
         # pip layout: site-packages is the package root and the bundle lives
@@ -382,6 +399,8 @@ def ensure_stable_root(package_root: Optional[str] = None) -> str:
             return root
         if fget("_is_dir_link", _is_dir_link)(link):
             if fget("_same_path", _same_path)(link, root):
+                return link
+            if not explicit and _keeps_released_root(link, root):
                 return link
         elif fget("os", os).path.lexists(link):
             return root  # not ours: never replace a real file/directory

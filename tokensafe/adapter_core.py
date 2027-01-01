@@ -42,26 +42,19 @@ if PROJECT_ROOT not in sys.path:
 # systemMessage, Claude Code as hookSpecificOutput.additionalContext).
 TOKENSAFE_DIRECTIVES = (
     "[TokenSafe Mandatory Directives]:\n"
-    "• Terminal code searches (grep/rg/find on source files) are BLOCKED by TokenSafe Guard.\n"
-    "• To search keywords, symbols, or configs (single or batch queries=[]): call 'tokensafe:scoped_search(query, scope)'.\n"
-    "• To inspect component or function definitions (or bundle targets=[] / .d.ts package_name): call 'tokensafe:smart_read_file(path, symbol)' "
-    "(1-hop deps default to compact signatures via dep_mode='signature'; pass dep_mode='full' only when "
-    "dependency bodies are needed, or force_full=true if a cache pointer references content missing from context).\n"
-    "• Deduplication & Cache Pointers: Never re-read unchanged files repeatedly; reuse earlier context or pointer references.\n"
-    "• Zero-Fluff Egress: Omit conversational filler, courtesy preambles, and wrap-ups. Format responses in dense, technical prose.\n"
-    "• Surgical Code Diffs: Never reprint full unmodified files or lengthy boilerplate; cite line ranges and provide targeted diffs (use apply_edits for multi-file edits and run_helper for sanitize/guard/diff/deps/web/expand/image/compress/dict/bundle-probe/compute/review). Multi-line apply_edits target/replacement MUST be arrays of lines — a raw newline inside a JSON string makes the call unparseable; for big blocks use start_line+end_line without target.\n"
-    "• apply_edits runs the project-declared test command by DEFAULT, narrowed to the tests mapped from the edited files — omitting verify = auto, verify:true = auto, verify:'<command>' = that command, verify:'off'/false = skip — and returns the verdict in the same call; when no test maps, auto reports it instead of running the whole suite (pass a targeted verify=..., keep verify='off' for intermediate edits of a series, run the full suite separately); do not re-read the edited file or run the suite again unless strict_verify=true was used.\n"
-    "• Compact Test Execution: Run tests via 'tokensafe tests [cmd]' or 'tokensafe wrap \"<cmd>\"' (auto-detects the project runner; emits a 1-line verdict with rc preserved).\n"
-    "• Architecture Graph & God Nodes: for unfamiliar repos or broad refactors call 'tokensafe:repo_map(view=\"graph\", project_path=...)' first (pass the target project's absolute path in multi-repo setups); skip the map when the task already names the endpoint, symbol or file — go straight to scoped_search + smart_read_file.\n"
-    "• To inspect all exported types/interfaces or directory trees: call 'tokensafe:repo_map(view=\"api\"|\"tree\", project_path=...)'.\n"
-    "• The harness measures context and warns once per band at the fold threshold: on that warning call 'tokensafe:session_context(action=\"compact\", transcript_path=...)' to fold history before continuing. 'tokensafe:session_context(action=\"budget\", model=...)' is for a figure on demand (Quality Score S-F).\n"
-    "• Prohibited File Edits: NEVER use 'sed -i', 'perl -i', or stream editors to modify source files, and NEVER suppress errors with '2>/dev/null'. Use apply_edits for multi-hunk/multi-file edits; 'edit_file' for single exact-string replacements.\n"
-    "• OUMV (use it when the SessionStart routing brief marks this workspace OUMV-supported): when the file/symbol is known, call oumv(action='brief', target='<file|symbol>') before a first file read; call oumv(action='status') only when the root/stack is unknown. A DISCONNECTED live runtime does not mean OUMV is unavailable: brief/observe/understand/graph/index work offline. Call oumv(action='understand', query='impact', target='<file>') before edits. Read actions work offline via the static graph; verify/mutate/preview/build need Solo or higher. Stacks without an adapter (Nest/Hono/Koa, Svelte, Go/Echo; Flask/Django mount explicitly as WSGI) use repo_map/smart_read_file/scoped_search.\n"
-    "• Proof-of-Savings Footer: every TokenSafe tool result ends with the ⚡ footer line — on tool-using turns append the one from the last result you received (session_context(action='turn') returns the same line as `footer` if you need it); never print \"MCP not attached\" unless session_context is absent from your advertised tool list. A host prefix such as `tokensafe.turn | hook unavailable | recommend: ...` is a reminder, not a footer: quote only the ⚡ line.\n"
-    "• OUMV LIVE: a live runtime bridge is active; for routes/components/state call oumv(action='observe'|'understand') before reading files, and oumv(action='verify') after edits. A supported file/symbol read is served from the OUMV brief while the graph is warm (TOKENSAFE_OUMV_READ=static|live|off; static is the default).\n"
-    "• Multi-Root Sessions: the OUMV routing brief is classified PER workspace root (hosts that report several folders get every root listed). A single-root verdict never describes another repo — before editing a repo outside the listed roots, call 'oumv' with workspace_dir='<that repo>'; never conclude 'OUMV is unavailable' from one root's line. For ANY tool call outside the session root pass root='<absolute repo>' (scoped_search/smart_read_file/repo_map/apply_edits accept it; session_context(action='turn') too); a 0-match or partial search means the root is wrong or too wide — re-run with the correct root/narrower project_path before concluding. The 'tokensafe:<tool>' spelling is shorthand, NOT a callable name; call the exact MCP tool name from your tool list.\n"
-    "• Cross-Session Memory: For prior-session context or why a choice was made, query 'session_context(action=\"recall_transcript\", query=...)' (or drill down with id='<session>:<index>') and 'session_context(action=\"recall\")'. When the user rejects an approach or states a constraint (\"не надо\", \"instead of\", \"because\"), call 'session_context(action=\"remember\", kind=\"decision\", text=\"chose X because Y\", why=\"the rejected option\")' at that moment — store the user's reason, not a retelling of your own prose; agent guesses are queued by the Stop hook and confirmed via the brief's `memory pending` line. Check 'mistakes' before retrying failed approaches.\n"
-    "• String Catalogs (i18n): NEVER read a whole messages/<locale>/*.ts catalog, and never spawn one subagent per locale that each re-reads the English files. Run 'tokensafe dict lint --locale <l> --base en' (MCP: run_helper(action='dict', command='lint --locale <l>')) to get only the suspect keys, then patch them with 'tokensafe dict apply --locale <l> --patch @patch.json' (add --dry-run first; --add --after <key> creates a new flat key). smart_read_file on a catalog returns a digest by design; 'dict show --keys a.b' returns exact values."
+    "• 'tokensafe:<tool>' is shorthand, not a callable name: use the exact MCP name from your tool list. Parameters are in the tool schemas.\n"
+    "• Terminal code searches (grep/rg/find on source files) are BLOCKED: use tokensafe:scoped_search. Read code with tokensafe:smart_read_file(path, symbol); force_full=true when a cache pointer names content missing from context. Do not re-read unchanged files.\n"
+    "• tokensafe:repo_map(view=\"graph\") first for unfamiliar repos or broad refactors; skip it when the task names the endpoint, symbol or file.\n"
+    "• Edit with tokensafe:apply_edits, not 'sed -i'/'perl -i', and do not hide errors with '2>/dev/null'. Multi-line target/replacement MUST be arrays of lines: a raw newline in a JSON string is unparseable. It runs only the tests mapped from the edited files and returns the verdict, so do not re-run or re-read after it; verify='off' between edits of a series.\n"
+    "• Run tests via 'tokensafe tests [cmd]' or 'tokensafe wrap \"<cmd>\"' (1-line verdict, exit code preserved).\n"
+    "• The harness measures context and warns at the fold threshold: then call tokensafe:session_context(action=\"compact\", transcript_path=...).\n"
+    "• Keep replies dense: no filler, no reprinted files; cite line ranges.\n"
+    "• OUMV (roots the routing brief marks ready): oumv(action='brief', target='<file|symbol>') before a first file read, oumv(action='understand', query='impact', target='<file>') before edits. Both work offline, also when the runtime is DISCONNECTED; verify/mutate/preview/build need Solo or higher. Nest/Hono/Koa, Svelte and Go/Echo have no adapter; Flask/Django mount explicitly as WSGI.\n"
+    "• Footer: on turns that used a TokenSafe tool, append the last ⚡ line from a tool result verbatim; a `tokensafe.turn | hook unavailable | ...` prefix is a reminder, not a footer. Print \"MCP not attached\" only if session_context is absent from your tool list.\n"
+    "• OUMV LIVE: a runtime bridge is active: oumv(action='observe'|'understand') for routes/components/state before reading files, oumv(action='verify') after edits. Supported file reads are served from the OUMV brief (TOKENSAFE_OUMV_READ=static|live|off).\n"
+    "• Multi-Root Sessions: for any call outside the session root pass root='<absolute repo>' (oumv: workspace_dir). A verdict covers only its own root, so check oumv(action='status', workspace_dir='<repo>') before editing an unlisted repo. A 0-match or partial search means the root is wrong or too wide: re-run with the right root before concluding.\n"
+    "• Memory: session_context action=\"recall_transcript\" for earlier sessions, \"recall\" for decisions, \"mistakes\" before retrying a failed approach. When the user rejects an approach or states a constraint (\"не надо\", \"instead of\"), call action=\"remember\", kind=\"decision\" at that moment with the user's reason in text and the rejected option in why.\n"
+    "• String Catalogs (i18n): do not read whole messages/<locale>/*.ts files or spawn a subagent per locale. 'tokensafe dict lint --locale <l> --base en' lists the suspect keys, 'tokensafe dict apply --locale <l> --patch @patch.json' (--dry-run first; --add --after <key> for a new key) patches them, 'dict show --keys a.b' prints exact values."
 )
 
 # Long bullets that only matter when the workspace has that surface. The
@@ -104,8 +97,7 @@ def session_header(workspace: str, when: str = "") -> str:
     stamp = f" · {when}" if when else ""
     return (
         f"[TokenSafe SessionStart · workspace: {workspace}{stamp}]\n"
-        "• This block is workspace-scoped: if the workspace above is not your "
-        "current one, ignore the block."
+        "• Ignore this block if that is not your current workspace."
     )
 
 
@@ -1515,6 +1507,16 @@ def _large_read_advisory(file_path: str, tool_input: Dict[str, Any]) -> Optional
         )
     except Exception:
         return None
+def context_window_id(payload: Dict[str, Any], session_id: str) -> str:
+    """The session id, or a key of its own for a subagent's context window.
+
+    Claude Code subagents carry the parent's session_id. What one of them has
+    read, repeated or compacted says nothing about what the other has seen.
+    """
+    agent_id = str(payload.get("agent_id") or "")
+    return f"{session_id}:subagent:{agent_id}" if agent_id else session_id
+
+
 def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[str, Any]:
     """Shared PreToolUse evaluator for Claude Code, ZCode, and Kimi Code contracts.
 
@@ -1529,6 +1531,7 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
     session_id = str(payload.get("session_id") or payload.get("conversationId") or "") or f"hook_{agent}"
     cwd = str(payload.get("cwd") or "")
     tp = str(payload.get("transcript_path") or "")
+    window_id = context_window_id(payload, session_id)
     canon = canonical_tool_name(tool)
 
     def _cc_decision(decision: str, reason: str, updated_input: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1548,7 +1551,7 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
     # 1. Loop Detector Guard (all tools)
     try:
         from tokensafe.loop_detector import LoopDetector
-        is_loop, repeat_count, loop_msg = LoopDetector.check_loop(session_id, tool, tool_input)
+        is_loop, repeat_count, loop_msg = LoopDetector.check_loop(window_id, tool, tool_input)
         if is_loop:
             try:
                 from tokensafe.mistakes import MistakesLedger
@@ -1756,17 +1759,17 @@ def _evaluate_cc_pre_tool_use_impl(payload: Dict[str, Any], agent: str) -> Dict[
         # read_verdict then saw that fresh entry as a repeat, denying the very
         # first native Read of a large file (2026-12-18 session evidence).
         verdict = guard_read(
-            file_path, agent, session_id, transcript_path=tp, cwd=cwd,
+            file_path, agent, window_id, transcript_path=tp, cwd=cwd,
             tool_input=tool_input, record=False,
         )
         if verdict["decision"] == "deny":
             return _cc_decision("deny", verdict["reason"])
         enforcement = read_verdict(
-            tool_input, cwd=cwd, workspace=cwd, session_id=session_id, tool=tool, agent=agent
+            tool_input, cwd=cwd, workspace=cwd, session_id=window_id, tool=tool, agent=agent
         )
         if enforcement["decision"] == "deny":
             return _cc_decision("deny", enforcement["reason"])
-        record_native_read(file_path, agent, session_id, cwd=cwd, tool_input=tool_input)
+        record_native_read(file_path, agent, window_id, cwd=cwd, tool_input=tool_input)
         reread_hint = _smart_read_reread_advisory(file_path, tp, cwd=cwd)
         advisories = [
             msg for msg in (

@@ -96,9 +96,6 @@ def repair_json(s: str) -> Optional[str]:
 
     ctrl_fixed = _escape_control_chars_in_strings(py_fixed)
 
-    def _strip_trailing_commas(text: str) -> str:
-        return re.sub(r",(\s*[}\]])", r"\1", text)
-
     candidates: List[Optional[str]] = [py_fixed, ctrl_fixed, _strip_trailing_commas(ctrl_fixed)]
 
     # Balance missing closers, then strip trailing commas AGAIN — appending a
@@ -149,6 +146,43 @@ def repair_json(s: str) -> Optional[str]:
                 _ts_record_swallowed('json_repair', _ts_exc)
                 continue
     return None
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """Drops commas before a closer, outside string literals only."""
+    return re.sub(
+        r'''("(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?)|,(?=\s*[}\]])''',
+        lambda m: m.group(1) or "", text, flags=re.S,
+    )
+
+
+def is_cut_short(raw: Any) -> bool:
+    """True when argument text ends inside a string or a nested value.
+
+    Repair closes such text, which drops whatever the sender had not finished:
+    fine for a search, data loss for an edit. Only the outermost brace missing
+    means every argument arrived whole.
+    """
+    if not isinstance(raw, str):
+        return False
+    depth = 0
+    quote = ""
+    escaped = False
+    for ch in raw:
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+    return bool(quote) or depth > 1
 
 
 def _escape_control_chars_in_strings(s: str) -> str:

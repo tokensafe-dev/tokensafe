@@ -51,7 +51,7 @@ class SecretRedactor:
         # Database Connection Strings with Passwords
         (
             "db_connection_url",
-            re.compile(r"(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/)([^:\s\"'/@]+):(?!\[REDACTED_DB_PWD\])([^\s\"'@]+)(@)([\w\.\-]+(?::\d+)?(?:/[^\s\"')]*)?)"),
+            re.compile(r"(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/)([^:\s\"'/@]*):(?!\[REDACTED_DB_PWD\])((?:(?!:\/\/)[^\s\"'@])+(?::\/\/(?:(?!:\/\/)[^\s\"'@])+){0,2})(@)([\w\.\-]+(?::\d+)?(?:/[^\s\"')]*)?)"),
             r"\1\2:[REDACTED_DB_PWD]\4\5"
         ),
 
@@ -82,6 +82,12 @@ class SecretRedactor:
             "sk-ant-MOCK_ANTHROPIC_KEY_ANCHOR"
         ),
 
+        (
+            "openrouter_key",
+            re.compile(r"\bsk-or-v1-[0-9a-f]{64}\b"),
+            "sk-or-v1-MOCK"
+        ),
+
         # VCS & Platform Tokens
         (
             "github_token",
@@ -104,9 +110,13 @@ class SecretRedactor:
             "private_key",
             re.compile(
                 r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRI"
-                r"VATE KEY-----(?!\s*\[REDACTED_PRIVATE_KEY_MOCK_ANCHOR\])[\s\S]+?"
+                r"VATE KEY-----(?!\s*\[REDACTED_PRIVATE_KEY_MOCK_ANCHOR\])"
+                # Up to the END line; the scan stops at another BEGIN, so unclosed
+                # headers cost linear time. A key cut off before END loses its body.
+                r"(?:(?:(?!-----BEGIN )[\s\S])+?"
                 r"-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRI"
                 r"VATE KEY-----"
+                r"|(?:(?:\\[nr]|\s)*[A-Za-z0-9+/=]{40,})+)"
             ),
             "-----BEGIN PRI" "VATE KEY-----\n[REDACTED_PRIVATE_KEY_MOCK_ANCHOR]\n-----END PRI" "VATE KEY-----"
         ),
@@ -296,7 +306,7 @@ class SecretRedactor:
     _PURE_BASE64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
     _FAST_SKIP_BLOCKER_RE = re.compile(
         r"(?:sk|rk)_(?:live|test)_|whsec_|(?:AKIA|ASIA|AROA)[A-Z0-9]{16}|eyJ|"
-        r"sk-(?:proj-|ant-|svcacct-|admin-|[A-Za-z0-9]{48})|AIza|"
+        r"sk-(?:proj-|ant-|or-v1-|svcacct-|admin-|[A-Za-z0-9]{48})|AIza|"
         r"(?:ghp|gho|ghu|ghs|ghr)_|github_pat_|glpat-|xox[baprs]-|"
         r"npm_|hf_|SG\.|ctx7sk|xai-|gsk_|pplx-|bnyscpd_|AA[E-Z]"
     )

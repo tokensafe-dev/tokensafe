@@ -187,7 +187,12 @@ def _boundary(records: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 
 def _latest_checkpoint_step(transcript_path: str) -> Optional[int]:
-    """Fast tail-first scan for the latest compaction boundary step index."""
+    """Fast tail-first scan for the latest compaction boundary.
+
+    Returns its step index, or its byte offset in the file when the host writes
+    no step index. A line number would not do: it is counted from the start of
+    the scanned tail, so it changes as the transcript grows.
+    """
     if not transcript_path or not os.path.exists(transcript_path):
         return None
     tail_bytes = 131072
@@ -196,10 +201,12 @@ def _latest_checkpoint_step(transcript_path: str) -> Optional[int]:
     except OSError:
         return None
 
-    def _scan_lines(lines_iter: Iterable[str]) -> Optional[int]:
+    def _scan_lines(lines_iter: Iterable[bytes], offset: int = 0) -> Optional[int]:
         latest: Optional[int] = None
-        for idx, raw in enumerate(lines_iter):
-            raw = raw.strip()
+        for raw_bytes in lines_iter:
+            idx = offset
+            offset += len(raw_bytes)
+            raw = raw_bytes.decode("utf-8", errors="replace").strip()
             if not raw:
                 continue
             if '"CHECKPOINT"' not in raw and '"compact_boundary"' not in raw and '"compactMetadata"' not in raw and '"compact_metadata"' not in raw:
@@ -232,11 +239,10 @@ def _latest_checkpoint_step(transcript_path: str) -> Optional[int]:
             if size > tail_bytes:
                 fh.seek(-tail_bytes, os.SEEK_END)
                 fh.readline()
-            chunk = fh.read().decode("utf-8", errors="replace")
-        found = _scan_lines(chunk.splitlines())
+            found = _scan_lines(fh, fh.tell())
         if found is not None or size <= tail_bytes:
             return found
-        with open(transcript_path, "r", encoding="utf-8", errors="replace") as fh:
+        with open(transcript_path, "rb") as fh:
             return _scan_lines(fh)
     except OSError:
         return None
@@ -605,6 +611,35 @@ def build_digest(
     return built[0] if built else None
 
 
+def _served_state(session_id: str) -> Dict[str, Any]:
+    """What the last card knew: newest boundary seen, and whether it went out
+    before the host had written the boundary of its own compaction."""
+    from tokensafe.metrics import MetricsTracker
+
+    tracker = MetricsTracker()
+    state: Dict[str, Any] = {"step": None, "awaiting": False, "served_ms": 0}
+    card_id = seen_id = 0
+    for kind in ("COMPACTION_RECOVERY", "COMPACTION_BOUNDARY"):
+        rec = tracker.get_last_event(session_id, kind)
+        if not isinstance(rec, dict):
+            continue
+        details = rec.get("details") or {}
+        if isinstance(details, str):
+            details = json.loads(details)
+        step = details.get("boundary_step")
+        if step is not None:
+            state["step"] = max(int(step), int(state["step"] or 0))
+        if kind == "COMPACTION_RECOVERY":
+            card_id = int(rec.get("id") or 0)
+            state["awaiting"] = bool(details.get("awaiting_boundary"))
+            state["served_ms"] = int(details.get("served_ms") or 0)
+        else:
+            seen_id = int(rec.get("id") or 0)
+    if seen_id > card_id:
+        state["awaiting"] = False
+    return state
+
+
 def consume_digest(
     session_id: str,
     transcript_path: str = "",
@@ -615,21 +650,37 @@ def consume_digest(
     marker = take_pending(session_id)
     path = str((marker or {}).get("transcript_path") or transcript_path or "")
     cp_step = _latest_checkpoint_step(path) if path else None
+    if marker is None and (cp_step is None or not session_id):
+        return None
+    served: Dict[str, Any] = {}
+    if session_id:
+        try:
+            served = _served_state(session_id)
+        except Exception as _ts_exc:
+            _ts_record_swallowed('compaction_recovery', _ts_exc)
     if (marker is None or marker.get("reason") == "context_drop"):
-        if marker is None and (cp_step is None or not session_id):
+        prev_step = served.get("step")
+        if cp_step is not None and prev_step is not None and int(prev_step) >= int(cp_step):
             return None
-        if cp_step is not None and session_id:
-            try:
-                from tokensafe.metrics import MetricsTracker
-                last_rec = MetricsTracker().get_last_event(session_id, "COMPACTION_RECOVERY")
-                last_details = (last_rec or {}).get("details") if isinstance(last_rec, dict) else {}
-                if isinstance(last_details, str):
-                    last_details = json.loads(last_details)
-                prev_step = (last_details or {}).get("boundary_step")
-                if prev_step is not None and int(prev_step) >= int(cp_step):
-                    return None
-            except Exception as _ts_exc:
-                _ts_record_swallowed('compaction_recovery', _ts_exc)
+        if served.get("awaiting"):
+            # The card went out before the host wrote this boundary, or before the
+            # smaller prompt was measured: same compaction, already restored.
+            if cp_step is not None:
+                try:
+                    from tokensafe.metrics import MetricsTracker
+
+                    MetricsTracker().record_event(
+                        session_id=session_id,
+                        event_type="COMPACTION_BOUNDARY",
+                        original_tokens=0,
+                        optimized_tokens=0,
+                        details={"boundary_step": int(cp_step)},
+                    )
+                except Exception as _ts_exc:
+                    _ts_record_swallowed('compaction_recovery', _ts_exc)
+                return None
+            if time.time() * 1000 - int(served.get("served_ms") or 0) <= MARKER_TTL_SECONDS * 1000:
+                return None
     if not path:
         return None
     root = str(cwd or (marker or {}).get("cwd") or "")
@@ -658,6 +709,8 @@ def consume_digest(
             "chars": len(digest),
             "decisions": int(stats.get("decisions") or 0),
             "tokens_est": len(digest) // 4,
+            "served_ms": int(time.time() * 1000),
+            "awaiting_boundary": cp_step is None or int(served.get("step") or -1) >= int(cp_step),
         }
         if cp_step is not None:
             details["boundary_step"] = int(cp_step)

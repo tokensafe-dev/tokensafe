@@ -212,7 +212,7 @@ class HookIntegrationTest(unittest.TestCase):
         with open(transcript, "w", encoding="utf-8") as handle:
             handle.write(_json.dumps({"type": "user", "message": {"role": "user", "content": "fix"}}) + "\n")
             handle.write(_json.dumps({"type": "assistant", "message": {
-                "role": "assistant", "model": "claude-sonnet",
+                "role": "assistant", "model": "claude-sonnet-4-5",
                 "usage": {"input_tokens": 180000, "cache_read_input_tokens": 10000,
                           "output_tokens": 20},
                 "content": [{"type": "text", "text": "ok"}]}}) + "\n")

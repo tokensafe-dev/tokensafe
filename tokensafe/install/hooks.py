@@ -166,10 +166,10 @@ class _HooksMixin(_InstallerMixinBase):
         Cursor: beforeShellExecution / beforeReadFile guards.
         Codex has no lifecycle hooks (MCP + AGENTS.md remain the integration)."""
         if agent_key == "codex":
-            return False, "Codex CLI has no lifecycle hooks — MCP + AGENTS.md stay the integration"
+            return True, "Codex CLI has no lifecycle hooks — MCP + AGENTS.md stay the integration"
         from tokensafe.host_capabilities import supports
         if not supports(agent_key, "hooks"):
-            return False, "hooks not applicable for this agent"
+            return True, "hooks not applicable for this agent"
         host_info = fget("AGENTS_REGISTRY", AGENTS_REGISTRY).get(agent_key) or {}
         if host_info.get("type") == "plugin":
             # Plugin hosts declare hooks in their manifest. Falling through
@@ -185,7 +185,6 @@ class _HooksMixin(_InstallerMixinBase):
             fget("os", os).makedirs(fget("os", os).path.dirname(config_file), exist_ok=True)
             content = ""
             if fget("os", os).path.exists(config_file):
-                cls._backup_config(config_file)
                 try:
                     with open(config_file, "r", encoding="utf-8") as f:
                         content = f.read()
@@ -221,6 +220,7 @@ class _HooksMixin(_InstallerMixinBase):
                     migrated = True
                 if not migrated:
                     return True, "TokenSafe Kimi Code hooks already registered in config.toml"
+                cls._backup_config(config_file)
                 cls._atomic_write_text(config_file, content)
                 return True, "Kimi Code hooks updated in ~/.kimi-code/config.toml (Edit/PostToolUse/Stop)"
 
@@ -236,6 +236,7 @@ class _HooksMixin(_InstallerMixinBase):
                 + _kimi_section("Stop")
             )
             content = (content.rstrip() + "\n" + hook_sections) if content.strip() else hook_sections.lstrip()
+            cls._backup_config(config_file)
             cls._atomic_write_text(config_file, content)
             return True, "hooks registered in ~/.kimi-code/config.toml (SessionStart + UserPromptSubmit + PreToolUse Bash/Write/Read + PostToolUse compact)"
 
@@ -614,7 +615,7 @@ class _HooksMixin(_InstallerMixinBase):
                 changed = True
 
         if changed:
-            if not hooks:
+            if not hooks and set(data) <= {"hooks", "version"}:
                 try:
                     fget("os", os).remove(config_file)
                 except Exception:
@@ -682,9 +683,11 @@ class _HooksMixin(_InstallerMixinBase):
         existed = fget("os", os).path.exists(file_path)
         if existed:
             try:
-                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                # Strict decoding: a cp1251/UTF-16 file read with replacement
+                # characters would be written back with the user's text destroyed.
+                with open(file_path, "r", encoding="utf-8") as f:
                     content = f.read()
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 return False, "unreadable"
         start_tag = f"<!-- {tag} -->"
         end_tag = f"<!-- /{tag} -->"
@@ -702,17 +705,12 @@ class _HooksMixin(_InstallerMixinBase):
                 cursor = match.end()
             parts.append(content[cursor:])
             new_content = "".join(parts)
-            new_content = fget("re", re).sub(r"\n{3,}", "\n\n", new_content)
+            if len(matches) > 1:
+                new_content = fget("re", re).sub(r"\n{3,}", "\n\n", new_content)
             reason = "updated"
         elif start_tag in content:
             start = content.index(start_tag)
-            tail = content[start + len(start_tag):]
-            boundary = None
-            for heading in fget("re", re).finditer(r"(?m)^#{1,3}[ \t]+\S.*$", tail):
-                if not fget("re", re).search(r"token\s*safe", heading.group(0), fget("re", re).IGNORECASE):
-                    boundary = heading.start()
-                    break
-            end = start + len(start_tag) + (boundary if boundary is not None else len(tail))
+            end = cls._truncated_rule_end(content, start + len(start_tag))
             new_content = content[:start] + wrapped + ("\n\n" if end < len(content) else "") + content[end:]
             new_content = fget("re", re).sub(r"\n{3,}", "\n\n", new_content)
             reason = "repaired-truncated"
@@ -738,6 +736,14 @@ class _HooksMixin(_InstallerMixinBase):
         cls._atomic_write_text(file_path, new_content)
         return True, reason
 
+    @staticmethod
+    def _truncated_rule_end(content: str, body_start: int) -> int:
+        """Where a block without its end tag stops: the next foreign heading or EOF."""
+        for heading in re.finditer(r"(?m)^#{1,3}[ \t]+\S.*$", content[body_start:]):
+            if not re.search(r"token\s*safe", heading.group(0), re.IGNORECASE):
+                return body_start + heading.start()
+        return len(content)
+
     @classmethod
     def _remove_global_rule(cls, file_path: Optional[str], tag: str = "tokensafe") -> bool:
         """Removes a delimited rule block from a markdown instruction file.
@@ -758,9 +764,10 @@ class _HooksMixin(_InstallerMixinBase):
 
         new_content = pattern.sub("", content)
         if start_tag in new_content:
-            new_content = fget("re", re).sub(rf"[ \t]*{fget('re', re).escape(start_tag)}.*", "", new_content)
+            start = new_content.index(start_tag)
+            new_content = new_content[:start] + new_content[cls._truncated_rule_end(new_content, start + len(start_tag)):]
 
-        cleaned = new_content.strip()
+        cleaned = new_content.strip("\n") if new_content.strip() else ""
         if not cleaned:
             try:
                 fget("os", os).remove(file_path)
@@ -769,8 +776,7 @@ class _HooksMixin(_InstallerMixinBase):
                 _ts_record_swallowed('install.hooks', _ts_exc)
 
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(cleaned + "\n" if cleaned else "")
+            cls._atomic_write_text(file_path, cleaned + "\n" if cleaned else "")
             return True
         except Exception:
             return False
@@ -801,6 +807,34 @@ class _HooksMixin(_InstallerMixinBase):
             return fget("os", os).path.isfile(fget("os", os).path.join(package_root, "tokensafe", "installer.py"))
         return fget("os", os).path.isfile(fget("os", os).path.join(link_path, fget("SKILL_COPY_MARKER", SKILL_COPY_MARKER)))
 
+    # Links the host being wired could not get; host_result() takes them.
+    _link_failures: List[str] = []
+
+    @classmethod
+    def host_result(cls, name: str, ok: bool, message: str) -> Dict[str, Any]:
+        """One host's outcome. MCP works without the skill files, so a failed
+        link is "partial": shown as a warning, without an endless self-heal."""
+        failed = list(cls._link_failures)
+        cls._link_failures.clear()
+        result: Dict[str, Any] = {"name": name, "success": ok, "message": message}
+        if ok and failed:
+            os_mod = fget("os", os)
+            folder = os_mod.path.dirname(failed[0])
+            result["partial"] = True
+            result["message"] += (
+                f"; PARTIAL: could not install {', '.join(os_mod.path.basename(p) for p in failed)} "
+                f"into {folder}"
+            )
+            if os_mod.path.isdir(folder) and not os_mod.access(folder, os_mod.W_OK):
+                result["message"] += " (no write permission: make your user the folder's owner, then run `tokensafe repair`)"
+        return result
+
+    @staticmethod
+    def result_mark(item: Dict[str, Any]) -> str:
+        if not item["success"]:
+            return "\033[31m✖\033[0m"
+        return "\033[33m⚠\033[0m" if item.get("partial") else "\033[32m✔\033[0m"
+
     @classmethod
     def _symlink_skill(cls, target_path: str):
         """Links every bundled skill into the target agent's skills directory.
@@ -817,7 +851,9 @@ class _HooksMixin(_InstallerMixinBase):
                 continue
             if i > 0 and fget("os", os).path.lexists(link_path) and not cls._skill_owned_by_tokensafe(link_path, name):
                 continue
-            cls._symlink_dir(skill_src, link_path)
+            if not cls._symlink_dir(skill_src, link_path):
+                cls._link_failures.append(link_path)
+                continue
             if fget("os", os).path.isdir(link_path) and not fget("os", os).path.islink(link_path):
                 try:
                     with open(fget("os", os).path.join(link_path, fget("SKILL_COPY_MARKER", SKILL_COPY_MARKER)), "w", encoding="utf-8") as f:
@@ -1012,4 +1048,4 @@ class _HooksMixin(_InstallerMixinBase):
         if not any(isinstance(e, dict) and e.get("path") == stored for e in entries):
             entries.append({"path": stored})
         config["entries"] = entries
-        cls._write_file_safely(config_path, fget("json", json).dumps(config, indent=2))
+        cls._atomic_write_json(config_path, config)

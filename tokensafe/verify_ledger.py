@@ -45,6 +45,14 @@ def _norm_root(workspace: str) -> str:
     return os.path.realpath(os.path.abspath(workspace or "."))
 
 
+def _drop_dot_slash(path: str) -> str:
+    """`./src/a.ts` -> `src/a.ts`; `.github/x.yml` and `../x` keep their dots."""
+    path = path.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:].lstrip("/")
+    return path
+
+
 def _norm_rel(path: str, repo_root: str) -> str:
     raw = str(path or "").strip()
     if not raw:
@@ -56,10 +64,10 @@ def _norm_rel(path: str, repo_root: str) -> str:
         try:
             rel = os.path.relpath(os.path.realpath(raw), repo_root)
             if not rel.startswith(".."):
-                return rel.replace("\\", "/").lstrip("./")
+                return _drop_dot_slash(rel)
         except ValueError:
             pass
-    return raw.replace("\\", "/").lstrip("./")
+    return _drop_dot_slash(raw)
 
 
 def _ws_ledger_path(repo_root: str) -> str:
@@ -200,8 +208,8 @@ def record_verification(
 
 def _entry_matches_target(entry: Dict[str, Any], norm_target: str) -> bool:
     """Strict match: exact normalized rel_path or target. NEVER basename-only."""
-    ev_rel = str(entry.get("rel_path") or "").replace("\\", "/").lstrip("./")
-    ev_tgt = str(entry.get("target") or "").replace("\\", "/").lstrip("./")
+    ev_rel = _drop_dot_slash(str(entry.get("rel_path") or ""))
+    ev_tgt = _drop_dot_slash(str(entry.get("target") or ""))
     if not norm_target:
         return False
     if ev_rel and ev_rel == norm_target:

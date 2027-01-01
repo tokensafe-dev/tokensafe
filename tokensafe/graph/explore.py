@@ -18,6 +18,7 @@ from collections import deque
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from tokensafe.graph.dynamic_boundaries import scan_dynamic_dispatch
+from tokensafe.repo_layout import split_lines
 from tokensafe.source_provider import HybridSourceProvider
 
 DEFAULT_EXPLORE_BUDGET_BYTES = 3_600
@@ -343,7 +344,7 @@ def _explore_direct_path(
                 "call_paths": [], "dynamic_boundaries": [], "blast_radius": {}, "delivered_windows": [],
                 "provenance": "local"}
 
-    lines = text.splitlines()
+    lines = split_lines(text)
     total = len(lines)
     delivered: List[Tuple[str, int, int]] = []
     out_parts: List[str] = [f"# Explore: `{rel}` ({total} lines)"]
@@ -541,7 +542,7 @@ def explore_codebase(
                 resolved = provider.resolve(sym.file_path, ihash)
                 if not resolved.text:
                     continue
-                flines = resolved.text.splitlines()
+                flines = split_lines(resolved.text)
                 body = "\n".join(flines[max(0, sym.line_start - 1):sym.line_end])
                 for h in scan_dynamic_dispatch(body, file_path=sym.file_path, start_line=max(1, sym.line_start), limit=3):
                     dynamic_boundaries.append(h.to_dict())
@@ -580,7 +581,7 @@ def explore_codebase(
     for rel in files_order:
         ihash = (getattr(graph, "file_hashes", None) or {}).get(rel, "")
         resolved_src = provider.resolve(rel, ihash) if not metadata_only else None
-        file_lines = resolved_src.text.splitlines() if (resolved_src and resolved_src.text is not None) else None
+        file_lines = split_lines(resolved_src.text) if (resolved_src and resolved_src.text is not None) else None
         abs_path = os.path.join(abs_root, rel) if abs_root else rel
         block_lines = [f"\n## `{rel}`"]
         if resolved_src and resolved_src.banner:

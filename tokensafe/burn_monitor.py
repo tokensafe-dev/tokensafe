@@ -639,8 +639,8 @@ def _scan_claude_or_kimi_tail(transcript_path: str, agent: str) -> Optional[Dict
     prev_model = ""
     model_switches = 0
     turns = 0
-    prev_ts: Optional[float] = None
-    max_gap_s = 0.0
+    last_usage_ts: Optional[float] = None
+    cache_ttl_s = 300.0
 
     for ln in lines[-30:]:
         try:
@@ -648,11 +648,9 @@ def _scan_claude_or_kimi_tail(transcript_path: str, agent: str) -> Optional[Dict
         except Exception as _ts_exc:
             _ts_record_swallowed('burn_monitor', _ts_exc)
             continue
+        if not isinstance(obj, dict):
+            continue
         ts = _parse_iso(obj.get("timestamp") or obj.get("created_at"))
-        if ts is not None:
-            if prev_ts is not None:
-                max_gap_s = max(max_gap_s, ts - prev_ts)
-            prev_ts = ts
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
         u = msg.get("usage") if isinstance(msg, dict) else None
         m_id = str((msg.get("model") if isinstance(msg, dict) else "") or obj.get("model") or "")
@@ -671,7 +669,17 @@ def _scan_claude_or_kimi_tail(transcript_path: str, agent: str) -> Optional[Dict
                 last_cr = cr
                 last_cw = cw
                 last_out = int(u.get("output_tokens") or 0)
+                last_usage_ts = ts if ts is not None else last_usage_ts
+            written = u.get("cache_creation")
+            if isinstance(written, dict):
+                if int(written.get("ephemeral_1h_input_tokens") or 0) > 0:
+                    cache_ttl_s = 3600.0
+                elif int(written.get("ephemeral_5m_input_tokens") or 0) > 0:
+                    cache_ttl_s = 300.0
 
+    # Only the silence since the last model call can have cost the cache: an
+    # earlier gap was already paid for and re-warmed by the calls after it.
+    idle_s = max(0.0, time.time() - last_usage_ts) if last_usage_ts is not None else 0.0
     if turns == 0 and not lines:
         return None
     cache_hit_pct = round((last_cr / last_in * 100.0), 1) if last_in > 0 else 100.0
@@ -686,7 +694,8 @@ def _scan_claude_or_kimi_tail(transcript_path: str, agent: str) -> Optional[Dict
         "last_output_tokens": last_out,
         "cache_hit_pct": cache_hit_pct,
         "model_switches": model_switches,
-        "max_gap_seconds": round(max_gap_s, 1),
+        "max_gap_seconds": round(idle_s, 1),
+        "cache_ttl_seconds": cache_ttl_s,
         "active_parallel_sessions": 1,
         "rate_limit_hits": {},
     }
@@ -953,7 +962,9 @@ def evaluate_burn_warnings(
             ),
         })
 
-    if max_gap >= 180 and in_tok >= 100000:
+    # 246 of 290 real gaps of 3 min - 1 h kept their cache: Claude Code writes
+    # 1-hour entries, so the TTL comes from the usage block when it is there.
+    if max_gap >= float(snapshot.get("cache_ttl_seconds") or 180.0) and in_tok >= 100000:
         warnings.append({
             "code": "cache_ttl_idle",
             "message": (
@@ -1160,6 +1171,24 @@ def _dedup_ts(entry: Any) -> float:
         return 0.0
 
 
+# Context grows on every turn, so an exact figure never repeats and the same
+# advice came back every few minutes. Below this growth it is the same warning.
+_REPEAT_STEP_TOKENS = 25_000
+
+
+def _repeat_key(warning: Dict[str, str]) -> str:
+    """The warning's text with its size rounded down to a growth step."""
+    message = str(warning.get("message") or "")
+    if warning.get("code") not in SIZE_BASED_CODES:
+        return message
+    message = re.sub(r"^\d+s of silence", "silence", message)
+    return re.sub(
+        r"\d{1,3}(?:,\d{3})+",
+        lambda m: f"~{int(m.group(0).replace(',', '')) // _REPEAT_STEP_TOKENS}",
+        message,
+    )
+
+
 def get_burn_warnings(
     agent: str = "auto",
     session_id: str = "",
@@ -1183,7 +1212,7 @@ def get_burn_warnings(
     `repeat_cooldown_seconds` — re-injecting the same block every cooldown
     tick only pays its tokens again. A code that keeps emitting the same
     message doubles its own wait per emission, up to `max_cooldown_seconds`
-    (changing numbers reset the wait). `max_tokens` caps the banner: bullets are
+    (growth past `_REPEAT_STEP_TOKENS` resets the wait). `max_tokens` caps the banner: bullets are
     dropped from the end before the header is ever cut."""
     snap = collect_live_burn_snapshot(
         agent=agent, session_id=session_id, transcript_path=transcript_path, home_dir=home_dir
@@ -1230,7 +1259,7 @@ def get_burn_warnings(
             except (TypeError, ValueError):
                 prev_repeats = 0
             prev_msg = str(entry.get("msg") or "")
-        msg = str(w.get("message") or "")
+        msg = _repeat_key(w)
         # An unchanged warning already emitted N times waits N doublings before
         # it nags again: the same advice at the same numbers earns no re-read.
         wait = cooldown_seconds
@@ -1254,7 +1283,8 @@ def get_burn_warnings(
         while len(lines) > 2 and count_tokens("\n".join(lines)) > budget:
             lines.pop()
     banner = "\n".join(lines)
-    banner_hash = hashlib.md5(banner.encode("utf-8", "ignore")).hexdigest()
+    shown = "\n".join(_repeat_key(w) for w in fresh[:len(lines) - 1])
+    banner_hash = hashlib.md5(shown.encode("utf-8", "ignore")).hexdigest()
     banner_key = f"{sess_key}#banner"
     prev = state.get(banner_key)
     unchanged = (

@@ -44,6 +44,7 @@ from tokensafe.install._shared import (
     _engine_version,
     _has_vscode_extension,
     _is_dir_link,
+    _keeps_released_root,
     _read_text_file,
     _remove_dir_link,
     _replace_dir_link,
@@ -59,6 +60,7 @@ from tokensafe.install.backups import _BackupsMixin
 from tokensafe.install.hooks import _HooksMixin
 from tokensafe.install.hosts import _HostsMixin
 from tokensafe.install.mcp_wiring import _McpWiringMixin
+from tokensafe.paths import safe_getcwd
 
 
 if TYPE_CHECKING:
@@ -70,9 +72,10 @@ class _RepairMixin(_InstallerMixinBase):
     """Self-heal, install, uninstall, and self-update mixin."""
 
     @classmethod
-    def _install_root(cls) -> str:
+    def _install_root(cls, explicit: bool = False) -> str:
         """Package path written into agent configs (see ensure_stable_root)."""
-        return fget("ensure_stable_root", ensure_stable_root)(fget("PROJECT_ROOT", PROJECT_ROOT))
+        return fget("ensure_stable_root", ensure_stable_root)(
+            fget("PROJECT_ROOT", PROJECT_ROOT), explicit=explicit)
 
     @classmethod
     def _mcp_server_path(cls) -> str:
@@ -83,6 +86,11 @@ class _RepairMixin(_InstallerMixinBase):
         """Cheap gate: one small file read. True when the agents were last
         synchronized by a different engine version (or never recorded)."""
         if fget("os", os).environ.get("TOKENSAFE_NO_SELF_HEAL", "").strip().lower() in ("1", "true", "yes"):
+            return False
+        link = os.path.join(fget("_tokensafe_home", _tokensafe_home)(), STABLE_LINK_NAME)
+        if _keeps_released_root(link, fget("PROJECT_ROOT", PROJECT_ROOT)):
+            # Hooks and MCP servers started from a git worktree must not
+            # re-wire the machine from that scratch checkout.
             return False
         version = version or fget("_engine_version", _engine_version)()
         if not version:
@@ -497,7 +505,8 @@ class _RepairMixin(_InstallerMixinBase):
                 ok, msg = cls._host_wiring_outcome(exc)
                 if not ok:
                     failures[key] = msg
-            results[key] = {"name": info["name"], "success": ok, "message": msg}
+            results[key] = cls.host_result(info["name"], ok, msg)
+        cls._refresh_gemini_cli_mcp()
         rules = cls._refresh_global_rules()
         for path, err in (rules.get("errors") or {}).items():
             failures[f"rules:{path}"] = err
@@ -505,9 +514,9 @@ class _RepairMixin(_InstallerMixinBase):
                                 clear_notice=True)
         # Also configure project rules and ensure zero-footprint tokensafe-ui companion CLI
         cls._ensure_tokensafe_ui_global(install_if_missing=True)
-        cwd = fget("os", os).getcwd()
+        cwd = safe_getcwd()
         engine_root = fget("os", os).path.normcase(fget("os", os).path.abspath(fget("PROJECT_ROOT", PROJECT_ROOT)))
-        if fget("os", os).path.normcase(fget("os", os).path.abspath(cwd)) == engine_root:
+        if cwd and fget("os", os).path.normcase(fget("os", os).path.abspath(cwd)) == engine_root:
             # The installer runs `install --all` from {app}; never write project
             # rule files into the installed engine tree.
             proj_res: Dict[str, Any] = {"created_rules": []}
@@ -560,17 +569,18 @@ class _RepairMixin(_InstallerMixinBase):
                 ok, msg = cls._host_wiring_outcome(exc)
                 if not ok:
                     failures[key] = msg
-            results[key] = {"name": info["name"], "success": ok, "message": msg}
+            results[key] = cls.host_result(info["name"], ok, msg)
+        cls._refresh_gemini_cli_mcp()
         rules = cls._refresh_global_rules()
         for path, err in (rules.get("errors") or {}).items():
             failures[f"rules:{path}"] = err
         project_rules: List[str] = []
         if include_project:
-            target = project_dir or fget("os", os).getcwd()
+            target = project_dir or safe_getcwd()
             if cls._looks_like_project(target):
                 project_rules = cls.install_project(target).get("created_rules", [])
         notice = None
-        if not failures:
+        if not failures and not any(item.get("partial") for item in results.values()):
             version = fget("_engine_version", _engine_version)() or ""
             notice = (
                 f"TokenSafe {version} repaired rules and wiring; "
@@ -638,11 +648,9 @@ class _RepairMixin(_InstallerMixinBase):
                     msg = f"{msg}; {h_msg}"
                     if not h_ok:
                         ok = False
-                if ok:
-                    print(f"  \033[32m✔\033[0m \033[1m{name}\033[0m: {msg}")
-                    installed_count += 1
-                else:
-                    print(f"  \033[31m✖\033[0m \033[1m{name}\033[0m: {msg}")
+                item = cls.host_result(name, ok, msg)
+                print(f"  {cls.result_mark(item)} \033[1m{name}\033[0m: {item['message']}")
+                installed_count += bool(ok)
 
         print(f"\n\033[32m\033[1m✅ TokenSafe successfully connected to {installed_count} agent(s)!\033[0m")
         ui_sync = cls._ensure_tokensafe_ui_global(install_if_missing=True)
@@ -717,7 +725,7 @@ class _RepairMixin(_InstallerMixinBase):
                         if not data["entries"] and list(data.keys()) == ["entries"]:
                             fget("os", os).remove(agents_plugins)
                         else:
-                            cls._write_file_safely(agents_plugins, fget("json", json).dumps(data, indent=2))
+                            cls._atomic_write_json(agents_plugins, data)
                         cleaned.append(".agents/plugins.json")
             except Exception as _ts_exc:
                 _ts_record_swallowed('install.repair', _ts_exc)
@@ -734,8 +742,7 @@ class _RepairMixin(_InstallerMixinBase):
                     and not ("TokenSafe" in line and ("runtime" in line or "metric" in line or "cache" in line))
                 ]
                 if len(new_lines) != len(lines):
-                    with open(root_gitignore, "w", encoding="utf-8") as f:
-                        f.writelines(new_lines)
+                    cls._atomic_write_text(root_gitignore, "".join(new_lines))
                     cleaned.append(".gitignore")
             except Exception as _ts_exc:
                 _ts_record_swallowed('install.repair', _ts_exc)
@@ -766,7 +773,8 @@ class _RepairMixin(_InstallerMixinBase):
                 }
 
         cls.restart_mcp_daemons(kill_running=True)
-        proj_report = cls.uninstall_project(fget("os", os).getcwd())
+        cwd = safe_getcwd()
+        proj_report: Dict[str, Any] = cls.uninstall_project(cwd) if cwd else {}
 
         purged = False
         if purge:
@@ -856,7 +864,8 @@ class _RepairMixin(_InstallerMixinBase):
                     print(f"  \033[33m–\033[0m \033[1m{name}\033[0m: Nothing to remove")
 
         cls.restart_mcp_daemons(kill_running=True)
-        proj_rep = cls.uninstall_project(fget("os", os).getcwd())
+        cwd = safe_getcwd()
+        proj_rep: Dict[str, Any] = cls.uninstall_project(cwd) if cwd else {}
         if proj_rep.get("cleaned_rules"):
             print(f"\n\033[32m✔ Cleaned project rules from: {', '.join(proj_rep['cleaned_rules'])}\033[0m")
 
@@ -1122,7 +1131,24 @@ class _RepairMixin(_InstallerMixinBase):
         2. Upgrades TokenSafe engine to latest release.
         3. Re-synchronizes MCP configs and rules for all active agents.
         4. Refreshes local version cache and restarts running MCP daemons.
+
+        Runs from the home directory: npm replaces the package tree, and an
+        update started inside it (or in an already deleted folder) lost its
+        working directory, so npm and every later step failed.
         """
+        cwd = safe_getcwd()
+        try:
+            os.chdir(fget("HOME", HOME))
+        except OSError:
+            pass
+        try:
+            cls._self_update(cwd, yes=yes, restart_mcp=restart_mcp)
+        finally:
+            if cwd and os.path.isdir(cwd):
+                os.chdir(cwd)
+
+    @classmethod
+    def _self_update(cls, cwd: str, yes: bool, restart_mcp: bool) -> None:
         print(f"\n{BOLD}{CYAN}╔════════════════════════════════════════════════════════════════════╗{RESET}")
         print(f"{BOLD}{CYAN}║             ⚡ TOKENSAFE ONE-CLICK SELF-UPDATE ⚡                 ║{RESET}")
         print(f"{BOLD}{CYAN}╚════════════════════════════════════════════════════════════════════╝{RESET}\n")
@@ -1290,8 +1316,7 @@ class _RepairMixin(_InstallerMixinBase):
         # there is no `tokensafe-python` package to upgrade here.
 
         # Project-level dependencies update (if inside a TokenSafe project)
-        cwd = fget("os", os).getcwd()
-        for cand_pkg in [fget("os", os).path.join(cwd, "package.json"), fget("os", os).path.join(cwd, "frontend", "package.json")]:
+        for cand_pkg in ([os.path.join(cwd, "package.json"), os.path.join(cwd, "frontend", "package.json")] if cwd else []):
             if fget("os", os).path.isfile(cand_pkg):
                 try:
                     with open(cand_pkg, "r", encoding="utf-8") as f:

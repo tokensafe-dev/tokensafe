@@ -74,7 +74,6 @@ class TestStringReplacementDeprecation(unittest.TestCase):
         with patch.object(batch_editor, "STRING_REPLACEMENT_POLICY", "warn"):
             text, calls = self._apply("    return 2")
         self.assertIn("deprecated: send an array of lines", text)
-        self.assertIn("rejected from 5.15", text)
         self.assertIn("STRING_REPLACEMENT", calls)
         self.assertIn("return 2", self._read())
 

@@ -287,16 +287,16 @@ class DistillationCache:
             team_cache_allowed = Consent.team_cache_enabled()
         except Exception:
             team_cache_allowed = False
+        # §6: a short prompt is cheaper to distill locally than to look up remotely.
         try:
-            if not team_cache_allowed:
-                raise RuntimeError("team cache consent not granted")
-            # §6: a short prompt is cheaper to distill locally than to look up remotely.
-            try:
-                l3_floor = int(os.environ.get("TOKENSAFE_L3_MIN_PROMPT_CHARS", str(cls._L3_MIN_PROMPT_CHARS)))
-            except ValueError:
-                l3_floor = cls._L3_MIN_PROMPT_CHARS
-            if len(prompt_text.strip()) < l3_floor:
-                raise RuntimeError("prompt below the L3 lookup floor")
+            l3_floor = int(os.environ.get("TOKENSAFE_L3_MIN_PROMPT_CHARS", str(cls._L3_MIN_PROMPT_CHARS)))
+        except ValueError:
+            l3_floor = cls._L3_MIN_PROMPT_CHARS
+        if not team_cache_allowed or len(prompt_text.strip()) < l3_floor:
+            with cls._lock:
+                cls._misses += 1
+            return None
+        try:
             from tokensafe.team_cache import TeamCache
             exact_key = ("PROMPT", prompt_text)
             lookups = [exact_key]
@@ -436,6 +436,15 @@ class DistillationCache:
                         template_sexpr = excluded.template_sexpr,
                         provider = excluded.provider
                 """, (tmpl_hash, tmpl_prompt[:500], tmpl_sexpr, provider, now_iso))
+            for table in ("distillation_cache", "distillation_templates"):
+                # Oldest first, a tenth at a time, so a full table is not trimmed on every write.
+                rows = cursor.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                if rows > cls._MAX_SQLITE_ENTRIES:
+                    cursor.execute(
+                        f"DELETE FROM {table} WHERE rowid IN "
+                        f"(SELECT rowid FROM {table} ORDER BY created_at, rowid LIMIT ?)",
+                        (rows - cls._MAX_SQLITE_ENTRIES + cls._MAX_SQLITE_ENTRIES // 10,),
+                    )
             conn.commit()
         except Exception as _ts_exc:
             _ts_record_swallowed('distiller_cache', _ts_exc)
@@ -451,7 +460,7 @@ class DistillationCache:
             try:
                 from tokensafe.consent import Consent
                 if not Consent.team_cache_enabled():
-                    raise RuntimeError("team cache consent not granted")
+                    return
                 from tokensafe.team_cache import TeamCache
                 TeamCache.put("PROMPT", prompt_text, clean_distilled, tokens_saved=45)
                 if tmpl_hash and tmpl_sexpr:

@@ -6,6 +6,7 @@ Uses SQLite for persistent, fast, zero-dependency storage.
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
 
 import os
+import sys
 import json
 import time
 import sqlite3
@@ -716,6 +717,30 @@ class MetricsTracker(_MetricsAnalyticsMixin):
         )
         return day_sums
 
+    def _set_aside_non_database(self) -> None:
+        """Renames a file that is no SQLite database, so that metrics start anew.
+
+        A half-written or overwritten file made every command and hook fail for
+        good. Nothing is deleted: the old bytes stay beside the new database.
+        """
+        try:
+            with open(self.db_path, "rb") as fh:
+                head = fh.read(16)
+            if not head or head == b"SQLite format 3\0":
+                return
+            kept = f"{self.db_path}.damaged-{int(time.time())}"
+            os.replace(self.db_path, kept)
+            # A log of the old file must not be replayed into the new one.
+            for suffix in ("-wal", "-shm"):
+                if os.path.exists(self.db_path + suffix):
+                    os.replace(self.db_path + suffix, kept + suffix)
+            print(f"TokenSafe: {self.db_path} was not a database. It was kept as {kept}; counting starts again.",
+                  file=sys.stderr)
+        except FileNotFoundError:
+            return  # a new install
+        except OSError as _ts_exc:
+            _ts_record_swallowed('metrics', _ts_exc)
+
     def _init_db(self):
         with _METRICS_INIT_LOCK:
             if self.db_path in _INITIALIZED_METRICS_DBS:
@@ -725,6 +750,7 @@ class MetricsTracker(_MetricsAnalyticsMixin):
                         return
                 except OSError:
                     pass
+            self._set_aside_non_database()
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 try:

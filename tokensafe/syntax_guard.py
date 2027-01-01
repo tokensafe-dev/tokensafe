@@ -12,6 +12,7 @@ the OUMV spec §8 Mutation Policy (never imply a validation that did not run).
 
 import ast
 import os
+import re
 import warnings
 import shutil
 import subprocess
@@ -61,6 +62,7 @@ def _first_error_line(node) -> int:
     return 0
 
 
+_JSX_RE = re.compile(r"</[A-Za-z>]|/>")
 _COMMON_TYPING_NAMES = frozenset({
     "Optional", "List", "Dict", "Tuple", "Set", "FrozenSet",
     "Any", "Callable", "Sequence", "Iterable", "Mapping", "Union",
@@ -109,6 +111,29 @@ def _check_missing_python_typing_imports(tree: ast.AST) -> str:
     if not missing:
         return ""
     return f"possible missing typing import(s): {', '.join(sorted(missing))}"
+
+
+def _check_treesitter(ext: str, content: str) -> Dict[str, str]:
+    try:
+        from tokensafe.treesitter_backend import TreeSitterBackend
+        parser = TreeSitterBackend.get_parser(ext)
+    except Exception:
+        parser = None
+    if parser is None:
+        return {"status": "skipped", "tool": "tree-sitter",
+                "error": f"tree-sitter grammar for {ext or 'unknown extension'} unavailable"}
+    try:
+        tree = parser.parse(content.encode("utf-8", "replace"))
+    except Exception as e:  # noqa: BLE001 - guard must never raise
+        return {"status": "skipped", "tool": "tree-sitter", "error": str(e)}
+    if not getattr(tree.root_node, "has_error", False):
+        return {"status": "passed", "tool": "tree-sitter"}
+    line = _first_error_line(tree.root_node)
+    return {
+        "status": "failed",
+        "tool": "tree-sitter",
+        "error": f"line {line}: syntax error" if line else "syntax error",
+    }
 
 
 def check_syntax(abs_path: str, content: str) -> Dict[str, str]:
@@ -162,11 +187,18 @@ def check_syntax(abs_path: str, content: str) -> Dict[str, str]:
                 return {"status": "skipped", "tool": "node-check", "error": proc.status}
             if proc.returncode == 0:
                 return {"status": "passed", "tool": "node --check"}
-            err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            if _JSX_RE.search(content):
+                # node cannot parse JSX, which many projects keep in plain .js files.
+                return _check_treesitter(".jsx", content)
+            output = (proc.stderr or proc.stdout or "").strip()
+            # The first line names the temp copy, not the problem.
+            where = re.search(re.escape(os.path.basename(tmp_path)) + r":(\d+)", output)
+            reason = re.search(r"^\w*Error: .*$", output, re.MULTILINE)
             return {
                 "status": "failed",
                 "tool": "node --check",
-                "error": err_lines[0] if err_lines else "syntax check failed",
+                "error": (f"line {where.group(1)}: " if where else "")
+                + (reason.group(0) if reason else "syntax check failed"),
             }
         except subprocess.TimeoutExpired:
             return {"status": "skipped", "tool": "node-check", "error": "timeout"}
@@ -179,26 +211,7 @@ def check_syntax(abs_path: str, content: str) -> Dict[str, str]:
                 pass
 
     if strategy == "treesitter":
-        try:
-            from tokensafe.treesitter_backend import TreeSitterBackend
-            parser = TreeSitterBackend.get_parser(ext)
-        except Exception:
-            parser = None
-        if parser is None:
-            return {"status": "skipped", "tool": "tree-sitter",
-                    "error": f"tree-sitter grammar for {ext or 'unknown extension'} unavailable"}
-        try:
-            tree = parser.parse(content.encode("utf-8", "replace"))
-        except Exception as e:  # noqa: BLE001 - guard must never raise
-            return {"status": "skipped", "tool": "tree-sitter", "error": str(e)}
-        if not getattr(tree.root_node, "has_error", False):
-            return {"status": "passed", "tool": "tree-sitter"}
-        line = _first_error_line(tree.root_node)
-        return {
-            "status": "failed",
-            "tool": "tree-sitter",
-            "error": f"line {line}: syntax error" if line else "syntax error",
-        }
+        return _check_treesitter(ext, content)
 
     return {
         "status": "skipped",

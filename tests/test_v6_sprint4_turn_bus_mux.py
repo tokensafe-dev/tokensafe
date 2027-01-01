@@ -107,6 +107,7 @@ class TestV6Sprint4(unittest.TestCase):
         self.assertEqual(stats["kind"], "semantic_edit_fail_loop")
         self.assertIn("app.py", out[-1]["content"])
 
+    @patch.dict(os.environ, {"TOKENSAFE_WIRE_TOOL_MULTIPLEX": "1"})
     def test_wire_tool_multiplexer_openai_and_anthropic(self):
         # 24 verbose third-party tools + 1 core tool
         def mk_oai(name):
@@ -168,6 +169,7 @@ class TestV6Sprint4(unittest.TestCase):
         self.assertEqual(tool_compressor.demultiplex_tool_calls(resp_a, allowed_names=set(meta_a["cold_names"])), 1)
         self.assertEqual(resp_a["content"][0]["name"], "mcp__srv__tool_5")
 
+    @patch.dict(os.environ, {"TOKENSAFE_WIRE_TOOL_MULTIPLEX": "1"})
     def test_wire_tool_multiplexer_edge_cases(self):
         def mk_oai(name, desc="desc "):
             return {

@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 from tokensafe.batch_editor import execute_batch_edits
 import tokensafe.mcp_server as mcp
+from tokensafe.mcp._shared import VERIFY_MARGIN_SEC
 
 
 FAILING_TEST = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_fails(self):\n        self.fail('boom')\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
@@ -131,7 +132,7 @@ class TestVerifyDefaultWiring(unittest.TestCase):
     def test_an_explicit_timeout_wins(self):
         with patch.dict(os.environ, {"TOKENSAFE_VERIFY_DEFAULT": "auto"}):
             budget = mcp._tool_timeout("apply_edits", {"verify": "python3 -m unittest", "verify_timeout_sec": 15})
-        self.assertEqual(budget, 20.0)
+        self.assertEqual(budget, 15 + VERIFY_MARGIN_SEC)
 
     def test_dispatch_turns_a_missing_verify_into_auto(self):
         calls = {}

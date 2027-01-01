@@ -8,7 +8,7 @@ import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.backend_release import BACKEND_RELEASE_TAG
-from tokensafe.inject.common import (_MARK_BEGIN, _MARK_END, _app_root, _backup_path, _delete_manifest, _read_manifest, _sha256_file, _write_manifest)
+from tokensafe.inject.common import (_MARK_BEGIN, _MARK_END, _app_root, _backup_path, _delete_manifest, _read_manifest, _sha256_file, _write_manifest, _write_source)
 
 # net/http has no Anchor line to patch: the adapter constructs the mux itself.
 # The plan shows this recipe and apply() never rewrites the user's main.go.
@@ -411,8 +411,7 @@ def apply_go_patch(workspace: str, dry_run: bool = False, root: str = ".") -> Di
                 os.unlink(backup)
         return {"status": "skipped", "reason": dep_error}
 
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(patched)
+    _write_source(path, patched)
 
     tidy_ok, tidy_output = _go_tidy(root_dir)
     build_ok, build_output = _go_build(root_dir) if tidy_ok else (False, tidy_output)

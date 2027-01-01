@@ -55,7 +55,9 @@ class TestPhase5NonCodeReducers(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("[F401]", out)
         self.assertIn("[E501]", out)
-        self.assertLess(count_tokens(out), count_tokens(raw_ruff) * 0.45)
+        # Every place stays listed; the old 0.45 was met by hiding 36 of the 40.
+        self.assertIn("mod_24.py:25:5", out)
+        self.assertLess(count_tokens(out), count_tokens(raw_ruff) * 0.65)
 
         ci_lines = [f"2026-12-25T10:00:{i%60:02d}.123Z CACHED [builder {i}/30] COPY . ." for i in range(40)]
         ci_lines.append("2026-12-25T10:01:05.000Z ##[error]Process completed with exit code 1.")

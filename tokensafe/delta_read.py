@@ -18,6 +18,7 @@ import threading
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
+from tokensafe.repo_layout import split_lines
 from tokensafe.stash import stash_block
 from tokensafe.tokenizer import count_tokens
 
@@ -96,7 +97,7 @@ def subtract_covered_ranges(
         prev = _SNAPSHOTS.get(key)
     if not prev or prev[0] != sha:
         return None
-    lines = full_text.splitlines()
+    lines = split_lines(full_text)
     if not lines:
         return None
     covered = prev[2]
@@ -160,12 +161,12 @@ def compute_post_edit_delta(
         prev = _SNAPSHOTS.get(key)
     if not prev or prev[0] == new_sha:
         return None
-    old_lines = prev[1].splitlines()
+    old_lines = split_lines(prev[1])
     # Require full-file prior coverage before computing a post-edit whole-file delta.
     _cov = prev[2] or []
     if not _cov or _cov[0][0] > 1 or _cov[-1][1] < len(old_lines):
         return None
-    new_lines = new_text.splitlines()
+    new_lines = split_lines(new_text)
     if len(new_lines) < 40:
         return None
     diff_lines = list(difflib.unified_diff(

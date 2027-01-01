@@ -29,6 +29,68 @@ _OPENAI_ONLY_FIELDS = (
 )
 
 
+# Anthropic request fields with a counterpart in the internal chat form. Every
+# other one (metadata, top_k, context_management, ...) rides along unchanged.
+_ANTHROPIC_MAPPED_FIELDS = frozenset({
+    "model", "max_tokens", "messages", "system", "temperature", "top_p", "stop_sequences",
+    "stream", "thinking", "output_config", "tools", "tool_choice",
+})
+_ANTHROPIC_MAPPED_TOOL_FIELDS = frozenset({
+    "type", "name", "description", "input_schema", "cache_control",
+})
+
+
+def _without_cache_control(blocks: List[Any]) -> List[Any]:
+    """Client breakpoints are dropped: the proxy sets its own, and four is the limit."""
+    return [
+        {k: v for k, v in b.items() if k != "cache_control"} if isinstance(b, dict) else b
+        for b in blocks
+    ]
+
+
+def _client_cache_ttl(payload: Dict[str, Any]) -> str:
+    """The longest cache lifetime the client asked for on a breakpoint, "" without any."""
+    found = ""
+    groups = [payload.get("system"), payload.get("tools")]
+    groups += [m.get("content") for m in payload.get("messages") or [] if isinstance(m, dict)]
+    for group in groups:
+        for block in group if isinstance(group, list) else []:
+            marker = block.get("cache_control") if isinstance(block, dict) else None
+            if isinstance(marker, dict):
+                if marker.get("ttl") == "1h":
+                    return "1h"
+                found = "5m"
+    return found
+
+
+def _needs_verbatim(blocks: List[Any]) -> bool:
+    """True for assistant content the chat form cannot hold: other block types or another order."""
+    rank = {"thinking": 0, "redacted_thinking": 0, "text": 1, "tool_use": 2}
+    last = 0
+    for block in blocks:
+        kind = rank.get(block.get("type"), -1) if isinstance(block, dict) else -1
+        if kind < last:
+            return True
+        last = kind
+    return False
+
+
+def _verbatim_blocks(msg: Dict[str, Any]) -> List[Any]:
+    """The client's own assistant blocks, with a breakpoint set on the chat form moved over."""
+    blocks = list(msg["_tokensafe_verbatim"])
+    content = msg.get("content")
+    marker = next((
+        b["cache_control"] for b in (content if isinstance(content, list) else [])
+        if isinstance(b, dict) and isinstance(b.get("cache_control"), dict)
+    ), None)
+    if marker:
+        for i in range(len(blocks) - 1, -1, -1):
+            if isinstance(blocks[i], dict) and blocks[i].get("type") not in ("thinking", "redacted_thinking"):
+                blocks[i] = {**blocks[i], "cache_control": marker}
+                break
+    return blocks
+
+
 def _blocks_from_content(content: Any, role: str = "user") -> List[Dict[str, Any]]:
     """Converts one OpenAI message content (str or block list) into Anthropic content blocks."""
     blocks: List[Dict[str, Any]] = []
@@ -93,6 +155,22 @@ def _merge_same_role(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return merged
 
 
+def _stops_inside_a_value(raw: Any) -> bool:
+    """True for JSON text that ends early by more than its last brace."""
+    try:
+        json.loads(raw)
+    except json.JSONDecodeError as exc:
+        if not exc.msg.startswith("Unterminated string") and exc.pos < len(raw.rstrip()):
+            return False  # malformed in the middle, not cut off
+    except TypeError:
+        return False
+    try:
+        json.loads(raw.rstrip().rstrip(",") + "}")
+        return False
+    except json.JSONDecodeError:
+        return True
+
+
 def _translate_openai_payload_to_anthropic(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Converts an OpenAI chat-completions payload into an Anthropic /v1/messages payload."""
     src_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
@@ -103,6 +181,12 @@ def _translate_openai_payload_to_anthropic(payload: Dict[str, Any]) -> Dict[str,
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
+        if role == "system" and msg.get("_tokensafe_in_place"):
+            out_messages.append({"role": "system", "content": _collapse_plain_text(_blocks_from_content(msg.get("content")))})
+            continue
+        if role == "assistant" and isinstance(msg.get("_tokensafe_verbatim"), list):
+            out_messages.append({"role": "assistant", "content": _verbatim_blocks(msg)})
+            continue
         if role in ("system", "developer"):
             for blk in _blocks_from_content(msg.get("content"), role):
                 system_parts.append(blk)
@@ -122,10 +206,12 @@ def _translate_openai_payload_to_anthropic(payload: Dict[str, Any]) -> Dict[str,
                     if not isinstance(tool_input, dict):
                         tool_input = {"_raw": tool_input}
                 except Exception:
-                    # Self-healing: repair malformed argument JSON instead of
-                    # silently dropping the tool call's inputs.
                     from tokensafe.json_repair import parse_tool_arguments
-                    tool_input = parse_tool_arguments(fn.get("arguments")) or {}
+                    raw = fn.get("arguments")
+                    # Repair malformed argument JSON, but keep text that stops inside
+                    # a value as it is: closing it would show the model a cut-off
+                    # call as a complete one.
+                    tool_input = {"_raw": raw} if _stops_inside_a_value(raw) else parse_tool_arguments(raw) or {}
                 blocks.append({
                     "type": "tool_use",
                     "id": tc.get("id") or "toolu_call",
@@ -212,7 +298,11 @@ def _translate_openai_payload_to_anthropic(payload: Dict[str, Any]) -> Dict[str,
         for t in tools:
             if not isinstance(t, dict):
                 continue
-            if isinstance(t.get("input_schema"), dict) and t.get("name"):
+            if t.get("type") == "_tokensafe_tool" and isinstance(t.get("tool"), dict):
+                at = dict(t["tool"])
+                if isinstance(t.get("cache_control"), dict):
+                    at["cache_control"] = t["cache_control"]
+            elif isinstance(t.get("input_schema"), dict) and t.get("name"):
                 at = dict(t)
             else:
                 fn = t.get("function") if isinstance(t.get("function"), dict) else t
@@ -224,13 +314,19 @@ def _translate_openai_payload_to_anthropic(payload: Dict[str, Any]) -> Dict[str,
                     "description": fn.get("description") or "",
                     "input_schema": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}},
                 }
+                if isinstance(t.get("_tokensafe_tool_extra"), dict):
+                    at.update(t["_tokensafe_tool_extra"])
                 if isinstance(t.get("cache_control"), dict):
                     at["cache_control"] = t["cache_control"]
             ant_tools.append(at)
         if ant_tools:
             out["tools"] = ant_tools
             tc = payload.get("tool_choice")
-            if tc == "auto" or (isinstance(tc, dict) and tc.get("type") == "auto"):
+            if tc is not None and isinstance(payload.get("_tokensafe_tool_choice"), dict):
+                out["tool_choice"] = payload["_tokensafe_tool_choice"]
+            elif tc == "none":
+                out["tool_choice"] = {"type": "none"}
+            elif tc == "auto" or (isinstance(tc, dict) and tc.get("type") == "auto"):
                 out["tool_choice"] = {"type": "auto"}
             elif tc == "required" or (isinstance(tc, dict) and tc.get("type") == "required"):
                 out["tool_choice"] = {"type": "any"}
@@ -249,6 +345,10 @@ def _translate_openai_payload_to_anthropic(payload: Dict[str, Any]) -> Dict[str,
         out["output_config"] = payload["_tokensafe_output_config"]
     elif isinstance(payload.get("output_config"), dict):
         out["output_config"] = payload["output_config"]
+    extra = payload.get("_tokensafe_anthropic_extra")
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            out.setdefault(k, v)
     return out
 
 
@@ -326,9 +426,6 @@ def _translate_openai_error_body_to_anthropic(err_bytes: bytes) -> bytes:
     except Exception as _ts_exc:
         _ts_record_swallowed('proxy_pkg.providers', _ts_exc)
     return err_bytes
-
-
-_TOOL_RESULT_MEDIA_TYPES = ("image", "document")
 
 
 _ANTHROPIC_PASSTHROUGH_HEADERS = ("anthropic-beta", "anthropic-version")
@@ -525,10 +622,28 @@ def _strip_anthropic_side_channels(payload: Dict[str, Any]) -> None:
     """
     payload.pop("_tokensafe_thinking_cfg", None)
     payload.pop("_tokensafe_output_config", None)
+    payload.pop("_tokensafe_anthropic_extra", None)
+    payload.pop("_tokensafe_tool_choice", None)
+    payload.pop("_tokensafe_cache_ttl", None)
+    if isinstance(payload.get("tools"), list):
+        # Server tools run inside the Anthropic API; nobody else can answer them.
+        payload["tools"] = [
+            {k: v for k, v in t.items() if k != "_tokensafe_tool_extra"} if isinstance(t, dict) else t
+            for t in payload["tools"] if not (isinstance(t, dict) and t.get("type") == "_tokensafe_tool")
+        ]
+        if not payload["tools"]:
+            payload.pop("tools")
+            payload.pop("tool_choice", None)
     for msg in payload.get("messages") or []:
         if not isinstance(msg, dict):
             continue
         msg.pop("_tokensafe_thinking", None)
+        msg.pop("_tokensafe_verbatim", None)
+        msg.pop("_tokensafe_in_place", None)
+        if msg.get("role") == "system" and isinstance(msg.get("content"), list):
+            msg["content"] = "\n".join(
+                b["text"] for b in msg["content"] if isinstance(b, dict) and isinstance(b.get("text"), str)
+            )
         media = msg.pop("_tokensafe_media", None)
         notes: List[str] = []
         if isinstance(media, list) and media:
@@ -577,9 +692,18 @@ def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str,
             return "\n".join(parts)
         return ""
 
-    system_text = _text_blocks(payload.get("system"))
-    if system_text:
-        out_messages.append({"role": "system", "content": system_text})
+    system = payload.get("system")
+    system_blocks = [
+        b for b in (system if isinstance(system, list) else [])
+        if isinstance(b, dict) and isinstance(b.get("text"), str) and b["text"]
+    ]
+    if len(system_blocks) > 1:
+        # Block borders matter to the API (the first block identifies the client).
+        out_messages.append({"role": "system", "content": _without_cache_control(system_blocks)})
+    else:
+        system_text = _text_blocks(system)
+        if system_text:
+            out_messages.append({"role": "system", "content": system_text})
 
     for msg in payload.get("messages") or []:
         if not isinstance(msg, dict):
@@ -615,9 +739,13 @@ def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str,
             m: Dict[str, Any] = {"role": "assistant", "content": "\n\n".join(text_parts) if text_parts else None}
             if tool_calls:
                 m["tool_calls"] = tool_calls
-            if thinking_blocks:
+            if _needs_verbatim(blocks):
+                m["_tokensafe_verbatim"] = _without_cache_control(blocks)
+            elif thinking_blocks:
                 m["_tokensafe_thinking"] = thinking_blocks
             out_messages.append(m)
+        elif role == "system":
+            out_messages.append({"role": "system", "content": _text_blocks(content), "_tokensafe_in_place": True})
         elif role == "user":
             blocks = content if isinstance(content, list) else ([{"type": "text", "text": content}] if isinstance(content, str) else [])
             pending_results: List[Dict[str, Any]] = []
@@ -651,14 +779,10 @@ def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str,
                     if blk.get("is_error") is True:
                         tool_msg["_tokensafe_is_error"] = True
                     if isinstance(tc, list):
-                        media = [b for b in tc if isinstance(b, dict) and b.get("type") in _TOOL_RESULT_MEDIA_TYPES]
+                        media = [b for b in tc if isinstance(b, dict) and not isinstance(b.get("text"), str)]
                         if media:
                             tool_msg["_tokensafe_media"] = media
                     pending_results.append(tool_msg)
-                elif btype == "document" and isinstance(blk.get("source"), dict):
-                    # No OpenAI chat equivalent: carried verbatim for an Anthropic
-                    # upstream (and stripped before an OpenAI-dialect one).
-                    user_parts.append({"type": "_tokensafe_block", "block": blk})
                 elif btype == "text" and isinstance(blk.get("text"), str):
                     user_parts.append({"type": "text", "text": blk["text"]})
                 elif btype == "image" and isinstance(blk.get("source"), dict):
@@ -668,6 +792,13 @@ def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str,
                         user_parts.append({"type": "image_url", "image_url": {"url": f"data:{media};base64,{src['data']}"}})
                     elif src.get("url"):
                         user_parts.append({"type": "image_url", "image_url": {"url": src["url"]}})
+                    else:
+                        user_parts.append({"type": "_tokensafe_block", "block": _without_cache_control([blk])[0]})
+                else:
+                    # No OpenAI chat equivalent (a document, a file image, ...):
+                    # carried verbatim for an Anthropic upstream, and named as
+                    # omitted for an OpenAI-dialect one.
+                    user_parts.append({"type": "_tokensafe_block", "block": _without_cache_control([blk])[0]})
             _flush_user_parts()
             out_messages.extend(pending_results)
             if not pending_results:
@@ -694,23 +825,35 @@ def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str,
     if isinstance(tools, list) and tools:
         oai_tools = []
         for t in tools:
-            if not isinstance(t, dict) or not t.get("name"):
+            if not isinstance(t, dict) or not (t.get("name") or t.get("type")):
+                continue
+            if t.get("type") not in (None, "custom", "function"):
+                oai_tools.append({
+                    "type": "_tokensafe_tool", "name": str(t.get("name") or t["type"]),
+                    "tool": _without_cache_control([t])[0],
+                })
                 continue
             if isinstance(t.get("parameters"), dict) and t.get("function") is None:
                 # already OpenAI-shaped
                 oai_tools.append(t)
                 continue
-            oai_tools.append({
+            oai_tool: Dict[str, Any] = {
                 "type": "function",
                 "function": {
                     "name": t["name"],
                     "description": t.get("description") or "",
                     "parameters": t.get("input_schema") if isinstance(t.get("input_schema"), dict) else {"type": "object", "properties": {}},
                 },
-            })
+            }
+            tool_extra = {k: v for k, v in t.items() if k not in _ANTHROPIC_MAPPED_TOOL_FIELDS}
+            if tool_extra:
+                oai_tool["_tokensafe_tool_extra"] = tool_extra
+            oai_tools.append(oai_tool)
         if oai_tools:
             out["tools"] = oai_tools
         tc = payload.get("tool_choice")
+        if isinstance(tc, dict):
+            out["_tokensafe_tool_choice"] = tc
         if tc == "auto" or (isinstance(tc, dict) and tc.get("type") == "auto"):
             out["tool_choice"] = "auto"
         elif tc == "none" or (isinstance(tc, dict) and tc.get("type") == "none"):
@@ -719,6 +862,12 @@ def _translate_anthropic_payload_to_openai(payload: Dict[str, Any]) -> Dict[str,
             out["tool_choice"] = "required"
         elif isinstance(tc, dict) and tc.get("type") == "tool" and tc.get("name"):
             out["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
+    extra = {k: v for k, v in payload.items() if k not in _ANTHROPIC_MAPPED_FIELDS and v is not None}
+    if extra:
+        out["_tokensafe_anthropic_extra"] = extra
+    client_ttl = _client_cache_ttl(payload)
+    if client_ttl:
+        out["_tokensafe_cache_ttl"] = client_ttl
     return out
 
 

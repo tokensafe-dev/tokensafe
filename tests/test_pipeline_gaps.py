@@ -18,6 +18,11 @@ Bugs & gaps this file locks down:
 8. LoopDetector alternation is not a loop.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import os
 import sys
 import json

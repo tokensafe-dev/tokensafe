@@ -75,6 +75,8 @@ Seat and license management is available through the [dashboard](https://dashboa
 
 ## Privacy Controls
 
-- **Telemetry opt-out**: set `TOKENSAFE_TELEMETRY_DISABLED=1` to disable all cloud telemetry sync. Local metrics keep working; nothing leaves the machine.
+- **Telemetry opt-out**: set `TOKENSAFE_TELEMETRY_DISABLED=1` to disable all cloud telemetry sync. Local metrics keep working and no usage data leaves the machine.
+- **License renewal**: after `tokensafe login`, TokenSafe renews the license in the week before it expires, also with telemetry disabled. The request goes to `https://api.tokensafe.dev/api/auth/device/refresh` and carries only the device token from your login and a machine fingerprint. Without it a paid license would simply expire. To stop it, run `tokensafe logout`.
+- **Offline grace period**: a paid license that expires while the machine is offline keeps working for 3 days. `tokensafe license` shows until when. Trials have no grace period, and it ends as soon as the server reports that the subscription is over.
 - **Data location**: local metrics live in `~/.tokensafe/data/` (override with `TOKENSAFE_DATA_DIR`). Source code is never transmitted: slicing, guarding, and compaction run locally on file contents that never leave the disk.
 - **Zero source code transmitted**: the cloud sees only counters (token totals, event types), never file contents or prompts. The opt-in Review Gatekeeper critic is the exception: it sends a token-bounded, secret-redacted diff bundle when `semantic_critic.enabled` is true. Full accounting contract: [METRICS.md](../METRICS.md).

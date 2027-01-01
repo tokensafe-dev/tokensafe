@@ -78,10 +78,8 @@ class TestKimiIntegration(unittest.TestCase):
 
             # The managed plugin declares the server itself: the duplicate
             # user-level entry must be migrated away (one server, one tool list).
-            self.assertTrue(os.path.isfile(mcp_path))
-            with open(mcp_path, "r", encoding="utf-8") as f:
-                mcp_data = json.load(f)
-            self.assertNotIn("tokensafe", mcp_data.get("mcpServers", {}))
+            self.assertFalse(os.path.exists(mcp_path))
+            self.assertTrue(AgentInstaller._is_agent_configured("kimi", custom_registry_entry))
 
             # Check installed.json
             self.assertTrue(os.path.isfile(installed_path))

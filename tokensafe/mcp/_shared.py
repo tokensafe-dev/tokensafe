@@ -116,6 +116,11 @@ _HOST_CONVERSATION: "contextvars.ContextVar[Tuple[str, bool]]" = contextvars.Con
 )
 
 
+# Set for one call that two windows made at the same moment with the same
+# arguments (parallel subagents given one brief): nobody can tell whose it is.
+_UNBOUND_CALL: "contextvars.ContextVar[str]" = contextvars.ContextVar("tokensafe_unbound_call", default="")
+
+
 _HOST_BINDING_REASON: "contextvars.ContextVar[str]" = contextvars.ContextVar(
     "tokensafe_host_binding_reason", default=""
 )
@@ -186,7 +191,7 @@ def _ensure_delivered_loaded_locked() -> None:
     session_id = str(fget("_delivered_session_id", _delivered_session_id)() or "")
     if fget("_DELIVERED_SESSION", _DELIVERED_SESSION) == session_id:
         return
-    if fget("_DELIVERED_SESSION", _DELIVERED_SESSION):
+    if fget("_DELIVERED_SESSION", _DELIVERED_SESSION) and not fget("_DELIVERED_SESSION", _DELIVERED_SESSION).startswith("unbound:"):
         # Park previous session's delivered map in memory LRU to avoid disk thrashing
         # when concurrent subagents / conversations alternate within one MCP process.
         fget("_DELIVERED_SESSION_CACHE", _DELIVERED_SESSION_CACHE)[fget("_DELIVERED_SESSION", _DELIVERED_SESSION)] = (fget("_EPOCH_GEN", _EPOCH_GEN), OrderedDict(fget("_IN_PROCESS_DELIVERED", _IN_PROCESS_DELIVERED)))
@@ -246,7 +251,7 @@ def _ensure_delivered_loaded_locked() -> None:
                     if sig is not None:
                         try:
                             with open(real, "r", encoding="utf-8", errors="replace") as _wf:
-                                fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS)[wkey] = (sig, _wf.read().splitlines())
+                                fget("_READ_SNAPSHOTS", _READ_SNAPSHOTS)[wkey] = (sig, _split_lines(_wf.read()))
                         except OSError:
                             pass
 
@@ -258,7 +263,7 @@ def _save_delivered_snapshot() -> None:
         gset("_delivered_dirty", False)
         gset("_delivered_last_write", fget("time", time).monotonic())
         session_id = fget("_DELIVERED_SESSION", _DELIVERED_SESSION)
-        if not session_id:
+        if not session_id or session_id.startswith("unbound:"):
             return
         try:
             entries = {}
@@ -487,7 +492,19 @@ def _delivered_session_id() -> str:
     conversation, _bound = fget("_HOST_CONVERSATION", _HOST_CONVERSATION).get()
     if conversation:
         return f"conv:{conversation}"
-    return fget("_mcp_session_id", _mcp_session_id)()
+    # Under a shared key the second caller was told "already delivered" for text
+    # only the first one had received.
+    return _UNBOUND_CALL.get() or fget("_mcp_session_id", _mcp_session_id)()
+
+
+def _loop_session_id() -> str:
+    """Whose repeats the loop guard counts; "" (not counted) when nobody can tell.
+
+    Counted per client, three parallel subagents reading one file were stopped
+    as a loop, and the third never got the file.
+    """
+    key = fget("_delivered_session_id", _delivered_session_id)()
+    return "" if key.startswith("unbound:") else key
 
 
 def _window_key(path: str) -> str:
@@ -1015,6 +1032,26 @@ MCP_TOOL_TIMEOUT = float(os.environ.get("TOKENSAFE_MCP_TIMEOUT", "8.0"))
 MCP_GRAPH_TIMEOUT = float(os.environ.get("TOKENSAFE_MCP_GRAPH_TIMEOUT", "30.0"))
 
 
+def _split_lines(text: str) -> List[str]:
+    """Lines as readers, parsers and editors number them: one per ``\\n``.
+
+    ``str.splitlines()`` also breaks on form feeds, NEL and U+2028, and every line
+    number after such a character would point at the wrong line.
+    """
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+# Call budget beyond the verify command itself: the write, and the reserve
+# batch_editor keeps to stop the runner and report (_VERIFY_REPLY_RESERVE_SEC).
+VERIFY_MARGIN_SEC = 7
+
+
+EDIT_TOOLS = ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol")
+
+
 _GRAPH_TOOLS = {
     "repo_map",
     "get_architecture_graph",
@@ -1153,7 +1190,7 @@ def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
                 "changed. Narrow `path`/`scope` (or lower `max_results`), or raise "
                 "TOKENSAFE_MCP_TIMEOUT, then retry once."
             )
-        elif tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
+        elif tool_name in EDIT_TOOLS:
             advice = (
                 "the call was cut at its deadline — the edits may already be on disk. "
                 "Read the file before retrying; pass verify='off' or a smaller "
@@ -1164,7 +1201,7 @@ def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
                 "the call was cut at its deadline; narrow the target or pass a smaller "
                 "range/timeout and retry once."
             )
-    elif tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
+    elif tool_name in EDIT_TOOLS:
         advice = (
             "Verify the target file on disk (edits may already be written if verification timed out), "
             "or retry with verify='off' / a larger verify_timeout_sec."
@@ -1176,13 +1213,12 @@ def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
         advice = (
             "read_web_page intentionally refuses localhost and private-network URLs (SSRF guard). "
             "For a local dev server use oumv(action='observe', target=url) or a bounded "
-            "`curl -s <url> | head -c 4000` through run_command."
+            "`curl -s <url> | head -c 4000` in your shell tool."
         )
     elif "unknown tool" in clean_reason:
         advice = (
-            "This server does not expose that tool name — call tools/list to see the "
-            "names actually offered (scoped_search / smart_read_file / repo_map / ...), "
-            "then retry with one of them."
+            "Use a name from this server's tool list, such as scoped_search, smart_read_file "
+            "or repo_map."
         )
     elif "empty result returned" in clean_reason.lower():
         advice = (
@@ -1191,9 +1227,8 @@ def _fallback_error(tool_name: str, reason: str, hint: str = "") -> dict:
         )
     else:
         advice = (
-            "Try an alternative approach instead of repeating this exact call: "
-            "narrow the target 'path'/'project_path' or 'depth', inspect a specific file with 'smart_read_file', "
-            "or fall back to standard 'read_file' / bounded 'run_command'."
+            "Try an alternative approach, not this exact call: fix the argument named above, "
+            "read the file with smart_read_file(path=...), or find it with scoped_search(query=...)."
         )
     return {
         "isError": True,
@@ -1371,7 +1406,7 @@ def _sync_read_windows(key: str, lines: Optional[List[str]] = None) -> List[Tupl
             return list(windows)
         try:
             with open(real, "r", encoding="utf-8", errors="replace") as handle:
-                lines = handle.read().splitlines()
+                lines = _split_lines(handle.read())
         except OSError:
             return list(windows)
     if snap is not None and windows and snap[1] != lines:
@@ -1984,8 +2019,8 @@ def _render_diff_read(
     """Render a bounded unified diff, or (None, stats) when it would not pay off."""
     import difflib
 
-    old_lines = baseline.splitlines()
-    new_lines = current.splitlines()
+    old_lines = _split_lines(baseline)
+    new_lines = _split_lines(current)
     diff_lines = list(
         difflib.unified_diff(
             old_lines,
@@ -2311,7 +2346,7 @@ def _verbatim_symbol_block(path: str, symbol: str) -> Tuple[str, int, int]:
         if target is None:
             return "", 0, 0
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            source = handle.read().splitlines()
+            source = _split_lines(handle.read())
         first = max(1, int(getattr(target, "line_start", 1) or 1))
         last = min(len(source), int(getattr(target, "line_end", first) or first))
         if last < first:
@@ -2387,6 +2422,23 @@ from tokensafe.mcp._output_guard import (
 _RESPONSE_BUDGET_BYTES = 8800 - _ENVELOPE_HEADROOM_BYTES
 
 
+# Half of the cut range reads in recorded Claude sessions were followed by a read
+# of the rest. At 12 KB those reads cost 39% fewer input tokens than at 8.6 KB,
+# because each follow-up call re-reads the whole context. Antigravity cuts tool
+# output above ~10K chars itself, so other hosts keep the smaller budget.
+_CLAUDE_SLICE_BUDGET_BYTES = 12000
+
+
+def _slice_budget_bytes() -> int:
+    """Wire bytes one page of a requested line range may carry on this host."""
+    from tokensafe.mcp._output_guard import _effective_max_bytes
+    budget = fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES)
+    if fget("_host_agent_hint", _host_agent_hint)() == "claude":
+        budget = max(budget, _CLAUDE_SLICE_BUDGET_BYTES)
+    headroom = fget("_ENVELOPE_HEADROOM_BYTES", _ENVELOPE_HEADROOM_BYTES)
+    return _effective_max_bytes(budget + headroom) - headroom
+
+
 def _slice_continuation(next_line: int, last_line: int, hash8: str = "") -> str:
     """Tells the caller exactly where a paged line range continues.
 
@@ -2412,18 +2464,19 @@ def _page_range_slice(
     when everything fits, otherwise its first lines, and `cut` is the first
     line that was left out (None when nothing was).
     """
-    lines = content.splitlines()
+    budget = _slice_budget_bytes()
+    lines = _split_lines(content)
     whole = f"// [TOCP Raw Slice: lines {first}-{first + len(lines) - 1} of {name}]\n" + content
-    if fget("_wire_bytes", _wire_bytes)(prefetch_block + whole) <= fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
+    if fget("_wire_bytes", _wire_bytes)(prefetch_block + whole) <= budget:
         return prefetch_block, content, None
-    if fget("_wire_bytes", _wire_bytes)(whole) <= fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
+    if fget("_wire_bytes", _wire_bytes)(whole) <= budget:
         return "", content, None
 
     def _fits(count: int) -> bool:
         last = first + count - 1
         text = "".join(line + "\n" for line in lines[:count])
         tail = fget("_slice_continuation", _slice_continuation)(first + count, first + len(lines) - 1, hash8)
-        return fget("_wire_bytes", _wire_bytes)(f"// [TOCP Raw Slice: lines {first}-{last} of {name}]\n" + text + tail) <= fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES)
+        return fget("_wire_bytes", _wire_bytes)(f"// [TOCP Raw Slice: lines {first}-{last} of {name}]\n" + text + tail) <= budget
 
     low, high = 0, len(lines)  # an empty page fits, the whole range does not
     while high - low > 1:
@@ -2452,7 +2505,7 @@ def _expand_page_lines(text: str, offset: int, budget: int) -> int:
     room = budget - 220  # the "[TokenSafe: lines A-B of T (hash H) — next page: run_helper(...)]" line
     count = 0
     used = 0
-    for line in text.splitlines()[offset:]:
+    for line in _split_lines(text)[offset:]:
         need = fget("_wire_bytes", _wire_bytes)(line + "\n")
         if count and used + need > room:
             break
@@ -2493,12 +2546,12 @@ def _default_verify_timeout() -> int:
         configured = 120
     try:
         # 120 s matches the verify default and the transport budget _tool_timeout
-        # grants apply_edits (declared + 5): a 30 s host assumption cut every
+        # grants apply_edits (declared + VERIFY_MARGIN_SEC): a 30 s host assumption cut every
         # 25-60 s suite (9 false timeouts in one session).
         client_budget = int(fget("os", os).environ.get("TOKENSAFE_TOOL_TIMEOUT", "120"))
     except (TypeError, ValueError):
         client_budget = 120
-    return max(1, min(configured, max(5, client_budget - 5)))
+    return max(1, min(configured, max(5, client_budget - VERIFY_MARGIN_SEC)))
 
 
 def _tool_timeout(tool_name: str, tool_args: dict) -> float:
@@ -2509,7 +2562,7 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
     caller "could not complete" about work that did complete. Ask for the declared
     verify budget plus a margin, capped so a hung suite cannot wedge the server.
     """
-    if tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
+    if tool_name in EDIT_TOOLS:
         raw_verify = tool_args.get("verify")
         explicit_off = str(raw_verify).strip().lower() in ("off", "false", "0", "no") if raw_verify not in (None, "") else False
         implicit = raw_verify in (None, "") and fget("_verify_default_enabled", _verify_default_enabled)()
@@ -2522,7 +2575,7 @@ def _tool_timeout(tool_name: str, tool_args: dict) -> float:
         except (TypeError, ValueError):
             declared = fallback if has_verify else 0
         if declared > 0:
-            return min(max(fget("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT), declared + 5.0), 180.0)
+            return min(max(fget("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT), declared + VERIFY_MARGIN_SEC), 180.0)
         return fget("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT)
     if tool_name in ("review_gatekeeper", "review") or (
         tool_name == "run_helper" and str(tool_args.get("action") or "").strip().lower() == "review"

@@ -13,6 +13,7 @@ import stat
 import sys
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe import call_context as _call_context
@@ -60,6 +61,7 @@ from tokensafe.workspace_roots import (
 
 from tokensafe.mcp import _shared
 from tokensafe.mcp._shared import (
+    EDIT_TOOLS,
     _DIGEST_CACHE, _FINGERPRINT_EXTS, _FINGERPRINT_SKIP, _QUALITY_AUDIT_CACHE,
     _file_digest, _observe_seed_read_cache, _quality_score_for_budget, _repo_fingerprint, _repo_fingerprint_from_root,
     SERVER_INFO,
@@ -474,6 +476,8 @@ def handle_tool_call(name: str, args: dict) -> dict:
     _reason_var = fget("_HOST_BINDING_REASON", _HOST_BINDING_REASON)
     _conv_token = _conv_var.set((_bound_conv, _bound_exact))
     _reason_token = _reason_var.set(_bound_reason)
+    from tokensafe.mcp._shared import _UNBOUND_CALL
+    _unbound_token = _UNBOUND_CALL.set(f"unbound:{uuid.uuid4().hex}" if _bound_reason.startswith("ambiguous") else "")
     try:
         from tokensafe import call_context as _call_ctx_mod
         _call_ctx = _call_ctx_mod.current()
@@ -484,6 +488,8 @@ def handle_tool_call(name: str, args: dict) -> dict:
     except Exception as _ts_exc:
         _ts_record_swallowed('mcp.protocol', _ts_exc)
     try:
+        from tokensafe.mcp.context_tools import _forget_deliveries_after_host_compaction
+        _forget_deliveries_after_host_compaction()
         result = fget("_dispatch_tool_call", _dispatch_tool_call)(name, args)
         if name == "smart_read_file" and isinstance(result, dict) and not result.get("isError") and not result.get("_oumv_delegated") and not _is_guidance_result(result):
             content_parts = result.get("content") or []
@@ -633,7 +639,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                     and not _txt.startswith("// [TS: unchanged")
                     and '"delta":"' not in _txt[:60]
                 ):
-                    _dsid = str(fget("_mcp_session_id", _mcp_session_id)() or "")
+                    _dsid = str(fget("_delivered_session_id", _delivered_session_id)() or "")
                     _ahash = hashlib.sha256(
                         json.dumps({"ws": _ws_ep_key, "args": args}, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
                     ).hexdigest()[:16]
@@ -655,6 +661,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
             pass
         try:
             _reason_var.reset(_reason_token)
+            _UNBOUND_CALL.reset(_unbound_token)
         except Exception:
             pass
 
@@ -1065,7 +1072,7 @@ def _canonical_tool_name(name: str) -> str:
         return raw
     known = set(_TOOL_TITLES)
     known.update(_TOOL_DISPATCH_TABLE)
-    known.update({"oumv_preview", "oumv_build", "oumv_cancel"})
+    known.update({"oumv_preview", "oumv_build", "oumv_cancel", "oumv_diagnose"})
     if raw in known:
         return raw
     candidate = raw
@@ -1103,7 +1110,7 @@ def _dispatch_tool_call(name: str, args: dict) -> dict:
     if name in {
         "oumv_status", "oumv_observe", "oumv_brief", "oumv_understand",
         "oumv_mutate", "oumv_verify", "oumv_graph", "oumv_index",
-        "oumv_preview", "oumv_build", "oumv_cancel",
+        "oumv_preview", "oumv_build", "oumv_cancel", "oumv_diagnose",
     }:
         return handle_oumv_action(name, args, tracker, quota, is_quota_exceeded)
     handler = _TOOL_DISPATCH_TABLE.get(name)
@@ -1368,8 +1375,9 @@ def _workspace_lock(root: str) -> "_RWLock":
 
 
 def _is_write_call(tool_name: str, args: dict) -> bool:
-    if tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
-        return not bool(args.get("dry_run"))
+    if tool_name in EDIT_TOOLS:
+        from tokensafe.batch_editor import as_flag
+        return not as_flag(args.get("dry_run"))
     if tool_name == "oumv":
         return str(args.get("action") or "").strip().lower() in fget("_OUMV_WRITE_ACTIONS", _OUMV_WRITE_ACTIONS)
     if tool_name in ("oumv_mutate", "oumv_preview"):
@@ -1411,7 +1419,7 @@ def _lock_roots(tool_name: str, args: dict, mode: str) -> List[str]:
         base = fget("os", os).path.join(fallback, base)
     base = base or fallback
     targets: List[str] = []
-    if tool_name in ("apply_edits", "edit_file", "delete_range", "move_range", "rename_symbol"):
+    if tool_name in EDIT_TOOLS:
         top = str(args.get("path") or "").strip()
         if top:
             targets.append(top)
@@ -1738,7 +1746,14 @@ def _shape_result(tool_name: str, raw: Any, tool_args: Optional[Dict[str, Any]] 
         # it folds the same content again, so the caller is told to expand a result
         # that is already a fold marker: an endless loop instead of the payload.
         return redacted
-    shaped = fget("_cap_mcp_output_size", _cap_mcp_output_size)(redacted, tool_name=tool_name, tool_args=tool_args)
+    cap: Dict[str, int] = {}
+    if any("// [TOCP Raw Slice: lines " in str(block.get("text") or "")[:20000]
+           for block in (redacted.get("content") or []) if isinstance(block, dict)):
+        # Paged to this budget already, with the exact continuation. The extra room is
+        # for a notice put before it (quota alert): folding the page for that left a
+        # 35-line head and tail of the range. Still under Antigravity's ~10K cut.
+        cap["max_bytes"] = _shared._slice_budget_bytes() + _shared._ENVELOPE_HEADROOM_BYTES + 800
+    shaped = fget("_cap_mcp_output_size", _cap_mcp_output_size)(redacted, tool_name=tool_name, tool_args=tool_args, **cap)
     # A lossy fold is a real saving for the prompt even though it needs
     # expand_ref to restore: record it as estimated, bound to the host call.
     try:
@@ -1806,6 +1821,8 @@ def _result_error_text(result: Any) -> str:
     if not isinstance(result, dict) or not result.get("isError"):
         return ""
     parts = [str(b.get("text") or "") for b in (result.get("content") or []) if isinstance(b, dict)]
+    # Notes ("↳ ...") are said once per session, so a repeat can lack them.
+    parts = ["\n".join(line for line in part.split("\n") if not line.lstrip().startswith("↳ ")) for part in parts]
     # An error with no text is still the same error on the repeat.
     return "\n".join(parts).strip()[:fget("_ANTI_STUCK_ERROR_CHARS", _ANTI_STUCK_ERROR_CHARS)] or "(no message)"
 
@@ -1905,6 +1922,31 @@ def _record_anti_stuck_event(tool_name: str, repeat: int) -> None:
         _ts_record_swallowed('mcp.protocol', _ts_exc)
 
 
+# How long a write that hit its deadline may take to report what it did.
+_WRITE_SETTLE_SEC = 3.0
+
+
+def _timeout_error(call: _ToolCall, timeout: float) -> dict:
+    """The reply of a cut call; for an edit, whether its bytes are on disk."""
+    reason = f"execution exceeded {timeout:.1f}s timeout"
+    if call.tool_name in EDIT_TOOLS:
+        if call.ctx.written_paths:
+            shown = ", ".join(call.ctx.written_paths[:10])
+            more = len(call.ctx.written_paths) - 10
+            # Not an MCP error: hosts hide the text of one, and the edit landed.
+            return {"content": [{"type": "text", "text": (
+                f"⚠️ {call.tool_name}: the edit IS on disk ({shown}{f', +{more} more' if more > 0 else ''}); "
+                f"{reason} while checking it, so there is no verify verdict. Do not send the edit again: "
+                "run the tests separately, or pass verify='off' next time."
+            )}]}
+        if call.done and call.interrupted:
+            return {"isError": True, "content": [{"type": "text", "text": (
+                f"⚠️ {call.tool_name}: {reason} before the first write; nothing on disk changed. "
+                "Retry with fewer files per call."
+            )}]}
+    return fget("_fallback_error", _fallback_error)(call.tool_name, reason)
+
+
 def _supervise_call(call: _ToolCall) -> None:
     """Supervisor thread: waits for the runner, enforces timeout and cancellation."""
     tool_name = call.tool_name
@@ -1965,12 +2007,25 @@ def _supervise_call(call: _ToolCall) -> None:
             # and the worker slot is handed to the next call (the workspace lock
             # stays with the runner until it returns).
             call.ctx.cancel("timeout")
+            if call.lock_mode == "write" and not call.done:
+                # The handler knows what it wrote; stopping its verify command and
+                # reporting takes seconds. That report beats "may be on disk".
+                settle = fget("time", time).monotonic() + fget("_WRITE_SETTLE_SEC", _WRITE_SETTLE_SEC)
+                while not call.done and not call.cancelled and fget("time", time).monotonic() < settle:
+                    call.changed.clear()
+                    if not call.done:
+                        call.changed.wait(0.1)
+                if call.cancelled:
+                    return
+                if call.done and not call.interrupted and call.error is None and call.result is not None:
+                    result = fget("_shape_result", _shape_result)(tool_name, call.result, call.args, conversation_id=fget("_call_conversation", _call_conversation)(call))
+                    return
             if call.oumv_request_id:
                 fget("threading", threading).Thread(
                     target=fget("_forward_oumv_cancel", _forward_oumv_cancel), args=(call.oumv_request_id,), daemon=True
                 ).start()
             call.release_slot()
-            result = fget("_shape_result", _shape_result)(tool_name, fget("_fallback_error", _fallback_error)(tool_name, f"execution exceeded {timeout:.1f}s timeout"), call.args, conversation_id=fget("_call_conversation", _call_conversation)(call))
+            result = fget("_shape_result", _shape_result)(tool_name, _timeout_error(call, timeout), call.args, conversation_id=fget("_call_conversation", _call_conversation)(call))
             return
         if call.error is not None:
             result = fget("_shape_result", _shape_result)(tool_name, fget("_fallback_error", _fallback_error)(tool_name, call.error), call.args, conversation_id=fget("_call_conversation", _call_conversation)(call))
@@ -2007,8 +2062,13 @@ def _start_tool_call(msg_id: Any, params: dict) -> None:
         if not tool_args and raw_tool_args:
             # Self-healing: hosts on small/local models intermittently send
             # arguments as a malformed JSON string — repair before failing.
-            from tokensafe.json_repair import parse_tool_arguments
+            from tokensafe.json_repair import is_cut_short, parse_tool_arguments
             tool_args = parse_tool_arguments(raw_tool_args) or {}
+            if is_cut_short(raw_tool_args) and _is_write_call(tool_name, tool_args):
+                raise ValueError(
+                    "the arguments were cut off before their end, so nothing was written; "
+                    "send the call again in full, with fewer or smaller edits"
+                )
         tool_args, oumv_rid = fget("_oumv_call_request_id", _oumv_call_request_id)(tool_name, tool_args)
     except Exception as e:
         fget("_write_message", _write_message)({
@@ -2439,6 +2499,70 @@ def _initialize_result(params: dict) -> dict:
     return result
 
 
+def _handle_message(req: Dict[str, Any], auto_reload: bool) -> bool:
+    """Answers or dispatches one JSON-RPC message. False stops the serve loop."""
+    msg_id = req.get("id")
+    method = req.get("method")
+    raw_params = req.get("params")
+    params = raw_params if isinstance(raw_params, dict) else {}
+
+    # A response to a request this server sent (no method, has id): the
+    # client's `roots/list` answer. Responses must never be answered.
+    if method is None and msg_id is not None:
+        if msg_id == fget("_PENDING_ROOTS_REQUEST_ID", _PENDING_ROOTS_REQUEST_ID)[0]:
+            fget("_PENDING_ROOTS_REQUEST_ID", _PENDING_ROOTS_REQUEST_ID)[0] = None
+            if isinstance(req.get("result"), dict):
+                fget("set_client_roots", set_client_roots)(fget("roots_from_list_result", roots_from_list_result)(req["result"]))
+        return True
+
+    # MCP roots: ask once the session is initialized, and again whenever the
+    # client says its roots changed.
+    if method in ("notifications/initialized", "notifications/roots/list_changed") and fget("_CLIENT_HAS_ROOTS", _shared._CLIENT_HAS_ROOTS):
+        fget("_request_client_roots", _request_client_roots)()
+
+    if method == "notifications/cancelled":
+        fget("_cancel_call", _cancel_call)(params.get("requestId"))
+        return True
+
+    # Notifications (no id, or notifications/*) must never receive JSON-RPC responses
+    if msg_id is None or (isinstance(method, str) and method.startswith("notifications/")):
+        return True
+
+    # A pending upgrade drains at a safe boundary only: the first initialize
+    # after the idle window (a new session has nothing to lose) or the
+    # watchdog. Never mid-session.
+    if method == "initialize" and auto_reload and fget("_reload_due", _reload_due)():
+        return False
+    gset("_LAST_ACTIVITY", fget("time", time).time())
+
+    if method == "tools/call":
+        fget("_start_tool_call", _start_tool_call)(msg_id, params)
+    else:
+        response: Dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id}
+        if method == "initialize":
+            response["result"] = fget("_initialize_result", _initialize_result)(params)
+        elif method == "tools/list":
+            gset("_TOOLS_LISTED", True)
+            profile = fget("_tool_profile", _tool_profile)()
+            if profile == "full":
+                advertised = fget("FULL_TOOLS", FULL_TOOLS)
+            elif profile == "lean":
+                advertised = [fget("_lean_tool", _lean_tool)(t) for t in fget("TOOLS", TOOLS) if t["name"] in fget("_LEAN_TOOL_NAMES", _LEAN_TOOL_NAMES)]
+            elif profile == "compact":
+                show_oumv = fget("_oumv_applicable_for_workspace", _oumv_applicable_for_workspace)()
+                advertised = [t for t in fget("COMPACT_TOOLS", COMPACT_TOOLS) if show_oumv or t["name"] != "oumv"]
+            else:
+                advertised = _adapt_tools_for_workspace(fget("TOOLS", TOOLS))
+            response["result"] = {"tools": advertised}
+        elif method == "ping":
+            response["result"] = {}
+        else:
+            response["error"] = {"code": -32601, "message": f"Method not found: {method}"}
+        if not fget("_write_message", _write_message)(response):
+            return False
+    return True
+
+
 def run_mcp_server():
     """Runs the stdio JSON-RPC 2.0 loop.
 
@@ -2488,6 +2612,12 @@ def run_mcp_server():
             AgentInstaller.spawn_self_heal_background()
     except Exception as _ts_exc:
         _ts_record_swallowed('mcp.protocol', _ts_exc)
+    try:
+        # A batch edit cut by a kill of the previous server process is completed now.
+        from tokensafe.atomic_io import recover_journals
+        recover_journals()
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.protocol', _ts_exc)
     # Versioned liveness record: doctor can compare the engine a host is
     # actually running with the one installed (see tokensafe.mcp_status).
     try:
@@ -2530,72 +2660,18 @@ def run_mcp_server():
                 continue
 
             try:
-                req = fget("json", json).loads(line)
+                parsed = fget("json", json).loads(line)
             except Exception as _ts_exc:
                 _ts_record_swallowed('mcp.protocol', _ts_exc)
+                # Silence would leave the client waiting for its own timeout.
+                fget("_write_message", _write_message)({
+                    "jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: one JSON-RPC message per line"}})
                 continue
-            if not isinstance(req, dict):
-                continue
-
-            msg_id = req.get("id")
-            method = req.get("method")
-            raw_params = req.get("params")
-            params = raw_params if isinstance(raw_params, dict) else {}
-
-            # A response to a request this server sent (no method, has id): the
-            # client's `roots/list` answer. Responses must never be answered.
-            if method is None and msg_id is not None:
-                if msg_id == fget("_PENDING_ROOTS_REQUEST_ID", _PENDING_ROOTS_REQUEST_ID)[0]:
-                    fget("_PENDING_ROOTS_REQUEST_ID", _PENDING_ROOTS_REQUEST_ID)[0] = None
-                    if isinstance(req.get("result"), dict):
-                        fget("set_client_roots", set_client_roots)(fget("roots_from_list_result", roots_from_list_result)(req["result"]))
-                continue
-
-            # MCP roots: ask once the session is initialized, and again whenever the
-            # client says its roots changed.
-            if method in ("notifications/initialized", "notifications/roots/list_changed") and fget("_CLIENT_HAS_ROOTS", _shared._CLIENT_HAS_ROOTS):
-                fget("_request_client_roots", _request_client_roots)()
-
-            if method == "notifications/cancelled":
-                fget("_cancel_call", _cancel_call)(params.get("requestId"))
-                continue
-
-            # Notifications (no id, or notifications/*) must never receive JSON-RPC responses
-            if msg_id is None or (isinstance(method, str) and method.startswith("notifications/")):
-                continue
-
-            # A pending upgrade drains at a safe boundary only: the first initialize
-            # after the idle window (a new session has nothing to lose) or the
-            # watchdog. Never mid-session.
-            if method == "initialize" and auto_reload and fget("_reload_due", _reload_due)():
+            # 2025-03-26 clients may send a JSON-RPC batch; each request in it gets
+            # its own response line (tools/call answers arrive out of order anyway).
+            requests = parsed if isinstance(parsed, list) else [parsed]
+            if not all([_handle_message(item, auto_reload) for item in requests if isinstance(item, dict)]):
                 break
-            gset("_LAST_ACTIVITY", fget("time", time).time())
-
-            if method == "tools/call":
-                fget("_start_tool_call", _start_tool_call)(msg_id, params)
-            else:
-                response: Dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id}
-                if method == "initialize":
-                    response["result"] = fget("_initialize_result", _initialize_result)(params)
-                elif method == "tools/list":
-                    gset("_TOOLS_LISTED", True)
-                    profile = fget("_tool_profile", _tool_profile)()
-                    if profile == "full":
-                        advertised = fget("FULL_TOOLS", FULL_TOOLS)
-                    elif profile == "lean":
-                        advertised = [fget("_lean_tool", _lean_tool)(t) for t in fget("TOOLS", TOOLS) if t["name"] in fget("_LEAN_TOOL_NAMES", _LEAN_TOOL_NAMES)]
-                    elif profile == "compact":
-                        show_oumv = fget("_oumv_applicable_for_workspace", _oumv_applicable_for_workspace)()
-                        advertised = [t for t in fget("COMPACT_TOOLS", COMPACT_TOOLS) if show_oumv or t["name"] != "oumv"]
-                    else:
-                        advertised = _adapt_tools_for_workspace(fget("TOOLS", TOOLS))
-                    response["result"] = {"tools": advertised}
-                elif method == "ping":
-                    response["result"] = {}
-                else:
-                    response["error"] = {"code": -32601, "message": f"Method not found: {method}"}
-                if not fget("_write_message", _write_message)(response):
-                    break
 
             # An upgrade marker arms the drain; it never cuts the live session.
             if auto_reload and fget("_get_watched_mtimes", _get_watched_mtimes)() != initial_mtimes:

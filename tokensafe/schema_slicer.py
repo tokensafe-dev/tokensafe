@@ -29,6 +29,7 @@ from collections import OrderedDict
 
 from tokensafe.tokenizer import count_tokens
 from tokensafe.paths import resolve_data_dir
+from tokensafe.repo_layout import split_lines
 from typing import Any, Dict, List, Optional, Tuple
 
 # Bump whenever slicing output changes: it is part of every L1/L2/L3 cache key,
@@ -596,7 +597,7 @@ class SchemaSlicer:
         import textwrap
 
         with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
-            lines = f.read().splitlines()
+            lines = split_lines(f.read())
         kids_cache: Dict[Tuple[int, int], "OrderedDict[str, Tuple[int, int]]"] = {}
 
         def kids(block: Optional[Tuple[int, int]]) -> "OrderedDict[str, Tuple[int, int]]":

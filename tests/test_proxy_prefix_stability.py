@@ -182,6 +182,10 @@ class SessionCacheStateTest(_ProxyCase):
         return bool(seen[0])
 
     def test_cold_cache_in_one_session_does_not_fold_another(self):
+        # The first miss only says the prefix was just written; a second one inside
+        # the cache lifetime shows an upstream that does not cache.
+        self.send([{"role": "user", "content": "hi"}], session="a", upstream=OPENAI, usage=self.COLD)
+        self.assertFalse(self._force_fold_seen("a"))
         self.send([{"role": "user", "content": "hi"}], session="a", upstream=OPENAI, usage=self.COLD)
         self.assertFalse(self._force_fold_seen("b"))
         self.assertTrue(self._force_fold_seen("a"))

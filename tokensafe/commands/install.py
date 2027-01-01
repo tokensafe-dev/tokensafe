@@ -10,6 +10,13 @@ import sys
 import time
 from typing import List
 
+
+def _print_partial(agents: Any) -> None:
+    for item in agents.values():
+        if item.get("partial"):
+            print(f"  \033[33m⚠\033[0m {item['name']}: {item['message']}")
+
+
 def _run_config_command(args: List[str]) -> None:
     """`tokensafe config`: show/path/set/unset/restore for data/config.json.
 
@@ -137,12 +144,14 @@ def handle_setup(command: str, args: List[str], cli: Any) -> None:
 
     from tokensafe.installer import AgentInstaller
     skip_login_prompt = "--no-login" in args or "--non-interactive" in args
+    if not any(a in args for a in ("--project", "--self-heal", "--refresh", "--sync-installed")):
+        AgentInstaller._install_root(explicit=True)
     if "--all" in args or "-a" in args or "-y" in args or "--auto" in args:
         print("\n\033[1m\033[36m⚡ TOKENSAFE UNIVERSAL MULTI-AGENT INSTALLER (--all) ⚡\033[0m\n")
         res = AgentInstaller.install_all(force=True)
         print("Configured AI agent environments:")
         for k, r in res["agents"].items():
-            status = "\033[32m✔\033[0m" if r["success"] else "\033[31m✖\033[0m"
+            status = AgentInstaller.result_mark(r)
             print(f"  {status} \033[1m{r['name']:<28}\033[0m: {r['message']}")
         print(f"\n\033[32m✔ Universal project rules injected into: {', '.join(res['project_rules'])}\033[0m\n")
         # Proxy default-on is asserted INSIDE install_all (_ensure_proxy_default);
@@ -153,6 +162,7 @@ def handle_setup(command: str, args: List[str], cli: Any) -> None:
         res = AgentInstaller.install_all(force=False)
         configured = sum(1 for item in res["agents"].values() if item["success"])
         print(f"\n\033[32m✔ Configured {configured} detected agent(s) (--all-detected).\033[0m\n")
+        _print_partial(res["agents"])
         if not skip_login_prompt:
             AgentInstaller.maybe_prompt_account_login(context="install")
     elif "--project" in args:
@@ -168,6 +178,7 @@ def handle_setup(command: str, args: List[str], cli: Any) -> None:
     elif "--refresh" in args or "--sync-installed" in args:
         res = AgentInstaller.refresh_installed_agents()
         print(f"\n\033[32m✔ Synchronized {res['synced_count']} installed/configured agent environment(s).\033[0m\n")
+        _print_partial(res.get("agents") or {})
         # A fresh binary reached through `tokensafe update` may still have
         # per-workspace indexes built by the old version; compact them in a
         # detached child so this command never waits on a large VACUUM.
@@ -176,6 +187,7 @@ def handle_setup(command: str, args: List[str], cli: Any) -> None:
         res = AgentInstaller.install_all(force=False)
         configured = sum(1 for item in res["agents"].values() if item["success"])
         print(f"\n\033[32m✔ No terminal: configured {configured} detected agent(s).\033[0m\n")
+        _print_partial(res["agents"])
         if not skip_login_prompt:
             AgentInstaller.maybe_prompt_account_login(context="install")
     else:
@@ -260,6 +272,7 @@ def handle_repair(command: str, args: List[str], cli: Any) -> None:
             keep = "exe" if canonical else "other"
             hygiene["dedupe"] = install_hygiene.dedupe(keep, yes="--yes" in args)
         hygiene["installs"] = install_hygiene.find_installs()
+    AgentInstaller._install_root(explicit=True)
     res = AgentInstaller.repair_all(
         restart_mcp="--restart-mcp" in args or "--restart-all-mcp" in args,
         restart_all_mcp="--restart-all-mcp" in args,
@@ -271,7 +284,7 @@ def handle_repair(command: str, args: List[str], cli: Any) -> None:
     else:
         print("\n\033[1m\033[36m🔧 TOKENSAFE WIRING REPAIR 🔧\033[0m\n")
         for key, item in res["agents"].items():
-            status = "\033[32m✔\033[0m" if item["success"] else "\033[31m✖\033[0m"
+            status = AgentInstaller.result_mark(item)
             print(f"  {status} \033[1m{item['name']:<28}\033[0m: {item['message']}")
         for path in res["rules"].get("changed", []):
             print(f"  \033[32m✔\033[0m rules refreshed: {path}")
@@ -299,6 +312,8 @@ def handle_repair(command: str, args: List[str], cli: Any) -> None:
                 print(f"  \033[33m–\033[0m kept (pass --yes to remove): {item['channel']} {where}")
         if res.get("failures"):
             print("\n\033[33m⚠ Repair finished with failures — fix them and rerun `tokensafe repair`.\033[0m\n")
+        elif any(item.get("partial") for item in res["agents"].values()):
+            print("\n\033[33m⚠ MCP entries and rules are current, but some skill files could not be installed (see ⚠ above).\033[0m\n")
         else:
             print("\n\033[32m✔ Wiring, rules and MCP entries are current. Restart your agent host to load them.\033[0m\n")
 
@@ -512,13 +527,13 @@ def handle_init(command: str, args: List[str], cli: Any) -> None:
         settings_path = os.path.join(claude_dir, "settings.json")
         settings: Dict[str, Any] = {}
         if os.path.isfile(settings_path):
-            try:
-                with open(settings_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    settings = loaded
-            except (OSError, ValueError):
-                settings = {}
+            from tokensafe.installer import AgentInstaller
+            existing, err = AgentInstaller._load_json_with_backup(settings_path)
+            if existing is None:
+                # Writing over a file we cannot parse would drop the team's settings.
+                print(f"\033[31m✖ {err}\033[0m", file=sys.stderr)
+                sys.exit(1)
+            settings = existing
         mkts = settings.setdefault("extraKnownMarketplaces", {})
         mkts["tokensafe"] = {
             "source": {"source": "github", "repo": "tokensafe-dev/tokensafe"}
@@ -528,9 +543,8 @@ def handle_init(command: str, args: List[str], cli: Any) -> None:
         if "mcp__plugin_tokensafe_tokensafe__*" not in allow:
             allow.append("mcp__plugin_tokensafe_tokensafe__*")
         perms["allow"] = allow
-        with open(settings_path, "w", encoding="utf-8") as f:
-            json.dump(settings, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+        from tokensafe.installer import AgentInstaller
+        AgentInstaller._atomic_write_json(settings_path, settings)
         from tokensafe.census import run_census, write_repo_graph_config
         report = run_census(target_dir)
         graph_cfg_path = write_repo_graph_config(target_dir, report)

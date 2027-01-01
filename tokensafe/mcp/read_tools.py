@@ -56,6 +56,7 @@ from tokensafe.dependency_prefetcher import DependencyPrefetcher
 from tokensafe.graph_engine import GraphEngine
 from tokensafe.license_manager import LicenseManager
 from tokensafe.loop_detector import LoopDetector
+from tokensafe.repo_layout import split_lines
 from tokensafe.paths import (
     is_plugin_or_system_dir,
     safe_getcwd,
@@ -79,6 +80,7 @@ from tokensafe.mcp._shared import (
     _read_cache_key,
     _remember_delivered,
     _delivered_session_id,
+    _loop_session_id,
     _mcp_session_id,
     _workspace_root,
     _oumv_used_in_session,
@@ -493,7 +495,7 @@ def _symbol_scope(graph: Any, rel_path: str, symbol: str, code: str) -> Dict[str
     matched_probe = None
     for label, predicate in predicates:
         hits = []
-        for idx, line in enumerate(code.splitlines(), 1):
+        for idx, line in enumerate(split_lines(code), 1):
             if predicate(line):
                 hits.append(idx)
                 if len(hits) >= fget("_SYMBOL_MISS_HIT_CAP", _SYMBOL_MISS_HIT_CAP):
@@ -536,7 +538,7 @@ def _cross_file_declaration(plan: Dict[str, Any], from_path: str) -> Tuple[str, 
         if fget("os", os).path.getsize(full) > 2_000_000:
             return "", ""
         with open(full, "r", encoding="utf-8", errors="replace") as handle:
-            lines = handle.read().splitlines()
+            lines = split_lines(handle.read())
     except (OSError, ValueError):
         return "", ""
     if start > len(lines):
@@ -572,7 +574,7 @@ def _render_symbol_scope_miss(plan: Dict[str, Any], path: str, symbol: str, code
             head += f". Declarations here: {decl_txt}]"
         return f"{head}{pointer}{tail}"
 
-    lines = code.splitlines()
+    lines = split_lines(code)
     enclosing = plan["enclosing"]
     windows: List[Tuple[int, int]] = []
 
@@ -753,7 +755,7 @@ def _render_endpoint_slice(
                 file, _qualified, start, end = decls[0]
                 try:
                     with open(fget("os", os).path.join(root, file), "r", encoding="utf-8", errors="replace") as handle:
-                        src = handle.read().splitlines()
+                        src = split_lines(handle.read())
                     body_lines, first, last = src[start - 1:end], start, end
                     body_file = file
                     head = (
@@ -857,7 +859,7 @@ def _render_image_peek(path: str, args: dict, tracker=None) -> dict:
         except Exception:
             digest = ""
         if digest:
-            dedupe_key = (fget("_mcp_session_id", _mcp_session_id)(), f"{digest}:region:{region_tag}")
+            dedupe_key = (fget("_delivered_session_id", _delivered_session_id)(), f"{digest}:region:{region_tag}")
             if dedupe_key in fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED):
                 try:
                     if tracker is not None:
@@ -1097,7 +1099,7 @@ def _render_pdf_page_peek(path: str, args: dict, tracker=None) -> dict:
         except Exception:
             digest = ""
         if digest:
-            dedupe_key = (fget("_mcp_session_id", _mcp_session_id)(), f"{digest}:pdf:{page}:region:{region_tag}")
+            dedupe_key = (fget("_delivered_session_id", _delivered_session_id)(), f"{digest}:pdf:{page}:region:{region_tag}")
             if dedupe_key in fget("_IMAGE_DELIVERED", _IMAGE_DELIVERED):
                 try:
                     if tracker is not None:
@@ -1445,7 +1447,7 @@ def _slice_comment_and_literal_lines(text: str, ext: str, n_lines: int) -> Optio
         import tokenize as _tok
         comment_only: set = set()
         protected: set = set()
-        lines = text.splitlines()
+        lines = split_lines(text)
         try:
             for tok in _tok.generate_tokens(_io.StringIO(text).readline):
                 if tok.type == _tok.COMMENT:
@@ -1466,7 +1468,7 @@ def _slice_comment_and_literal_lines(text: str, ext: str, n_lines: int) -> Optio
     # C/JS/TS/Go/Rust/Java/C++/C#/PHP/Swift/Kotlin lexer for // comments, /* */, backticks, """ / " / '
     comment_only = set()
     protected = set()
-    raw_lines = text.splitlines()
+    raw_lines = split_lines(text)
     length = len(text)
     idx = 0
     line_no = 0
@@ -1629,7 +1631,7 @@ def _compact_raw_slice(text: str, ext: str, start_line: int, *, gear: int = 1) -
     """
     if ext not in _COMPACT_SLICE_EXTS:
         return text, False
-    lines = (text or "").splitlines()
+    lines = split_lines(text or "")
     min_lines = 30 if gear >= 2 else 60
     keep_ratio = 0.95 if gear >= 2 else 0.90
     min_comment_run = 3 if gear >= 2 else 5
@@ -1682,14 +1684,10 @@ def _compact_raw_slice(text: str, ext: str, start_line: int, *, gear: int = 1) -
         return text, False
     return candidate, True
 
-def _make_workset_digest(text: str) -> str:
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("// [")]
-    defs = [ln for ln in lines if ln.startswith(("def ", "async def ", "class ", "export ", "function ", "func ", "struct ", "impl "))]
-    picked = (defs[:6] + lines[:4]) if defs else lines[:8]
-    return " | ".join(dict.fromkeys(picked))[:450]
-
 
 def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    from tokensafe.mcp.context_tools import _forget_deliveries_after_host_compaction
+    _forget_deliveries_after_host_compaction()
     _args = args if isinstance(args, dict) else {}
     _force_full = bool(_args.get("force_full", False))
     _raw_p = str(_args.get("path") or "").strip()
@@ -1716,6 +1714,10 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
         except OSError:
             _pre_safe = False
 
+    # `mcp:<client>` is shared by every conversation and subagent of one server:
+    # a diff "vs last read" must only go to the conversation that did the read.
+    _delta_sid = str(fget("_delivered_session_id", _delivered_session_id)())
+
     # 1. Post-Edit Semantic Delta for whole-file re-reads (explicit start_line/end_line
     #    stays on `_handle_smart_read_file_core`'s battle-tested `_slice_coverage` paging/dedupe).
     if _pre_safe and not _force_full and not _is_partial_args:
@@ -1723,33 +1725,10 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
             with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
                 _full_src = _fh.read()
             from tokensafe import delta_read as _dr
-            _pdiff = _dr.compute_post_edit_delta(_sid, _abs_pre, _full_src)
+            _pdiff = _dr.compute_post_edit_delta(_delta_sid, _abs_pre, _full_src)
             if _pdiff:
-                _dr.record_delivered_slice(_sid, _abs_pre, _full_src, 1, max(1, len(_full_src.splitlines())))
+                _dr.record_delivered_slice(_delta_sid, _abs_pre, _full_src, 1, max(1, len(split_lines(_full_src))))
                 return {"content": [{"type": "text", "text": _pdiff["text"]}]}
-        except Exception as _ts_exc:
-            _ts_record_swallowed("mcp.read_tools", _ts_exc)
-
-    # 1.5 Cross-Agent Shared Working-Set Bus (sibling/subagent hit at identical SHA)
-    _can_workset_lookup = (
-        _pre_safe
-        and not _force_full
-        and not _raw_sym
-        and not _args.get("endpoint")
-        and not _args.get("keys")
-        and not _args.get("dep_mode")
-        and not _args.get("targets")
-    )
-    if _can_workset_lookup:
-        try:
-            from tokensafe import shared_workset as _sw
-            _ws_sl = int(_args["start_line"]) if _args.get("start_line") is not None else None
-            _ws_el = int(_args["end_line"]) if _args.get("end_line") is not None else None
-            _sib = _sw.lookup_sibling_fact(
-                _root_pre, _abs_pre, session_id=_sid, start_line=_ws_sl, end_line=_ws_el,
-            )
-            if _sib:
-                return {"content": [{"type": "text", "text": _sib["text"]}]}
         except Exception as _ts_exc:
             _ts_record_swallowed("mcp.read_tools", _ts_exc)
 
@@ -1798,34 +1777,11 @@ def handle_smart_read_file(name: str, args: dict, tracker: Any, quota: dict, is_
                 _sl = int(_args.get("start_line") if _args.get("start_line") is not None else 1)
                 with open(_abs_pre, "r", encoding="utf-8", errors="replace") as _fh:
                     _full_src = _fh.read()
-                _total_ln = max(1, len(_full_src.splitlines()))
+                _total_ln = max(1, len(split_lines(_full_src)))
                 _raw_el = _args.get("end_line")
                 _el = min(_total_ln, int(_raw_el) if _raw_el is not None else _total_ln)
                 from tokensafe import delta_read as _dr
-                _dr.record_delivered_slice(_sid, _abs_pre, _full_src, _sl, _el)
-            _is_raw_slice = (
-                _txt_pub.startswith("// [TOCP Raw Slice:")
-                and "[TokenSafe folded:" not in _txt_pub
-                and "not delivered (response budget)" not in _txt_pub[-300:]
-            )
-            if _root_pre and (not _is_folded_or_skel or _is_raw_slice) and len(_txt_pub) > 80 and not _raw_sym:
-                from tokensafe import shared_workset as _sw
-                if _is_partial_args:
-                    _rsl = _args.get("start_line")
-                    _rel = _args.get("end_line")
-                    if _rsl is not None and _rel is not None:
-                        try:
-                            _isl, _iel = int(_rsl), int(_rel)
-                        except (TypeError, ValueError):
-                            _isl, _iel = 0, -1
-                        if _isl > 0 and (_iel - _isl + 1) >= 40:
-                            _sw.publish_fact(
-                                _root_pre, _abs_pre, session_id=_sid,
-                                digest=_make_workset_digest(_txt_pub),
-                                start_line=_isl, end_line=_iel,
-                            )
-                else:
-                    _sw.publish_fact(_root_pre, _abs_pre, session_id=_sid, digest=_make_workset_digest(_txt_pub))
+                _dr.record_delivered_slice(_delta_sid, _abs_pre, _full_src, _sl, _el)
         except Exception as _ts_exc:
             _ts_record_swallowed("mcp.read_tools", _ts_exc)
     try:
@@ -2344,6 +2300,12 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             raw_chunk, err = fget("_read_line_slice", _read_line_slice)(path, start_line, end_line)
             if err:
                 return fget("_fallback_error", _fallback_error)("smart_read_file", err)
+            first, nm = max(1, start_line or 1), os.path.basename(path)
+            _pf, page, cut = fget("_page_range_slice", _page_range_slice)("", nm, first, raw_chunk)
+            if cut:
+                last = first + len(split_lines(raw_chunk)) - 1
+                raw_chunk = (f"// [TOCP Raw Slice: lines {first}-{cut - 1} of {nm}]\n" + page
+                             + fget("_slice_continuation", _slice_continuation)(cut, last))
         else:
             cap = 250
             raw_lines: List[str] = []
@@ -2386,7 +2348,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
 
     # Check loop detector (skip when force_full explicitly recovers from a pointer)
     if not force_full:
-        is_loop, repeats, msg = fget("LoopDetector", LoopDetector).check_loop(fget("_mcp_session_id", _mcp_session_id)(), "smart_read_file", args)
+        is_loop, repeats, msg = fget("LoopDetector", LoopDetector).check_loop(fget("_loop_session_id", _loop_session_id)(), "smart_read_file", args)
         if is_loop:
             return {"isError": True, "content": [{"type": "text", "text": f"⚠️ {msg}"}]}
 
@@ -2513,7 +2475,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
                 fix="adjust start_line/end_line to valid 1-based bounds within the file (start_line <= end_line)",
                 example=example,
             )
-        requested_lines = (content or "").splitlines()
+        requested_lines = split_lines(content or "")
         slice_first = start_line if start_line is not None else 1
         requested_last = slice_first + len(requested_lines) - 1 if requested_lines else max(1, slice_first - 1)
         prefetch_block = ""
@@ -2523,7 +2485,7 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
         # ranged reads in the 2026-12-04 transcripts came back as 20 head +
         # 15 tail lines with a hole in the middle. The prelude goes first.
         range_hash = ""
-        _rlines = (content or "").splitlines()
+        _rlines = split_lines(content or "")
         _cut0 = 0
         if fget("_wire_bytes", _wire_bytes)(content or "") > fget("_RESPONSE_BUDGET_BYTES", _RESPONSE_BUDGET_BYTES):
             # Probe with no hash: only the lines left after the cut are stashed,
@@ -2804,9 +2766,9 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
             if prefetch_block and raw_content.startswith(prefetch_block):
                 raw_content = raw_content[len(prefetch_block):]
             if raw_content:
-                total_lines = len(raw_content.splitlines())
+                total_lines = len(split_lines(raw_content))
                 range_hash = ""
-                _rlines = raw_content.splitlines()
+                _rlines = split_lines(raw_content)
                 _cut0 = 0
                 try:
                     _pf0, _pt0, _cut0 = fget("_page_range_slice", _page_range_slice)(
@@ -2875,6 +2837,8 @@ def _handle_smart_read_file_core(name: str, args: dict, tracker: Any, quota: dic
 
 
 def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    from tokensafe.mcp.context_tools import _forget_deliveries_after_host_compaction
+    _forget_deliveries_after_host_compaction()
     targets = args.get("targets")
     if not isinstance(targets, list) or not targets:
         return fget("_input_error", _input_error)(
@@ -2955,7 +2919,8 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
         return {"isError": True, "content": [{"type": "text", "text": f"File(s) not found: {', '.join(missing)}{where}"}]}
 
     bundle_max_bytes = 512 * 1024
-    file_sections: List[Tuple[str, str, List[str]]] = []  # (abs_path, body, import_lines)
+    # (abs_path, label, body, import_lines); an empty import list keeps the body verbatim.
+    file_sections: List[Tuple[str, str, str, List[str]]] = []
     dep_lines: List[str] = []
     seen_dep_lines: set = set()
     orig_tokens_est = 0
@@ -2986,9 +2951,13 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
                 _sl_i = max(1, int(_sl)) if _sl is not None else 1
                 _el_i = max(_sl_i, int(_el)) if _el is not None else None
             except (TypeError, ValueError):
-                _sl_i, _el_i = None, None
-            if _sl_i is not None:
-                range_requests.setdefault(_tp, []).append((_sl_i, _el_i, _ff))
+                return fget("_input_error", _input_error)(
+                    "smart_read_file",
+                    f"start_line/end_line of target '{_rp}' must be integers",
+                    fix="pass integer line numbers in `targets`",
+                    example={"targets": [{"path": _rp, "start_line": 1, "end_line": 80}]},
+                )
+            range_requests.setdefault(_tp, []).append((_sl_i, _el_i, _ff))
         elif _ff and not str(_t.get("symbol") or "").strip():
             full_files.add(_tp)
 
@@ -3008,26 +2977,35 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
         try:
             st_b = fget("os", os).stat(p)
             with open(p, "r", encoding="utf-8", errors="replace") as f:
-                code = f.read(bundle_max_bytes)
+                # A range is a position in the whole file; a skeleton is not.
+                code = f.read() if p in range_requests else f.read(bundle_max_bytes)
+                cut_note = (
+                    f"\n// [TokenSafe: only the first {bundle_max_bytes // 1024} KB of this "
+                    f"{st_b.st_size // 1024} KB file are shown; pass start_line/end_line for the rest]"
+                    if f.read(1) else ""
+                )
         except OSError as e:
             return fget("_fallback_error", _fallback_error)("smart_bundle", f"cannot read {p}: {e}")
         orig_tokens_est += max(200, st_b.st_size // 4)
         ext = fget("os", os).path.splitext(p)[1].lower()
         if p in range_requests:
-            all_lines = code.splitlines()
+            all_lines = split_lines(code)
             chunks: List[str] = []
             for _sl_i, _el_i, _ff in range_requests[p]:
                 _end = min(len(all_lines), _el_i) if _el_i is not None else len(all_lines)
+                if _sl_i > len(all_lines):
+                    chunks.append(f"// --- L{_sl_i} is past the end of the file ({len(all_lines)} lines)")
+                    continue
                 chunks.append(f"// --- L{_sl_i}-L{_end}")
                 chunks.extend(all_lines[_sl_i - 1:_end])
-            skel = "\n".join(chunks)
-            imp_lines: List[str] = []
-            keep = None
-        elif p in full_files:
-            skel = code
-            imp_lines = sorted({m.group(0).strip() for m in _imp_line_re.finditer(skel) if _is_complete_import_line(m.group(0))})
-            keep = None
-        else:
+            file_sections.append((p, f"{len(range_requests[p])} line range(s)", "\n".join(chunks), []))
+        if p in full_files:
+            file_sections.append((p, "full file", code + cut_note, []))
+        # A symbol target of a file that also has range targets is its own
+        # section; it used to be dropped without a word.
+        keep = None
+        wanted = [s for s in symbols if s]
+        if wanted or (p not in range_requests and p not in full_files):
             # Normalize dotted "Class.method" targets cleanly for both skeletonizer and graph lookup.
             keep = set()
             for s in symbols:
@@ -3049,8 +3027,12 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
                         f"// [Note: symbol(s) not found in file: {', '.join(missing_syms)}]\n"
                         + skel
                     )
-            imp_lines = sorted({m.group(0).strip() for m in _imp_line_re.finditer(skel) if _is_complete_import_line(m.group(0))})
-        file_sections.append((p, skel, imp_lines))
+            imp_lines = sorted({
+                m.group(0).strip() for m in _imp_line_re.finditer(skel)
+                if not m.group(0)[:1].isspace() and _is_complete_import_line(m.group(0))
+            })
+            label = f"{len(wanted) or len(symbols)} symbol target(s)"
+            file_sections.append((p, label, skel + cut_note, imp_lines))
 
         if inc_deps and keep:
             try:
@@ -3081,26 +3063,22 @@ def handle_smart_bundle(name: str, args: dict, tracker: Any, quota: dict, is_quo
             except Exception as _ts_exc:
                 _ts_record_swallowed('mcp.read_tools', _ts_exc)
 
-    # Shared imports: lines present in 2+ files are emitted once
+    # Shared imports: top-level lines present in 2+ skeletons are emitted once.
+    # Ranges and full files stay verbatim: their headers promise exact lines.
     from collections import Counter
-    imp_counter = Counter()
-    for _p, _skel, imps in file_sections:
+    imp_counter: Counter = Counter()
+    for _p, _label, _skel, imps in file_sections:
         imp_counter.update(set(imps))
-    shared = sorted({ln for ln, cnt in imp_counter.items() if cnt >= 2 and len(ln) > 4})
+    shared = sorted({ln for ln, cnt in imp_counter.items() if cnt >= 2 and len(ln) > 4})[:40]
 
     parts: List[str] = []
     if shared:
         parts.append("// [Shared imports — deduplicated across files]")
-        parts.extend(f"  {ln}" for ln in shared[:40])
-    for p, skel, imps in file_sections:
+        parts.extend(f"  {ln}" for ln in shared)
+    for p, label, skel, imps in file_sections:
         body = skel
-        if shared:
-            body = "\n".join(ln for ln in body.splitlines() if ln.strip() not in shared)
-        label = (
-            f"{len(range_requests[p])} line range(s)"
-            if p in range_requests
-            else ("full file" if p in full_files else f"{len(by_file[p])} symbol target(s)")
-        )
+        if shared and imps:
+            body = "\n".join(ln for ln in split_lines(body) if ln.rstrip() not in shared)
         parts.append(f"\n// ===== {fget('os', os).path.basename(p)} ({label}) =====")
         parts.append(body)
     if dep_lines:

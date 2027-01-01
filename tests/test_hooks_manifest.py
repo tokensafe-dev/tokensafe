@@ -17,6 +17,11 @@ The manifest shape and the absence of a non-empty ``metadata`` map are now
 asserted, not remembered.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import json
 import os
 import re

@@ -1,5 +1,10 @@
 """Architecture invariants: modular facade sizes, clean package imports, and C901 <= 10."""
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import ast
 import importlib
 import pathlib

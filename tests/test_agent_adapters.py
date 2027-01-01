@@ -126,7 +126,7 @@ class TestClaudeCodeAdapter(AdapterBase):
         self.assertNotIn("Mandatory Directives", ctx)
         self.assertIn("[TokenSafe SessionStart", ctx)
         self.assertIn(f"workspace: {home}", ctx)
-        self.assertIn("workspace-scoped", ctx)
+        self.assertIn("Ignore this block if", ctx)
 
     def test_short_prompt_passes_through_clean(self):
         out = self._run_hook({

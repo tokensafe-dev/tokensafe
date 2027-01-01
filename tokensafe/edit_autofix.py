@@ -20,15 +20,25 @@ def edit_autofix_enabled() -> bool:
 
 
 def run_safe_autofix(edited_paths: List[str], *, cwd: str = "") -> Dict[str, List[str]]:
-    """Run safe local import/format fixes on edited files; returns `{fixed, skipped}`."""
+    """Run safe local import/format fixes on edited files; returns `{fixed, skipped}`.
+
+    `fixed` holds the given paths whose bytes really changed."""
     fixed: List[str] = []
     skipped: List[str] = []
     if not edit_autofix_enabled() or not edited_paths:
         return {"fixed": fixed, "skipped": skipped}
 
+    def _bytes(path: str) -> bytes:
+        try:
+            with open(path, "rb") as handle:
+                return handle.read()
+        except OSError:
+            return b""
+
     py_files = [p for p in edited_paths if p.endswith(".py") and os.path.isfile(p)]
     go_files = [p for p in edited_paths if p.endswith(".go") and os.path.isfile(p)]
 
+    before = {p: _bytes(p) for p in py_files + go_files}
     if py_files and shutil.which("ruff"):
         try:
             proc = subprocess.run(
@@ -40,7 +50,7 @@ def run_safe_autofix(edited_paths: List[str], *, cwd: str = "") -> Dict[str, Lis
                 timeout=_TIMEOUT_S,
             )
             if proc.returncode == 0:
-                fixed.extend(os.path.basename(p) for p in py_files)
+                fixed.extend(p for p in py_files if _bytes(p) != before[p])
             else:
                 skipped.extend(os.path.basename(p) for p in py_files)
         except Exception:
@@ -57,7 +67,7 @@ def run_safe_autofix(edited_paths: List[str], *, cwd: str = "") -> Dict[str, Lis
                 timeout=_TIMEOUT_S,
             )
             if proc.returncode == 0:
-                fixed.extend(os.path.basename(p) for p in go_files)
+                fixed.extend(p for p in go_files if _bytes(p) != before[p])
             else:
                 skipped.extend(os.path.basename(p) for p in go_files)
         except Exception:

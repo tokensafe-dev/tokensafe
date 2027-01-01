@@ -63,6 +63,65 @@ _INTERPRETER_HEREDOC_RE = re.compile(
 )
 
 
+# A heredoc fed to an interpreter is a program, not data.
+_SCRIPT_HEREDOC_RE = re.compile(
+    r"""(?:^|[;&|(]\s*)(?:\S{0,200}/)?(?P<prog>python[\d.]*|node|ruby|perl|php|sh|bash|zsh|dash|ksh)\b"""
+    r"""[^\n]{0,500}?<<-?[ \t]*(['"]?)(?P<tag>[A-Za-z_]\w*)\2[^\n]*\n(?P<body>.*?)(?:^[ \t]*(?P=tag)[ \t]*$|\Z)""",
+    re.MULTILINE | re.DOTALL,
+)
+# `open('x')`, `readFileSync('x')`, `Path('x').read_text()`; a write mode is not a read.
+_SCRIPT_OPEN_RE = re.compile(
+    r"""(?:\bopen|\breadFile(?:Sync)?|\bcreateReadStream|\bFile\.(?:read|open)|\bfile_get_contents|\bdotenv_values)"""
+    r"""\s*\(\s*[rbf]?['"](?P<a>[^'"\n]+)['"](?!\s*,\s*(?:mode\s*=\s*)?['"][wax])"""
+    r"""|\bPath\(\s*['"](?P<b>[^'"\n]+)['"]\s*\)\.(?:read_text|read_bytes|open)\b"""
+)
+
+
+def _command_substitutions(text: str) -> List[str]:
+    """Commands in `$(…)`, backticks and `<(…)` whose output can be printed.
+
+    `NAME=$(…)` is left out: capturing a value into a variable prints nothing.
+    """
+    found: List[str] = []
+    i, quote = 0, ""
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch == "'" and quote != '"':
+            quote = "" if quote else "'"
+        elif ch == '"' and quote != "'":
+            quote = "" if quote else '"'
+        elif quote != "'" and (ch == "`" or text.startswith(("$(", "<("), i)):
+            start = i + (1 if ch == "`" else 2)
+            end = start
+            if ch == "`":
+                end = text.find("`", start)
+                end = len(text) if end < 0 else end
+            else:
+                depth, inner_quote = 1, ""
+                while end < len(text):
+                    c = text[end]
+                    if c == "\\" and inner_quote != "'":
+                        end += 2
+                        continue
+                    if inner_quote:
+                        inner_quote = "" if c == inner_quote else inner_quote
+                    elif c in "'\"":
+                        inner_quote = c
+                    elif c in "()":
+                        depth += 1 if c == "(" else -1
+                        if not depth:
+                            break
+                    end += 1
+            if not re.search(r"(?:^|[\s;&|(])[A-Za-z_]\w*=[\"']?$", text[:i]):
+                found.append(text[start:end].strip())
+            i = end
+        i += 1
+    return [f for f in found if f]
+
+
 def _strip_heredocs(command: str, *, preserve_interpreters: bool = False) -> str:
     """Drops heredoc bodies: their text is data, except when fed to an interpreter."""
     lines = command.splitlines()
@@ -336,7 +395,7 @@ class TokenSafeGuard:
         # Windows-shaped stages (`Remove-Item -Recurse -Force C:\Users\x`) must be split
         # non-POSIX so backslashes in drive paths are preserved. On POSIX, escaping such as
         # `rm\ -rf /` must stay POSIX-parsed so a lone backslash cannot hide the command name.
-        is_win_target = os.name == "nt" or bool(re.search(r"[A-Za-z]:\\", stage)) or bool(
+        is_win_target = os.name == "nt" or bool(re.search(r"(?:^|[\s'\"=(])[A-Za-z]:\\", stage)) or bool(
             re.match(r"^\s*(?:Remove-Item|Get-Content|Copy-Item|Move-Item|Set-Content)\b", stage, re.IGNORECASE)
         )
         posix = not is_win_target
@@ -358,10 +417,17 @@ class TokenSafeGuard:
             last = tokens[-1]
             if last.endswith((")", "}")) and "(" not in last and "{" not in last and "$" not in last:
                 tokens[-1] = last.rstrip(")}")
-        tokens = [t for t in tokens if t not in ("", "(", ")", "{", "}", "!")]
+        # An empty argument is real (`grep '' .env`); only a leading one is noise.
+        tokens = [t for t in tokens if t not in ("(", ")", "{", "}", "!")]
+        while tokens and not tokens[0]:
+            tokens.pop(0)
         i = 0
         while i < len(tokens):
             tok = tokens[i]
+            if tok in ("do", "then", "else", "elif", "if", "while", "until"):
+                # `for f in …; do cat .env; done`: the keyword is not the command.
+                i += 1
+                continue
             if tok in ("sudo", "env", "command", "time", "nohup", "exec", "builtin"):
                 _orig_tok = tok
                 i += 1
@@ -407,6 +473,30 @@ class TokenSafeGuard:
                         _rest = [_sep, _right, *_rest]
                 break
         return os.path.basename(_raw_cmd), _rest
+
+    @classmethod
+    def _flatten_stages(cls, command: str, base_cwd: str) -> Tuple[List[str], List[str]]:
+        """Stages of a command with `( … )` / `{ …; }` groups opened, and each one's cwd.
+
+        A group is a single stage for the splitter, so `(cd x && cat .env)` was
+        judged as a `cd`. A `cd` inside parentheses does not leak out of them.
+        """
+        stages = [st for _, st in CommandSanitizer.split_stages(command) if st]
+        cwds = cls._stage_cwds(stages, base_cwd)
+        out: List[str] = []
+        out_cwds: List[str] = []
+        for stage, stage_cwd in zip(stages, cwds):
+            body = re.sub(r"^(?:(?:do|then|else|if|while|until|!)\s+)+", "", stage)
+            group = re.match(r"\((.*)\)[^)]*$|\{\s(.*)\}[^}]*$", body, re.DOTALL)
+            inner = (group.group(1) or group.group(2) or "").strip() if group else ""
+            if inner:
+                sub_stages, sub_cwds = cls._flatten_stages(inner, stage_cwd)
+                out.extend(sub_stages)
+                out_cwds.extend(sub_cwds)
+            else:
+                out.append(stage)
+                out_cwds.append(stage_cwd)
+        return out, out_cwds
 
     @classmethod
     def _mentions_code_ext(cls, text: str) -> bool:
@@ -511,15 +601,14 @@ class TokenSafeGuard:
 
 
         cmd = command.strip()
-        stages = [st for _, st in CommandSanitizer.split_stages(cmd) if st]
-        stage_cwds = cls._stage_cwds(stages, cwd or os.getcwd())
+        stages, stage_cwds = cls._flatten_stages(cmd, cwd or os.getcwd())
 
         # Credentials in command arguments (audit 2026-12-03): `curl -H
         # 'Authorization: ...'`, `export TOKEN=...` and `echo ...` used to reach
         # the shell (and the transcript) unredacted.
         secret_arg = re.search(
             r"(npm_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|"
-            r"hooks\.slack\.com/services/[A-Za-z0-9/]+)",
+            r"hooks\.slack\.com/services/[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9]{4,})",
             cmd,
         )
         if secret_arg:
@@ -629,7 +718,7 @@ class TokenSafeGuard:
                     )
                 )
         # 1b. In-Place Stream Editing & Blind Line Mutation Prevention (sed -i, perl -i, awk -i inplace)
-        _NUMERIC_RANGE_RE = re.compile(r"""['"]?\s*\d+\s*(?:,\s*\d+)?\s*[ds]\b""")
+        _NUMERIC_RANGE_RE = re.compile(r"(?:^|[;{\s])\d+\s*(?:,\s*\d+)?\s*[ds](?![\w.])")
         for stage in stages:
             cmd_tok, cmd_args = cls._stage_cmd_tokens(stage)
             if cmd_tok in ("sed", "perl", "awk", "gawk"):
@@ -642,11 +731,16 @@ class TokenSafeGuard:
                     has_inplace = any(a in ("inplace", "--include=inplace") or a.startswith("-i") for a in cmd_args)
 
                 has_code_target = cls._has_code_target_in_args(cmd_tok, cmd_args, cwd)
-                has_numeric_range = bool(_NUMERIC_RANGE_RE.search(stage))
+                # Only the script can hold a line range: a file called
+                # `s2s.section.ts` used to read as "delete/substitute line 2".
+                has_numeric_range = any(_NUMERIC_RANGE_RE.search(a) for a in cmd_args)
+                # Without -i the file changes only when the output is redirected;
+                # `sed '1,5d' a.py` by itself just prints.
+                writes = has_inplace or CommandSanitizer._has_redirect(stage)
 
-                if (has_inplace and (has_code_target or has_numeric_range)) or (has_numeric_range and has_code_target):
+                if (has_inplace and (has_code_target or has_numeric_range)) or (writes and has_numeric_range and has_code_target):
                     reason = (
-                        f"In-place stream editing of source files blocked: '{stage}'. "
+                        f"In-place stream editing of source files blocked: '{cls._clip(stage)}'. "
                         f"Modifying code with sed/perl/awk or blind line ranges causes line-drift and catastrophic code deletion. "
                         f"Use the structured 'edit_file' tool with exact target matching instead."
                     )
@@ -796,7 +890,7 @@ class TokenSafeGuard:
                 ("gcloud", "application_default_credentials.json"),
             ):
                 return True
-            if base == ".env" or base.startswith(".env.") or base.endswith(".env"):
+            if base == ".env" or base.startswith((".env.", ".env*", ".env?", ".env[")) or base.endswith(".env"):
                 return True
             if base.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")):
                 return True
@@ -811,6 +905,7 @@ class TokenSafeGuard:
             "base64", "cp", "mv", "awk", "gawk", "mawk", "sed", "grep", "egrep", "fgrep", "rg",
             "strings", "xxd", "od", "hexdump", "nl", "tac", "rev", "cut", "sort", "uniq", "tr",
             "tee", "scp", "rsync", "tar", "zip", "gzip", "dd", "install", "ln",
+            "jq", "yq", "diff",
         }
         _INLINE_INTERP_CMDS = {"python", "python3", "node", "ruby", "perl", "php", "sh", "bash", "zsh"}
         _INLINE_SECRET_FILE_RE = re.compile(
@@ -866,6 +961,33 @@ class TokenSafeGuard:
                 return expr in ("s/=.*//", "s/=.*//g")
             return False
 
+        def _secret_read_blocked(where: str, path: str) -> GuardResult:
+            return GuardResult(
+                blocked=True,
+                check_name="SECRET_FILE_READ",
+                reason=(
+                    f"Secret file read blocked: '{cls._clip(where)}'. Reading credential stores ('{path}') pulls live "
+                    f"secrets into the model context and off the machine. Reference the values you need through "
+                    f"environment variables instead of printing the file contents."
+                ),
+            )
+
+        for script in _SCRIPT_HEREDOC_RE.finditer(cmd):
+            body = script.group("body")
+            if script.group("prog") in ("sh", "bash", "zsh", "dash", "ksh"):
+                inner = cls.inspect_command(body, cwd)
+                if inner.blocked and inner.check_name == "SECRET_FILE_READ":
+                    return inner
+            for opened in _SCRIPT_OPEN_RE.finditer(body):
+                target = opened.group("a") or opened.group("b")
+                if _is_secret_file_read(target):
+                    return _secret_read_blocked(opened.group(0), target)
+        for nested in _command_substitutions(_strip_heredocs(cmd)):
+            inner = cls.inspect_command(nested, cwd)
+            if inner.blocked and inner.check_name == "SECRET_FILE_READ":
+                return inner
+
+        sourced_secret = ""
         for stage_idx, stage in enumerate(stages):
             # Catch bare `env` / `env | grep SECRET` / `env > out` BEFORE _stage_cmd_tokens strips `env`.
             raw_stage_toks = stage.strip().split()
@@ -925,10 +1047,30 @@ class TokenSafeGuard:
                                         f"('{cand}'), which pulls live secrets into the model context."
                                     ),
                                 )
+            if cmd_tok in ("source", ".") and cmd_args and _is_secret_file_read(cmd_args[0]):
+                sourced_secret = cmd_args[0]
+            elif sourced_secret and (
+                (cmd_tok == "set" and not cmd_args)
+                or (cmd_tok in ("export", "declare", "typeset") and all(a in ("-p", "-x", "-xp", "-px") for a in cmd_args))
+            ):
+                return _secret_read_blocked(stage, sourced_secret)
+            if cmd_tok == "git":
+                git_hit = cls._git_printed_secret(cmd_args, _is_secret_file_read)
+                if git_hit:
+                    return _secret_read_blocked(stage, git_hit)
+                continue
+            if cmd_tok in ("done", "read", "mapfile", "readarray") or cmd_tok.startswith("<"):
+                # `while read l; do echo "$l"; done < .env`, `$(< .env)`
+                redirected = re.search(r"(?<!<)<\s*(?![<(&])['\"]?([^\s'\";|&)]+)", stage)
+                if redirected and _is_secret_file_read(redirected.group(1)):
+                    return _secret_read_blocked(stage, redirected.group(1))
+                continue
             if cmd_tok not in _SECRET_READ_CMDS:
                 continue
             # Do not treat text inside a heredoc body (`cat <<EOF ... EOF`) as a file operand.
             scan_args = cls._stage_cmd_tokens(stage.split("<<", 1)[0])[1] if "<<" in stage else cmd_args
+            if cmd_tok in ("grep", "egrep", "fgrep", "rg"):
+                scan_args = cls._grep_file_operands(scan_args)
             secret_hit = None
             for a in scan_args:
                 cand = a[3:] if a.startswith("if=") else a.lstrip("<")
@@ -938,15 +1080,7 @@ class TokenSafeGuard:
                     secret_hit = cand
                     break
             if secret_hit:
-                return GuardResult(
-                    blocked=True,
-                    check_name="SECRET_FILE_READ",
-                    reason=(
-                        f"Secret file read blocked: '{cmd}'. Reading credential stores ('{secret_hit}') pulls live "
-                        f"secrets into the model context and off the machine. Reference the values you need through "
-                        f"environment variables instead of printing the file contents."
-                    ),
-                )
+                return _secret_read_blocked(stage, secret_hit)
 
         # 3. Network Data Exfiltration Prevention (uploading sensitive FILES to a network client)
         exfil_hit = _detect_shell_exfiltration(cmd)
@@ -1004,6 +1138,37 @@ class TokenSafeGuard:
             )
 
         return GuardResult(blocked=False)
+
+    @staticmethod
+    def _git_printed_secret(args: List[str], is_secret: Any) -> str:
+        """The secret path whose contents this git command would print, or ""."""
+        i = 0
+        while i < len(args) and args[i].startswith("-"):
+            i += 2 if args[i] in ("-C", "-c", "--git-dir", "--work-tree") else 1
+        sub, rest = (args[i], args[i + 1:]) if i < len(args) else ("", [])
+        if sub not in ("show", "diff", "log", "blame", "annotate", "cat-file", "grep"):
+            return ""
+        flags = [a for a in rest if a.startswith("-")]
+        quiet = ("--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--summary", "--quiet",
+                 "--no-patch", "-s", "-q", "--exit-code", "--check")
+        if sub in ("show", "diff", "log") and "-p" not in flags and "--patch" not in flags:
+            if sub == "log" and not any(f == "-u" or f.startswith(("-L", "-U")) for f in flags):
+                return ""
+            if any(f.split("=", 1)[0] in quiet for f in flags):
+                return ""
+        if sub == "cat-file" and any(f in ("-e", "-t", "-s") for f in flags):
+            return ""
+        if sub == "grep":
+            if any(f in ("-l", "-c", "-L", "-q", "--files-with-matches", "--count") for f in flags):
+                return ""
+            rest = rest[rest.index("--") + 1:] if "--" in rest else []
+        for arg in rest:
+            if arg.startswith(("-", ":!", ":^", ":(exclude")):
+                continue
+            path = arg.rsplit(":", 1)[-1]
+            if is_secret(path):
+                return path
+        return ""
 
     @classmethod
     def _oumv_curl_guard_enabled(cls) -> bool:
@@ -1113,39 +1278,115 @@ class TokenSafeGuard:
                 return True
         return False
 
+    _SEARCH_CMDS = frozenset({"grep", "egrep", "fgrep", "rg", "ripgrep", "ag", "ack"})
+    _SEARCH_VALUE_FLAGS = frozenset({
+        "-e", "-f", "-m", "-A", "-B", "-C", "-g", "--glob", "--type", "-t", "-name", "-iname", "-path",
+    })
+    # A search capped at this many lines costs less than a deny plus the retry
+    # (12.4k real commands: median 0.4-0.65 KB, p90 under 3 KB).
+    _BOUNDED_SEARCH_LINES = 40
+
+    @classmethod
+    def _grep_parts(cls, args: List[str]) -> Tuple[List[str], List[str]]:
+        """(patterns, file operands) of grep/rg arguments."""
+        patterns: List[str] = []
+        positionals: List[str] = []
+        explicit_pattern = False
+        i = 0
+        while i < len(args):
+            a = args[i]
+            i += 1
+            if a == "--":
+                positionals.extend(args[i:])
+                break
+            if re.match(r"^\d*>>?|^&>", a) or (a.startswith("<") and (positionals or patterns)):
+                # Redirections are not operands: `2>/dev/null`, `> out.txt`. Quotes are
+                # gone by now, so a leading `<Foo` is the pattern until one is seen.
+                if re.fullmatch(r"\d*(?:>>?|<)|&>", a):
+                    i += 1
+                continue
+            if a.startswith("--regexp=") or a.startswith("--file="):
+                explicit_pattern = True
+                if a.startswith("--regexp="):
+                    patterns.append(a.split("=", 1)[1])
+            elif a in ("--regexp", "--file") or re.fullmatch(r"-[A-Za-z]*[ef]", a):
+                explicit_pattern = True
+                if i < len(args) and (a == "--regexp" or a.endswith("e")):
+                    patterns.append(args[i])
+                i += 1
+            elif a in cls._SEARCH_VALUE_FLAGS:
+                i += 1
+            elif a.startswith("-") and a != "-":
+                # `-ne'foo'`: the pattern is glued to the flag.
+                if not a.startswith("--") and re.search(r"[ef]", a):
+                    explicit_pattern = True
+                    if "e" in a:
+                        patterns.append(a.split("e", 1)[1])
+            else:
+                positionals.append(a)
+        if not explicit_pattern and positionals:
+            patterns.append(positionals.pop(0))
+        return patterns, positionals
+
+    @classmethod
+    def _grep_file_operands(cls, args: List[str]) -> List[str]:
+        """Arguments that name files: everything except flags and the pattern.
+
+        `grep "env\\|secret\\|\\.pem" log` and `grep -rn "import.meta.env" src`
+        were refused as secret reads because the pattern was taken for a path.
+        """
+        pattern_files = [
+            args[i + 1] for i, a in enumerate(args[:-1])
+            if a == "--file" or re.fullmatch(r"-[A-Za-z]*f", a)
+        ] + [a.split("=", 1)[1] for a in args if a.startswith("--file=")]
+        inputs = [
+            a[1:] or (args[i + 1] if i + 1 < len(args) else "")
+            for i, a in enumerate(args) if a.startswith("<")
+        ]
+        return cls._grep_parts(args)[1] + pattern_files + inputs
+
+    @classmethod
+    def _search_output_is_bounded(cls, cmd_tok: str, args: List[str], downstream: List[str]) -> bool:
+        """True when the search prints names/counts only, or a later stage caps it."""
+        if cmd_tok in cls._SEARCH_CMDS or cmd_tok == "git":
+            list_flags = "lcq" if cmd_tok in ("rg", "ripgrep", "ag", "ack") else "lcqL"
+            for a in args:
+                if a == "--":
+                    break
+                if a in ("--count", "--quiet", "--silent", "--files-with-matches", "--files-without-match"):
+                    return True
+                if a.startswith("-") and not a.startswith("--"):
+                    for ch in a[1:]:
+                        if ch in list_flags:
+                            return True
+                        if ch in "ABCDdefgmt":  # takes a value: the rest is not flags
+                            break
+        for stage in downstream:
+            tok, tok_args = cls._stage_cmd_tokens(stage)
+            if tok == "wc":
+                return True
+            if tok in ("head", "tail"):
+                joined = " ".join(tok_args)
+                if re.search(r"(?:^|\s)(?:-c|--bytes|-n\s*\+|\+\d|-f|-F|--follow)", joined):
+                    continue
+                count = re.search(r"(?:^|\s)-(?:n\s*|-lines[=\s])?(\d+)", joined)
+                if (int(count.group(1)) if count else 10) <= cls._BOUNDED_SEARCH_LINES:
+                    return True
+        return False
+
     @classmethod
     def _check_raw_code_search(cls, cmd: str, cwd: str = "") -> Optional[str]:
         """
-        Detects unconstrained terminal code searches (grep/rg/find targeting source files).
-        Quote-aware splitting catches piped bypasses (rg foo src/ | head) while
-        allowing safe process pipe filters (ps aux | grep node, cat server.log | grep app).
+        Detects unbounded terminal code searches (recursive grep/rg/find over source).
+
+        Searches that cost less than the deny and its retry pass: named files or
+        a single-level glob, names/counts only (-l, -c), or output capped by
+        head/tail. Quote-aware splitting keeps process filters (ps aux | grep
+        node, cat server.log | grep app) out of scope.
         """
-        # Strip heredocs before scanning so data payloads don't look like shells,
-        # and skip inline-script/print stages (python -c, node -e, echo) whose
-        # quoted text may merely mention `xargs grep` or `bash -c ... grep`.
-        cleaned_cmd = _strip_heredocs(cmd)
-        pairs = CommandSanitizer.split_stages(cleaned_cmd)
-        _INLINE_DATA_CMDS = frozenset({
-            "python", "python3", "py", "node", "bun", "deno", "ruby", "perl", "echo", "printf",
-        })
-        for _op, _stage in pairs:
-            _tok, _tok_args = cls._stage_cmd_tokens(_stage)
-            if _tok in _INLINE_DATA_CMDS:
-                continue
-            _lower_stage = _stage.lower()
-            if (
-                re.search(r"\bxargs\s+(?:grep|egrep|rg|ripgrep|ag|ack)\b", _lower_stage)
-                or (
-                    _tok in ("sh", "bash", "zsh")
-                    and "-c" in _tok_args[:2]
-                    and re.search(r"\b(?:grep|egrep|rg|ripgrep|ag|ack)\b", _lower_stage)
-                )
-                or (
-                    _tok == "find"
-                    and re.search(r"-exec\s+(?:grep|egrep|rg|ripgrep|ag|ack)\b", _lower_stage)
-                )
-            ):
-                return cls._raw_search_blocked(cmd)
+        # Strip heredocs before scanning so data payloads don't look like shells.
+        pairs = CommandSanitizer.split_stages(_strip_heredocs(cmd))
+        root = os.path.normpath(cwd or os.getcwd())
         # Group pipeline chains separated by && / || / ; / \n
         pipelines: List[List[str]] = []
         for op, stage in pairs:
@@ -1154,160 +1395,208 @@ class TokenSafeGuard:
             else:
                 pipelines.append([stage])
 
-        for pipe_parts in pipelines:
-            first_tok, first_args = cls._stage_cmd_tokens(pipe_parts[0])
-            targets_to_check: List[str] = []
-            if len(pipe_parts) == 1:
-                targets_to_check = [pipe_parts[0]]
-            else:
-                if first_tok in ("grep", "egrep", "rg", "ripgrep", "ag", "ack", "find") or (first_tok == "git" and "grep" in first_args[:3]):
-                    targets_to_check.append(pipe_parts[0])
-                if first_tok in ("cat", "less", "more"):
-                    # `cat src/app.py | grep foo`: the reading stage names the code
-                    # file, so the pipeline is a raw code search even though the
-                    # grep stage itself carries no path. A bounded consumer
-                    # (cat src/app.py | head -20) is NOT a search: it only prints
-                    # the first lines, the same as head -20 on its own.
-                    _downstream = [
-                        cls._stage_cmd_tokens(stage)[0] for stage in pipe_parts[1:]
-                    ]
-                    _search_stage = any(
-                        tok in ("grep", "egrep", "rg", "ripgrep", "ag", "ack", "find")
-                        for tok in _downstream
+        heads = [pipe[0] for pipe in pipelines]
+        shell_vars: Dict[str, str] = {}
+        for pipe_parts, stage_cwd in zip(pipelines, cls._stage_cwds(heads, root)):
+            for idx, stage in enumerate(pipe_parts):
+                tok, tok_args = cls._stage_cmd_tokens(stage)
+                lowered = stage.lower()
+                wrapped = (
+                    (tok == "xargs" and re.search(r"\bxargs\b.*\s(?:grep|egrep|rg|ripgrep|ag|ack)\b", lowered))
+                    or (
+                        tok in ("sh", "bash", "zsh")
+                        and "-c" in tok_args[:2]
+                        and re.search(r"\b(?:grep|egrep|rg|ripgrep|ag|ack)\b", lowered)
                     )
-                    search_base = cwd or os.getcwd()
-                    if _search_stage and any(
-                        any(a.lower().endswith(ext) for ext in cls.CODE_EXTENSIONS)
-                        and not cls._is_non_source_path(a, search_base)
-                        for a in first_args
-                    ):
-                        return cls._raw_search_blocked(" | ".join(pipe_parts))
+                    or (tok == "find" and re.search(r"-exec\s+(?:grep|egrep|rg|ripgrep|ag|ack)\b", lowered))
+                )
+                if wrapped and not cls._search_output_is_bounded(tok, [], pipe_parts[idx + 1:]):
+                    return cls._raw_search_blocked(stage)
 
-            for sub_cmd in targets_to_check:
-                cmd_tok, cmd_args = cls._stage_cmd_tokens(sub_cmd)
-                is_git_grep = cmd_tok == "git" and "grep" in cmd_args[:3]
+            head = pipe_parts[0]
+            cmd_tok, cmd_args = cls._stage_cmd_tokens(head)
+            if not cmd_tok:
+                cls._note_assignments(head, shell_vars)
+                continue
+            downstream = pipe_parts[1:]
 
-                if cmd_tok in ("grep", "egrep", "rg", "ripgrep", "ag", "ack") or is_git_grep:
-                    effective_args = cmd_args[cmd_args.index("grep") + 1:] if is_git_grep else cmd_args
-                    # `rg --version` is not a search at all.
-                    if any(a in ("--version", "-V") for a in effective_args) and not any(
-                        not a.startswith("-") for a in effective_args
-                    ):
-                        continue
-                    # Path positionals only: the first is the pattern, the rest are
-                    # targets. A single existing file is a cheap search and stays
-                    # allowed; directories, globs, recursion and repo-wide git grep
-                    # are what the MCP search replaces.
-                    _vflags = {"-e", "-f", "-m", "-A", "-B", "-C", "-g", "--glob", "--type", "-t", "-name", "-iname", "-path"}
-                    positionals = []
-                    _skip = False
-                    for _a in effective_args:
-                        if _skip:
-                            _skip = False
-                            continue
-                        if _a in _vflags:
-                            _skip = True
-                            continue
-                        if _a.startswith("-"):
-                            continue
-                        positionals.append(_a)
-                    _has_e = any(a == "-e" or a.startswith("--regexp") for a in effective_args)
-                    # With -e the pattern is a flag value, so every positional is a path.
-                    path_args = positionals if _has_e else positionals[1:]
-                    search_root = cwd or os.getcwd()
-                    # Artifacts are not the code graph: rg foo dist/ is allowed.
-                    if path_args and all(
-                        cls._is_non_source_path(p, search_root) for p in path_args
-                    ):
-                        continue
-                    is_recursive_grep = (cmd_tok in ("grep", "egrep") or is_git_grep) and any(
-                        (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a)) or a == "--recursive"
-                        for a in effective_args
+            def _resolve(path: str) -> str:
+                path = os.path.expanduser(cls._expand_vars(path, shell_vars))
+                return os.path.normpath(os.path.join(stage_cwd, path))
+
+            def _outside(path: str) -> bool:
+                return cls._is_non_source_path(_resolve(path), root)
+
+            if cmd_tok in ("cat", "less", "more"):
+                # `cat src/app.py | grep foo` is a raw code search although the
+                # grep stage carries no path. One real file is as cheap as
+                # `grep foo src/app.py`, and a bounded consumer is not a search.
+                if (
+                    any(cls._stage_cmd_tokens(st)[0] in cls._SEARCH_CMDS for st in downstream)
+                    and any(
+                        a.lower().endswith(cls.CODE_EXTENSIONS)
+                        and not _outside(a) and not os.path.isfile(_resolve(a))
+                        for a in cmd_args
                     )
-                    is_rg = cmd_tok in ("rg", "ripgrep", "ag", "ack")
-                    # Explicit existing files are a bounded search (the caller named
-                    # the exact files), the same as a single file: `grep -n foo a.py b.py`
-                    # is cheaper than any MCP round trip and must not be blocked.
-                    existing_files = [
-                        p for p in path_args if os.path.isfile(os.path.join(search_root, p))
-                    ]
-                    _non_file = [p for p in path_args if p not in existing_files]
-                    explicit_files = (
-                        bool(existing_files)
-                        and all(p.replace(".", "", 1).isdigit() for p in _non_file)
-                        and not any(ch in p for p in existing_files for ch in "*?[")
-                        and not any(os.path.isdir(os.path.join(search_root, p)) for p in path_args)
-                    )
-                    if explicit_files:
-                        continue
-                    has_code_ext = any(
-                        cls._mentions_code_ext(p)
-                        for p in path_args
-                        if not cls._is_non_source_path(p, search_root)
-                    )
-                    has_code_dir = cls._has_code_target_in_args(
-                        "grep" if is_git_grep else cmd_tok, effective_args, search_root)
-                    # git grep without a single-file target is a repo-wide search.
-                    if has_code_ext or has_code_dir or is_recursive_grep or is_rg or is_git_grep:
-                        return cls._raw_search_blocked(sub_cmd)
+                    and not cls._search_output_is_bounded(cmd_tok, [], downstream)
+                ):
+                    return cls._raw_search_blocked(" | ".join(pipe_parts))
+                continue
 
-                elif cmd_tok == "fd":
-                    # `fd --version` is not a search; every other invocation is a
-                    # recursive tree walk that scoped_search replaces.
-                    if any(a in ("--version", "-V") for a in cmd_args) and not any(
-                        not a.startswith("-") for a in cmd_args
-                    ):
-                        continue
-                    fd_paths = [a for a in cmd_args if not a.startswith("-")][1:]
-                    if fd_paths and all(
-                        cls._is_non_source_path(a, cwd or os.getcwd()) for a in fd_paths
-                    ):
-                        continue
-                    return cls._raw_search_blocked(sub_cmd)
+            is_git_grep = False
+            if cmd_tok == "git":
+                rest = list(cmd_args)
+                while rest and rest[0].startswith("-"):
+                    flag = rest.pop(0)
+                    if flag in ("-C", "-c", "--git-dir", "--work-tree") and rest:
+                        value = rest.pop(0)
+                        if flag == "-C":
+                            stage_cwd = _resolve(value)
+                if not rest or rest[0] != "grep":
+                    continue
+                is_git_grep = True
+                cmd_args = rest[1:]
 
-                elif cmd_tok == "find":
-                    # Whole extension only: a substring test took `.js` in
-                    # `package.json`, `.c` in `.cfg` and `.h` in `.html` for code.
-                    find_roots = [a for a in cmd_args if not a.startswith("-")][:1]
-                    if find_roots and all(
-                        cls._is_non_source_path(a, cwd or os.getcwd()) for a in find_roots
-                    ):
+            if not is_git_grep and cmd_tok not in cls._SEARCH_CMDS and cmd_tok not in ("fd", "find"):
+                continue
+            # `rg --version` is not a search at all.
+            if any(a in ("--version", "-V") for a in cmd_args) and not any(
+                not a.startswith("-") for a in cmd_args
+            ):
+                continue
+            if cls._search_output_is_bounded(cmd_tok, cmd_args, downstream):
+                continue
+            outside_cwd = stage_cwd != root and _outside(".")
+
+            if cmd_tok == "fd":
+                # Every fd invocation is a recursive tree walk that scoped_search replaces.
+                fd_paths = [a for a in cmd_args if not a.startswith("-")][1:]
+                if outside_cwd if not fd_paths else all(_outside(a) for a in fd_paths):
+                    continue
+                return cls._raw_search_blocked(head)
+
+            if cmd_tok == "find":
+                # Whole extension only: a substring test took `.js` in
+                # `package.json`, `.c` in `.cfg` and `.h` in `.html` for code.
+                find_roots = [a for a in cmd_args if not a.startswith("-")][:1]
+                if find_roots and all(_outside(a) for a in find_roots):
+                    continue
+                has_code_ext = cls._mentions_code_ext(head)
+                has_code_dir = cls._has_code_target_in_args(
+                    cmd_tok, cmd_args, root) or bool(cls._CODE_DIR_RE.search(head))
+                is_root_file_crawl = any(a in (".", "./") for a in cmd_args[:2]) and ("-type" in cmd_args and "f" in cmd_args)
+                if has_code_ext or has_code_dir or is_root_file_crawl:
+                    return (
+                        f"Raw file crawl via 'find' blocked: '{cls._clip(head)}'. "
+                        f"Use 'tokensafe:scoped_search(query=\"*.ext\", mode=\"glob\")' or "
+                        f"'tokensafe:repo_map(view=\"tree\")', or cap the output with `| head -{cls._BOUNDED_SEARCH_LINES}`."
+                    )
+                continue
+
+            patterns, path_args = cls._grep_parts(cmd_args)
+            # Artifacts and other trees are not the workspace's code graph.
+            if all(_outside(p) for p in path_args) if path_args else outside_cwd:
+                continue
+            is_rg = cmd_tok in ("rg", "ripgrep", "ag", "ack")
+            is_recursive = not is_git_grep and any(
+                a == "--recursive" or re.match(r"-(?!-)[^ABCDdefm]*[rR]", a) for a in cmd_args
+            )
+            if is_git_grep:
+                # Docs are not in the code graph, and no MCP search reads an old revision.
+                if path_args and all(
+                    os.path.splitext(p)[1] and not p.startswith(":") and not cls._mentions_code_ext(p)
+                    for p in path_args
+                ):
+                    continue
+                if "--" in cmd_args:
+                    before = cls._grep_parts(cmd_args[:cmd_args.index("--")])[1]
+                    if before or "--cached" in cmd_args:
                         continue
-                    has_code_ext = cls._mentions_code_ext(sub_cmd)
-                    has_code_dir = cls._has_code_target_in_args(
-                        cmd_tok, cmd_args, cwd or os.getcwd()) or bool(cls._CODE_DIR_RE.search(sub_cmd))
-                    is_root_file_crawl = any(a in (".", "./") for a in cmd_args[:2]) and ("-type" in cmd_args and "f" in cmd_args)
-                    if has_code_ext or has_code_dir or is_root_file_crawl:
-                        return (
-                            f"Raw file crawl via 'find' blocked: '{sub_cmd}'. "
-                            f"Use 'tokensafe:scoped_search(query)' or 'tokensafe:repo_map(view=\"tree\")' "
-                            f"instead of scanning directory trees."
-                        )
+            resolved = [_resolve(p) for p in path_args]
+            # Named files are a bounded search, cheaper than any MCP round trip.
+            if (
+                any(os.path.isfile(p) for p in resolved)
+                and not any(os.path.isdir(p) for p in resolved)
+                and not any(ch in p for p in path_args for ch in "*?[")
+            ):
+                continue
+            # So is a plain grep over a single-level glob or a loop variable:
+            # the shell expands it to files, it never walks a tree.
+            if not is_rg and not is_git_grep and not is_recursive and any(
+                "$" in p or (any(ch in p for ch in "*?[") and "**" not in p) for p in map(
+                    lambda raw: cls._expand_vars(raw, shell_vars), path_args)
+            ):
+                continue
+            has_code_ext = any(cls._mentions_code_ext(p) for p in path_args if not _outside(p))
+            has_code_dir = cls._has_code_target_in_args("find", path_args, root)
+            # git grep without a single-file target is a repo-wide search.
+            if has_code_ext or has_code_dir or is_recursive or is_rg or is_git_grep:
+                return cls._raw_search_blocked(
+                    head, cls._search_reroute_hint(cmd_tok, cmd_args, patterns, path_args, stage_cwd, root, shell_vars))
 
         return None
 
-    @staticmethod
-    def _search_reroute_hint(command: str) -> str:
+    @classmethod
+    def _search_reroute_hint(
+        cls, cmd_tok: str, args: List[str], patterns: List[str], paths: List[str],
+        stage_cwd: str, root: str, shell_vars: Dict[str, str],
+    ) -> str:
         """The same search as a ready-to-paste scoped_search call."""
-        tokens = [t for t in re.split(r"\s+", command.strip()) if t]
-        for i, token in enumerate(tokens):
-            if token.rsplit("/", 1)[-1] in ("grep", "egrep", "rg", "ripgrep", "ag", "ack"):
-                rest = [a for a in tokens[i + 1:] if not a.startswith("-")]
-                if rest:
-                    return f"scoped_search(query={rest[0]!r}, path='.')"
-        return "scoped_search(query='<pattern>', path='.')"
+        if not patterns:
+            return ""
+        shorts = "".join(a[1:] for a in args if re.fullmatch(r"-[A-Za-z]+", a))
+        if "F" in shorts or "--fixed-strings" in args:
+            query, regex = patterns[0], False
+        else:
+            query = "|".join(patterns)
+            if cmd_tok in ("grep", "git") and not set(shorts) & {"E", "P"} and not {"--extended-regexp", "--perl-regexp"} & set(args):
+                # Basic regex: `\|` `\(` are operators and bare `|` `(` are literals.
+                query = re.sub(
+                    r"\\(.)|([|(){}+?])",
+                    lambda m: (m.group(1) if m.group(1) and m.group(1) in "|(){}+?" else m.group(0) if m.group(1) else "\\" + m.group(2)),
+                    "\\|".join(patterns),
+                )
+            plain = re.sub(r"\\([^\w\s])", r"\1", query)
+            regex = bool(re.search(r"\\\w|[|\[\]^$*+?{}]|\\?\.\*", re.sub(r"\\[^\w\s]", "", query)))
+            if not regex:
+                query = plain
+        call = [f"query={query!r}"]
+        if regex:
+            call.append("mode='regex'")
+        globs = [a.split("=", 1)[1] for a in args if a.startswith(("--include=", "--glob="))]
+        glob = globs[0] if len(globs) == 1 else ""
+        if "-g" in args[:-1]:
+            glob = args[args.index("-g") + 1]
+        where = []
+        for raw in paths:
+            path = os.path.expanduser(cls._expand_vars(raw, shell_vars))
+            if "$" in path or "`" in path or path.startswith(":"):
+                continue
+            if any(ch in path for ch in "*?["):
+                head, _, tail = path.rpartition("/")
+                glob = glob or tail
+                path = head or "."
+            where.append(os.path.normpath(os.path.join(stage_cwd, path)))
+        if len(set(where)) > 1:
+            where = [os.path.commonpath(where)]
+        target = where[0] if where else stage_cwd
+        if target != root:
+            try:
+                inside = os.path.commonpath([target, root]) == root
+            except ValueError:
+                inside = False
+            call.append(f"path={(os.path.relpath(target, root) if inside else target)!r}")
+        if glob:
+            call.append(f"glob={glob!r}")
+        return f"scoped_search({', '.join(call)})"
 
     @classmethod
-    def _raw_search_blocked(cls, command: str) -> str:
-        hint = cls._search_reroute_hint(command)
+    def _raw_search_blocked(cls, command: str, hint: str = "") -> str:
+        call = hint or "scoped_search(query, scope)"
         return (
-            f"Raw terminal code search blocked: '{command}'. "
-            f"Same query through MCP: {hint}\n"
-            f"TokenSafe Protocol mandates using MCP tools to prevent context window bloat:\n"
-            f"• To search keywords, symbols, or configs: call 'tokensafe:scoped_search(query, scope)'\n"
-            f"• To inspect definitions/symbols in a file: call 'tokensafe:smart_read_file(path, symbol)'\n"
-            f"• To locate God Nodes & architecture: call 'tokensafe:repo_map(view=\"graph\", project_path=...)'\n"
-            f"• To inspect project exports & types: call 'tokensafe:repo_map(view=\"api\", project_path=...)'"
+            f"Raw terminal code search blocked: '{cls._clip(command)}'. "
+            f"Use tokensafe:{call}; for one definition tokensafe:smart_read_file(path, symbol). "
+            f"Shell search is allowed on existing named files, with -l/-c, or capped by `| head -{cls._BOUNDED_SEARCH_LINES}`."
         )
 
     @staticmethod
@@ -1321,11 +1610,14 @@ class TokenSafeGuard:
         """
         out: List[str] = []
         current = base_cwd
+        shell_vars: Dict[str, str] = {}
         for stage in stages:
             cmd_tok, cmd_args = TokenSafeGuard._stage_cmd_tokens(stage)
             target = None
+            if not cmd_tok:
+                TokenSafeGuard._note_assignments(stage, shell_vars)
             if cmd_tok in ("cd", "pushd") and cmd_args:
-                candidate = os.path.expanduser(cmd_args[0])
+                candidate = os.path.expanduser(TokenSafeGuard._expand_vars(cmd_args[0], shell_vars))
                 plain = candidate and not candidate.startswith(("-", "$")) and not any(ch in candidate for ch in "`$(")
                 if plain:
                     target = candidate if os.path.isabs(candidate) else os.path.join(current, candidate)
@@ -1335,6 +1627,28 @@ class TokenSafeGuard:
                 current = os.path.normpath(target)
             out.append(current)
         return out
+
+    @classmethod
+    def _note_assignments(cls, stage: str, shell_vars: Dict[str, str]) -> None:
+        """Remembers literal `NAME=value` assignments (`W=/repo; cd $W/app`)."""
+        for token in cls._tokenize_stage(stage):
+            name, sep, value = token.partition("=")
+            if sep and name.isidentifier():
+                shell_vars[name] = cls._expand_vars(value, shell_vars)
+
+    @staticmethod
+    def _expand_vars(text: str, shell_vars: Dict[str, str]) -> str:
+        return re.sub(
+            r"\$(?:\{(\w+)\}|(\w+))",
+            lambda m: shell_vars.get(m.group(1) or m.group(2), m.group(0)),
+            text,
+        )
+
+    @staticmethod
+    def _clip(text: str, limit: int = 160) -> str:
+        """One quoted stage for a deny message: the agent already has the command."""
+        flat = " ".join(text.split())
+        return flat if len(flat) <= limit else flat[:limit] + "…"
 
     @staticmethod
     def _git_toplevel(git_dir: str) -> Optional[str]:

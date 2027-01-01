@@ -1,6 +1,11 @@
 """Release guards: only version-owned files may be dirty before packaging, and
 the measured eval gate reads the harness verdict instead of guessing."""
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import contextlib
 import importlib.util
 import io

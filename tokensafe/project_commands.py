@@ -377,6 +377,12 @@ def _go_test_packages(workspace: str, files: Optional[Sequence[str]]) -> List[st
         relative = os.path.relpath(abs_path, workspace).replace("\\", "/")
         if relative.startswith(".."):
             continue
+        # A package is a directory with Go files: `go test ./docs` fails without any,
+        # and so does the directory whose last Go file this edit deleted.
+        folder = os.path.dirname(abs_path)
+        if not relative.endswith(".go") or (
+                os.path.isdir(folder) and not glob.glob(os.path.join(glob.escape(folder), "*.go"))):
+            continue
         package = os.path.dirname(relative) or "."
         package = "." if package == "." else "./" + package
         if package not in packages:
@@ -645,6 +651,7 @@ def package_verify_candidates(workspace: str, limit: int = 6) -> List[str]:
     names = [
         str(name) for name, body in scripts.items()
         if isinstance(name, str) and isinstance(body, str) and body.strip()
+        and "no test specified" not in body
     ]
     ranked: List[str] = []
     for word in _VERIFY_SCRIPT_WORDS:
@@ -677,7 +684,8 @@ def resolve(workspace: str, kind: str = TEST, files: Optional[Sequence[str]] = N
     scripts = package.get("scripts")
     if isinstance(scripts, dict):
         script = scripts.get(kind)
-        if isinstance(script, str) and script.strip():
+        # `npm init` writes a `test` that only fails: nobody declared a suite.
+        if isinstance(script, str) and script.strip() and "no test specified" not in script:
             resolved = _js_command(ws, kind, script)
             if resolved.argv or resolved.note:
                 if kind == TEST and files and resolved.argv:

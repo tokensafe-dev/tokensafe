@@ -72,6 +72,70 @@ _FRAME_START_RE = re.compile(
 )
 
 
+# One failing test per match: group 1 is its name, group 2 (optional) the reason.
+_FAILING_TEST_RES = (
+    # pytest: `FAILED tests/a.py::test_x - reason`, `tests/a.py::test_x FAILED [ 9%]`
+    re.compile(r"^(?:FAILED|ERROR) (\S+\.py(?:::.*?)?)(?: - (.*))?$", re.M),
+    re.compile(r"^(\S+\.py::.*?) (?:FAILED|ERROR)(?:\s+\[\s*\d+%\])?\s*$", re.M),
+    # unittest: `FAIL: test_x (tests.a.T.test_x)`
+    re.compile(r"^(?:FAIL|ERROR): (\S+ \([\w.<>]+\).*)$", re.M),
+    # go: (sub)tests, then packages that failed to build
+    re.compile(r"^\s*--- FAIL: (\S+) \(", re.M),
+    re.compile(r"^FAIL\t(\S+(?: \[[\w ]+\])?)", re.M),
+    # cargo
+    re.compile(r"^test (\S.*?) \.\.\. FAILED", re.M),
+    re.compile(r"^---- (\S+) stdout ----", re.M),
+    # jest / vitest / bun
+    re.compile(r"^\s*● (?!Console\b|Validation\b|Deprecation\b)(.*\S)\s*$", re.M),
+    re.compile(r"^\s*FAIL\s+(\S+\.\w+.*?)(?:\s+\[.*\]|\s+\([\d.]+ m?s\))?\s*$", re.M),
+    re.compile(r"^\s*(?:[×✗✕]|\(fail\)) ([A-Za-z_].*?)(?:\s+[\[(]?[\d.]+\s*m?s[\])]?)?\s*$", re.M),
+    # TAP (node --test)
+    re.compile(r"^\s*not ok \d+ - ((?!.*# (?:SKIP|TODO)).*\S)\s*$", re.M),
+)
+_FAILURE_SUMMARY_RE = re.compile(
+    r"^(?:"
+    r"=*\s*(?:\d+ \w+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+"  # pytest
+    r"|FAILED \((?:failures|errors)=|test result: FAILED|error(?:\[E\d+\])?: could not compile"
+    r"|\s*(?:Tests|Test Files|Test Suites):?\s+(?:\d+ \w+\s*[,|]\s*)*[1-9]\d* failed"
+    r"|\s*[1-9]\d* fail$|# fail [1-9]|FAIL$|panic: "
+    r")",
+    re.M,
+)
+
+
+def failing_tests(raw: str) -> Dict[str, str]:
+    """Every failing test a runner named in `raw`, as {name: reason or ''}."""
+    found: Dict[str, str] = {}
+    for pattern in _FAILING_TEST_RES:
+        for match in pattern.finditer(raw or ""):
+            reason = (match.group(2) or "") if pattern.groups > 1 else ""
+            name = match.group(1).strip()
+            if reason or name not in found:
+                found[name] = reason.strip()
+    return found
+
+
+def reports_failure(raw: str) -> bool:
+    """True when a runner reported a failure, whatever exit code the shell gave.
+
+    `go test ./... | tail` exits 0, and one green summary in a multi-package or
+    multi-suite run says nothing about the others.
+    """
+    return bool(_FAILURE_SUMMARY_RE.search(raw or "")) or bool(failing_tests(raw))
+
+
+def keep_failing_names(compacted: str, raw: str) -> str:
+    """Append the failing tests that `compacted` no longer names."""
+    missing = [
+        f"{name} - {reason[:120]}" if reason else name
+        for name, reason in failing_tests(raw).items()
+        if not re.search(r"(?<![\w/])" + re.escape(name) + r"(?!\w)", compacted)
+    ]
+    if not missing:
+        return compacted
+    return "\n".join([compacted, f"Also failing ({len(missing)}):", *(f"  {m}" for m in missing)])
+
+
 def _enabled() -> bool:
     raw = os.environ.get("TOKENSAFE_TEST_CLUSTER", "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
@@ -445,14 +509,14 @@ def _collapse_short_summary(suffix: str) -> str:
 def _format_short_fails(items: List[str]) -> List[str]:
     if len(items) <= 8:
         return items
-    by_err: Dict[str, List[str]] = {}
-    order: List[str] = []
+    by_err: Dict[Tuple[str, str], List[str]] = {}
+    order: List[Tuple[str, str]] = []
     for it in items:
         m = _PYTEST_SHORT_FAIL_RE.match(it)
         if not m:
             continue
         test_id = m.group(2)
-        reason = _normalize_sig_text(m.group(3) or "")[:80]
+        reason = (m.group(1), _normalize_sig_text(m.group(3) or "")[:80])
         if reason not in by_err:
             by_err[reason] = []
             order.append(reason)
@@ -460,12 +524,10 @@ def _format_short_fails(items: List[str]) -> List[str]:
     if len(order) >= len(items):
         return items
     res: List[str] = []
-    for reason in order:
-        ids = by_err[reason]
-        shown = ", ".join(ids[:6])
-        more = f" (+{len(ids) - 6} more)" if len(ids) > 6 else ""
+    for kind, reason in order:
+        ids = by_err[(kind, reason)]
         suffix = f" - {reason}" if reason else ""
-        res.append(f"FAILED [{len(ids)}x]{suffix}: {shown}{more}")
+        res.append(f"{kind} [{len(ids)}x]{suffix}: {', '.join(ids)}")
     return res
 
 
@@ -515,7 +577,7 @@ def compact_failing_test_output(
     if blocks:
         clustered_body, current_hashes, clustered, delta_collapsed = _cluster_failures(blocks, prev_hashes=prev_hashes)
         suffix = _collapse_short_summary(suffix)
-        work = "\n".join(p for p in (prefix, clustered_body, suffix) if p)
+        work = keep_failing_names("\n".join(p for p in (prefix, clustered_body, suffix) if p), raw)
     elif use_delta:
         # Still record short-summary failures if present
         for ln in work.splitlines():

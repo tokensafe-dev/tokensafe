@@ -59,6 +59,8 @@ from tokensafe.workspace_roots import (
 )
 
 from tokensafe.mcp import _shared
+
+
 def _screen_web_content(content: str, origin: str) -> str:
     """Quarantine web page text that carries an injection before the model sees it.
 
@@ -105,6 +107,52 @@ from tokensafe.mcp._shared import (
     fget,
 )
 
+
+
+def _forget_deliveries() -> None:
+    """A fold dropped earlier reads from the context: stop pointing at them.
+
+    The epoch covers whole-file pointers only. Line windows and the re-read
+    diff kept answering "already delivered" for text the model no longer had.
+    """
+    with fget("_DELIVERED_LOCK", _shared._DELIVERED_LOCK):
+        # Another conversation's map may be the loaded one.
+        fget("_ensure_delivered_loaded", _shared._ensure_delivered_loaded)()
+        fget("_bump_delivered_epoch", _bump_delivered_epoch)()
+    try:
+        from tokensafe import delta_read
+        session = str(fget("_delivered_session_id", _shared._delivered_session_id)() or "")
+        delta_read.reset_delta_cache(session or "default")
+        from tokensafe.file_state import clear_session_read_deltas
+        clear_session_read_deltas(session)
+        images = fget("_IMAGE_DELIVERED", _shared._IMAGE_DELIVERED)
+        for key in [k for k in images if k[0] == session]:
+            images.pop(key, None)
+        from tokensafe.mcp.protocol import _clear_query_delta_cache
+        _clear_query_delta_cache(session)
+        prefix = f"{session}\x00" if session else ""
+        windows = fget("_LAST_READ_WINDOWS", _shared._LAST_READ_WINDOWS)
+        with fget("_LAST_READ_WINDOWS_LOCK", _shared._LAST_READ_WINDOWS_LOCK):
+            for key in [k for k in windows if k.startswith(prefix)]:
+                windows.pop(key, None)
+        fget("_save_delivered_snapshot", _shared._save_delivered_snapshot)()
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.context_tools', _ts_exc)
+
+
+def _forget_deliveries_after_host_compaction() -> None:
+    """Called before each read and search: the host compacts without telling us."""
+    conversation = fget("_HOST_CONVERSATION", _HOST_CONVERSATION).get()[0]
+    if not conversation:
+        return
+    try:
+        from tokensafe.transcript_recall import context_was_replaced
+        if context_was_replaced(conversation):
+            _forget_deliveries()
+            # Reading the same file again is now the right thing to do.
+            fget("LoopDetector", LoopDetector).reset_session(fget("_loop_session_id", _shared._loop_session_id)())
+    except Exception as _ts_exc:
+        _ts_record_swallowed('mcp.context_tools', _ts_exc)
 
 
 def _project_memory_action(action: str, args: dict) -> dict:
@@ -633,7 +681,7 @@ def handle_compact_conversation(name: str, args: dict, tracker: Any, quota: dict
             "compactable": False,
             "reason": "Transcript too short to fold (needs >= 4 steps and >= 1000 history tokens)"
         }, indent=2)}]}
-    fget("_bump_delivered_epoch", _bump_delivered_epoch)()
+    _forget_deliveries()
     saved = max(0, orig_t - folded_t)
     # Incremental metrics guard (same policy as the PreInvocation hook):
     # repeated compaction of the SAME transcript must not re-record the
@@ -1316,7 +1364,7 @@ def handle_prune_superseded(name: str, args: dict, tracker: Any, quota: dict, is
         res = SupersededPruner.prune_transcript(t_path)
         if not res.get("success"):
             return fget("_fallback_error", _fallback_error)("prune_superseded", res.get("error", "pruning failed"))
-        fget("_bump_delivered_epoch", _bump_delivered_epoch)()
+        _forget_deliveries()
         if res.get("saved_tokens", 0) > 0:
             tracker.record_event(
                 session_id=fget("_mcp_session_id", _mcp_session_id)(),

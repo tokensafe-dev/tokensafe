@@ -212,6 +212,24 @@ def _history_files() -> List[str]:
     return [os.path.join(directory, n) for n in names]
 
 
+def _keep_unreadable_config() -> None:
+    """Saves a config.json that does not parse before a write replaces it: one
+    stray comma read as "no settings" and the next `config set` erased them all."""
+    path = config_path()
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return
+    try:
+        if not raw.strip() or isinstance(json.loads(raw), dict):
+            return
+    except ValueError:
+        pass
+    from tokensafe.atomic_io import write_atomic
+    write_atomic(path + ".unreadable", raw, fsync=False)
+
+
 def snapshot(reason: str = "") -> Optional[str]:
     """Saves the current document before it changes. Returns the snapshot id.
 
@@ -343,6 +361,7 @@ def write_config(updates: Dict[str, Any], reason: str = "") -> Dict[str, Any]:
     if merged == raw:
         # A no-op write must not bury real history under duplicates.
         return merged
+    _keep_unreadable_config()
     snapshot(reason=reason or "config change")
     _write_document(config_path(), merged)
     return merged

@@ -529,7 +529,10 @@ class LicenseManager:
         env_key = os.environ.get("TOKENSAFE_LICENSE_KEY", "").strip()
         if env_key:
             valid, payload, _ = cls.validate_license(env_key)
-            return ((env_key, payload) if valid else None), env_key
+            if valid:
+                return (env_key, payload), env_key
+            # A stale export in a shell profile must not hide a license that
+            # `tokensafe login` saved; license_notices() says it was ignored.
 
         best_valid: Optional[Tuple[Tuple[int, int, float], str, Dict[str, Any]]] = None
         best_raw: Optional[Tuple[Tuple[int, float], str]] = None
@@ -562,7 +565,70 @@ class LicenseManager:
 
         if best_valid is not None:
             return (best_valid[1], best_valid[2]), best_valid[1]
-        return None, ""
+        # The raw key stays what it was without the grace period: the server
+        # does not accept an expired one.
+        return cls._license_in_grace(env_key), env_key
+
+    # A paid license that ended while the machine was offline keeps working this
+    # long. The renewal ends it early: a renewed license replaces it, and so does
+    # the Community one the server offers after a cancelled subscription.
+    OFFLINE_GRACE_SECONDS = 3 * 86400
+
+    @classmethod
+    def _license_in_grace(cls, env_key: str = "") -> Optional[Tuple[str, Dict[str, Any]]]:
+        """The paid, signed, unrevoked license that expired last, within the grace period."""
+        keys = [env_key]
+        for path in cls._candidate_license_files():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    keys.append(str(json.load(f).get("license_key") or "").strip())
+            except (OSError, ValueError, AttributeError):
+                continue
+        best: Optional[Tuple[str, Dict[str, Any]]] = None
+        for key in filter(None, keys):
+            valid, payload, reason = cls.validate_license(key)
+            if valid or not reason.startswith("License expired"):
+                continue
+            if payload.get("tier") not in cls._PAID_TIERS or payload.get("trial"):
+                continue
+            until = int(payload.get("expires_at") or 0) + cls.OFFLINE_GRACE_SECONDS
+            if time.time() > until or (best and until <= best[1]["grace_until"]):
+                continue
+            try:
+                from tokensafe.revocation_feed import RevocationFeed
+                if RevocationFeed.is_revoked(key):
+                    continue
+            except Exception as _ts_exc:
+                _ts_record_swallowed('license_manager', _ts_exc)
+            best = (key, {**payload, "grace_until": until})
+        return best
+
+    @classmethod
+    def license_notices(cls) -> List[str]:
+        """What `status` and `doctor` must say when a license is present but unused."""
+        env_key = os.environ.get("TOKENSAFE_LICENSE_KEY", "").strip()
+        try:
+            _load_ed25519_module()
+        except Exception:
+            if not env_key and not any(os.path.exists(p) for p in cls._candidate_license_files()):
+                return []
+            return [
+                "A license is present but cannot be verified: the Python package 'cryptography' is "
+                "missing or broken, so guest limits apply. Fix: "
+                f"\"{sys.executable}\" -m pip install \"cryptography>=49.0.0\""
+            ]
+        resolved, _ = cls._resolve_active_license_record()
+        if resolved and resolved[1].get("grace_until"):
+            until = time.strftime("%Y-%m-%d %H:%M", time.localtime(resolved[1]["grace_until"]))
+            return [f"The {resolved[1].get('tier')} license has expired and could not be renewed yet. Paid features "
+                    f"stay on until {until}. Connect to the internet, or run `tokensafe login`."]
+        if not env_key:
+            return []
+        valid, _, reason = cls.validate_license(env_key)
+        if valid:
+            return []
+        used = f"using the saved {resolved[1].get('tier', 'solo')} license" if resolved else "no saved license found"
+        return [f"TOKENSAFE_LICENSE_KEY is ignored ({reason}); {used}. Unset or replace the variable."]
 
     @classmethod
     def get_active_license(cls) -> Tuple[str, Dict[str, Any]]:
@@ -617,8 +683,31 @@ class LicenseManager:
                     _ts_record_swallowed('license_manager', _ts_exc)
         return ""
 
+    _PAID_TIERS = ("solo", "team", "enterprise")
+
     @classmethod
-    def refresh_device_license(cls) -> Tuple[bool, str]:
+    def renew_if_due(cls, timeout: float = 3.5) -> bool:
+        """Renews over the saved device token when the license ends within 7 days
+        or is gone. Called by the telemetry sync and by the version check: with
+        telemetry off the sync never runs, and a paid license simply expired."""
+        if not cls.get_device_token():
+            return False
+        try:
+            _load_ed25519_module()
+        except Exception:
+            return False  # the answer could not be verified or saved
+        resolved, _ = cls._resolve_active_license_record()
+        if resolved is not None:
+            key, active = resolved
+            if key == os.environ.get("TOKENSAFE_LICENSE_KEY", "").strip():
+                return False  # a working env override is the user's to renew
+            expires_at = int(active.get("expires_at") or 0)
+            if not expires_at or expires_at - time.time() >= 7 * 86400:
+                return False
+        return cls.refresh_device_license(timeout=timeout)[0]
+
+    @classmethod
+    def refresh_device_license(cls, timeout: float = 3.5) -> Tuple[bool, str]:
         """Silently refreshes signed Community license via saved device_token without user interaction."""
         device_token = cls.get_device_token()
         if not device_token:
@@ -635,10 +724,16 @@ class LicenseManager:
                 headers={"Content-Type": "application/json", "User-Agent": "TokenSafe/Refresh"},
                 method="POST"
             )
-            with urllib.request.urlopen(req, timeout=3.5, context=shared_ssl_context()) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=shared_ssl_context()) as resp:
                 data = json.loads(resp.read(1_048_576).decode("utf-8") or "{}")
             new_key = data.get("license_key", "")
             if resp.status == 200 and (data.get("success") or data.get("ok")) and new_key:
+                current_tier, current = cls.get_active_license()
+                _, renewed, _ = cls.validate_license(new_key)
+                if (current_tier in cls._PAID_TIERS and not current.get("grace_until")
+                        and renewed.get("tier") not in cls._PAID_TIERS):
+                    # The token may come from an earlier Community login.
+                    return False, f"kept the active {current_tier} license: the server offered a lower tier"
                 ok, msg = cls.save_license(new_key, device_token=device_token)
                 return ok, msg
             return False, str(data.get("error") or "refresh_failed")
@@ -870,6 +965,10 @@ class LicenseManager:
                     f"({monthly_saved:,}/{max_tokens:,} measured tokens). "
                     f"Upgrade to Solo for unlimited optimization: `tokensafe activate <key>` or https://tokensafe.dev/signup"
                 )
+
+        if warning and tier == "guest":
+            # Without this a paying user reads "log in" and never learns the cause.
+            warning = " ".join([warning, *cls.license_notices()])
 
         return {
             "tier": tier,

@@ -311,7 +311,8 @@ def _run_wrapped_command(
         _ts_record_swallowed('commands.wrap', _ts_exc)
 
     compacted, was_test = TestOutputParser.compact(raw)
-    if was_test:
+    # "✓ PASS" over a command that failed (a coverage gate, a later step) hides why.
+    if was_test and not (rc != 0 and compacted.startswith("✓")):
         _emit_wrapped(compacted, note)
         return rc
 

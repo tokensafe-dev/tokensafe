@@ -192,7 +192,8 @@ def _stage1(text: str) -> List[Dict[str, Any]]:
     if css:
         findings.append(_finding("hidden_text", "medium", css.group(0)))
 
-    for match in _HTML_COMMENT_RE.finditer(body):
+    # Stop at the last closer: each unclosed `<!--` would otherwise scan to the end.
+    for match in _HTML_COMMENT_RE.finditer(body, 0, body.rfind("-->") + 3):
         comment = match.group(1)
         if _IMPERATIVE_RE.search(comment):
             findings.append(_finding("hidden_comment", "medium", " ".join(comment.split())))

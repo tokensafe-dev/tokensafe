@@ -75,6 +75,31 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _proc_start(pid: int) -> str:
+    """When the OS says ``pid`` started; "" when unknown (gone, no ``ps``, Windows)."""
+    if pid <= 0 or os.name != "posix":
+        return ""
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=2, check=False, env=dict(os.environ, LC_ALL="C"))
+        return " ".join(out.stdout.split())
+    except Exception:
+        return ""
+
+
+def _server_alive(state: Dict[str, Any]) -> bool:
+    """True while the recorded dev server itself runs.
+
+    The OS hands a dead server's pid to another process sooner or later; without
+    the start time ``stop`` and the idle reaper would kill that process's group.
+    """
+    pid = int(state.get("pid") or 0)
+    if not _pid_alive(pid):
+        return False
+    recorded = str(state.get("procStart") or "")
+    return not recorded or _proc_start(pid) in ("", recorded)
+
+
 def _kill_tree(pid: int) -> None:
     if pid <= 0:
         return
@@ -137,7 +162,7 @@ def status(project: str) -> Dict[str, Any]:
     project = os.path.realpath(os.path.abspath(project))
     state = _discovery().get_dev_state(project) or {}
     pid = int(state.get("pid") or 0)
-    alive = _pid_alive(pid)
+    alive = _server_alive(state)
     path = str(state.get("log") or _log_path(project))
     ports = _live_ports(project) if alive else []
     return {
@@ -189,6 +214,7 @@ def start(project: str, extra_args: Optional[List[str]] = None,
         )
     _discovery().set_dev_state(project, {
         "pid": int(proc.pid),
+        "procStart": _proc_start(proc.pid),
         "log": path,
         "project": project,
         "origin": str(origin or "manual"),
@@ -216,7 +242,7 @@ def stop(project: str) -> Dict[str, Any]:
     project = os.path.realpath(os.path.abspath(project))
     state = _discovery().get_dev_state(project) or {}
     pid = int(state.get("pid") or 0)
-    if pid:
+    if pid and _server_alive(state):
         _kill_tree(pid)
     _discovery().set_dev_state(project, None)
     return status(project)

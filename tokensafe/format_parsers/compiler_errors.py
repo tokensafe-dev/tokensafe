@@ -9,6 +9,7 @@ Specialized compactor for:
    - Compresses repetitive recursive or nested framework tracebacks.
 """
 
+import os
 import re
 from typing import Dict, Any, List, Tuple, Optional
 from tokensafe.stash import stash_block
@@ -21,6 +22,18 @@ _TSC_LINE_RE = re.compile(
     r"^(?P<file>[^(\s:]+?)(?:\((?P<line1>\d+),(?P<col1>\d+)\)|:(?P<line2>\d+):(?P<col2>\d+)):?\s*(?:-\s*)?error\s+(?P<code>TS\d+):\s*(?P<msg>.+)$",
     re.MULTILINE
 )
+
+
+def _join_places(places: List[str]) -> str:
+    """` (src/): a.py:3:5,9:1 b.py:7`: every place, its directory and file named once."""
+    root = os.path.commonprefix(places)
+    root = root[: root.rfind("/") + 1]
+    by_file: Dict[str, List[str]] = {}
+    for place in places:
+        name, _, position = place[len(root):].partition(":")
+        by_file.setdefault(name, []).append(position)
+    listed = " ".join(f"{name}:{','.join(p)}" if any(p) else name for name, p in by_file.items())
+    return f" ({root}): {listed}" if root else f": {listed}"
 
 
 class CompilerErrorCompactor:
@@ -81,34 +94,28 @@ class CompilerErrorCompactor:
         if total_errors <= 4:
             return raw, False
 
-        # Stash the full raw compiler output
-        _, marker = stash_block(raw, source="tsc_errors")
-
-        # Pick top distinct error types (up to 3 distinct codes, up to 2 instances each)
+        # A cascade repeats the message, not the place: each distinct message is
+        # printed once with every location it was reported at.
         shown_errors: List[str] = []
-        shown_count = 0
-
-        # Sort codes by frequency descending (major cascades first)
         sorted_codes = sorted(errors_by_code.items(), key=lambda kv: len(kv[1]), reverse=True)
-
-        for code, err_list in sorted_codes[:4]:
+        for code, err_list in sorted_codes:
+            by_msg: Dict[str, List[str]] = {}
+            for e in err_list:
+                by_msg.setdefault(e["msg"], []).append(f"{e['file']}:{e['line']}:{e['col']}")
             shown_errors.append(f"  [{code}] ({len(err_list)} occurrences):")
-            for e in err_list[:2]:
-                shown_errors.append(f"    • {e['file']}:{e['line']}:{e['col']} — {e['msg']}")
-                shown_count += 1
-            if len(err_list) > 2:
-                shown_errors.append(f"    ... (+{len(err_list) - 2} more {code} errors)")
+            for msg, places in by_msg.items():
+                shown_errors.append(f"    • {places[0]} — {msg}")
+                if len(places) > 1:
+                    shown_errors.append(f"      also at: {', '.join(places[1:])}")
 
-        folded_count = total_errors - shown_count
-
-        out = [
+        out = "\n".join([
             f"✗ TypeScript compilation failed: {total_errors} errors across {len(unique_files)} files.",
-            f"Primary error cascades ({shown_count} of {total_errors} shown):",
             *shown_errors,
-            f"\n[+{folded_count} cascading errors folded — see details in stash]",
-            marker
-        ]
-        return "\n".join(out), True
+        ])
+        if len(out) >= len(raw) * 0.9:
+            return raw, False
+        _, marker = stash_block(raw, source="tsc_errors")
+        return f"{out}\n{marker}", True
 
     @classmethod
     def compact_stacktrace(cls, raw: str) -> Tuple[str, bool]:
@@ -192,7 +199,7 @@ class CompilerErrorCompactor:
                 _, marker = stash_block(raw, source="ci_log")
                 out = "\n".join([
                     f"[TokenSafe CI/Build Compactor: kept {len(kept)} error/signal line(s), folded {dropped} noise line(s)]",
-                    *kept[:45],
+                    *kept,
                     marker,
                 ])
                 if count_tokens(out) < orig_tok * 0.80:
@@ -209,7 +216,7 @@ class CompilerErrorCompactor:
         by_rule: Dict[str, List[str]] = {}
         matched_lines = 0
         label = "linter/compiler"
-        for ln in lines:
+        for idx, ln in enumerate(lines):
             s = ln.strip()
             m = ruff_re.match(s)
             if m:
@@ -221,7 +228,9 @@ class CompilerErrorCompactor:
             m = rust_re.match(s)
             if m:
                 key = f"{m.group('kind')}: {m.group('msg')[:60]}"
-                by_rule.setdefault(key, []).append(s)
+                # rustc prints the place on the next line: `  --> src/a.rs:3:5`.
+                place = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+                by_rule.setdefault(key, []).append(f"{place[4:]}: {s}" if place.startswith("--> ") else s)
                 matched_lines += 1
                 label = "cargo/rustc"
                 continue
@@ -242,14 +251,13 @@ class CompilerErrorCompactor:
         if matched_lines >= 6 and len(by_rule) < matched_lines:
             _, marker = stash_block(raw, source="compiler_lint")
             out_lines = [f"[TokenSafe {label} Compactor: {matched_lines} diagnostic(s) grouped into {len(by_rule)} rule(s)]"]
-            for rule, items in sorted(by_rule.items(), key=lambda kv: -len(kv[1]))[:12]:
+            for rule, items in sorted(by_rule.items(), key=lambda kv: -len(kv[1])):
                 out_lines.append(f"  [{rule}] ({len(items)}x):")
                 for ex in items[:2]:
                     out_lines.append(f"    • {ex[:140]}")
                 if len(items) > 2:
-                    out_lines.append(f"    ... (+{len(items) - 2} more)")
-            if len(by_rule) > 12:
-                out_lines.append(f"  ... (+{len(by_rule) - 12} more rule groups)")
+                    places = [ex.split(None, 1)[0].rstrip(":") for ex in items[2:]]
+                    out_lines.append(f"    also at{_join_places(places)}")
             out_lines.append(marker)
             out = "\n".join(out_lines)
             if count_tokens(out) < orig_tok * 0.80:

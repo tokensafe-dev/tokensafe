@@ -24,7 +24,6 @@ import json
 import os
 import re
 import stat
-import fnmatch
 import shutil
 import subprocess
 import threading
@@ -32,10 +31,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Dict, Any, Iterator, List, Optional, Tuple
 
+from tokensafe import regex_guard
 from tokensafe.scoped_search import (
     ScopedSearch, IGNORED_DIRS, IGNORED_EXTENSIONS, CODE_EXTENSIONS, ALLOWED_DOT_DIRS,
 )
-from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any
+from tokensafe.globmatch import GlobPatternError, compile_patterns, matches_any, split_path_glob, validate as validate_glob
 from tokensafe.format_parsers.ansi import strip_ansi
 
 MAX_BATCH_QUERIES = 20
@@ -267,6 +267,55 @@ def _rg_json_text(field: Any) -> Optional[str]:
     return None
 
 
+_RG_EXCLUDED_DIRS = (
+    "node_modules", ".git", "dist", "build", ".venv", "__pycache__",
+    ".cache", ".npm", ".bun", ".rustup", ".cargo", ".local",
+    ".gemini", ".system_generated",
+)
+
+
+def _rg_exclude_args(path_filter: Optional[str]) -> List[str]:
+    """`--glob` excludes for heavy directories and secrets.
+
+    `!node_modules/**` is anchored to the working directory, so a nested
+    `packages/app/node_modules` was searched; `**/` matches every depth. A
+    directory the caller names in `path` is not excluded from its own search.
+    """
+    named = set(str(path_filter or "").replace("\\", "/").split("/"))
+    args: List[str] = []
+    for d in _RG_EXCLUDED_DIRS:
+        if d not in named:
+            args.extend(["--glob", f"!**/{d}/**"])
+    for pat in (".env", ".env.*", "*.pem", "*.key"):
+        args.extend(["--glob", f"!{pat}"])
+    return args
+
+
+def _rg_target(path_filter: Optional[str], cwd: str) -> str:
+    """Search target relative to ``cwd``: rg matches `--glob src/*.ts` against
+    that spelling, and an absolute one through a symlink (`/tmp`) never fits."""
+    return _display_path(os.path.join(cwd, str(path_filter or ".")), cwd)
+
+
+def _display_path(full_path: str, cwd: str) -> str:
+    """Root-relative path; absolute for a file outside the root, which a chain
+    of `../` would leave the caller to work out."""
+    rel = os.path.relpath(full_path, cwd)
+    return full_path if rel.split(os.sep, 1)[0] == ".." else rel
+
+
+def _hit_text(line: str, found: str, width: int = 180) -> str:
+    """The trimmed line, windowed so that a long line still shows its match."""
+    text = line.strip()
+    if len(text) <= width:
+        return text
+    at = text.find(found) if found else -1
+    if at < 0 or at + len(found) <= width:
+        return text[:width]
+    start = max(0, at - width // 3)
+    return "..." + text[start:start + width]
+
+
 def _parse_rg_json(
     stdout: Any,
     cwd: str,
@@ -307,7 +356,7 @@ def _parse_rg_json(
             l_num = 0
         text = _rg_json_text(data.get("lines")) or ""
         abs_file = raw_file if os.path.isabs(raw_file) else os.path.join(cwd, raw_file)
-        f_path = os.path.relpath(abs_file, cwd)
+        f_path = _display_path(abs_file, cwd)
         # ripgrep has no notion of TokenSafe scopes: apply the same matcher
         # the Python fallback uses so results do not change with rg presence.
         if not scope_all:
@@ -316,7 +365,8 @@ def _parse_rg_json(
                     continue
             except Exception as _ts_exc:
                 _ts_record_swallowed('batch_search', _ts_exc)
-        matches.append({"file": f_path, "line": l_num, "content": text.strip()[:180]})
+        subs = _rg_submatch_texts(data)
+        matches.append({"file": f_path, "line": l_num, "content": _hit_text(text, subs[0] if subs else "")})
     return matches
 
 
@@ -371,15 +421,9 @@ def _run_rg_query(
     # Python walker allowlists the safe ones; rg needs --hidden plus explicit
     # excludes for secrets and heavy caches.
     cmd.append("--hidden")
-    for d in ("node_modules", ".git", "dist", "build", ".venv", "__pycache__",
-              ".cache", ".npm", ".bun", ".rustup", ".cargo", ".local",
-              ".gemini", ".system_generated"):
-        cmd.extend(["--glob", f"!{d}/**"])
-    for pat in (".env", ".env.*", "*.pem", "*.key"):
-        cmd.extend(["--glob", f"!{pat}"])
+    cmd.extend(_rg_exclude_args(path_filter))
 
-    target_path = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
-    cmd.extend(["--", pattern, target_path])
+    cmd.extend(["--", pattern, _rg_target(path_filter, cwd)])
 
     try:
         proc = subprocess.run(
@@ -463,16 +507,10 @@ def _run_rg_text_group(
     if glob_filter:
         cmd.extend(["--glob", glob_filter])
     cmd.append("--hidden")
-    for d in ("node_modules", ".git", "dist", "build", ".venv", "__pycache__",
-              ".cache", ".npm", ".bun", ".rustup", ".cargo", ".local",
-              ".gemini", ".system_generated"):
-        cmd.extend(["--glob", f"!{d}/**"])
-    for pat in (".env", ".env.*", "*.pem", "*.key"):
-        cmd.extend(["--glob", f"!{pat}"])
+    cmd.extend(_rg_exclude_args(path_filter))
     for pat in patterns:
         cmd.extend(["-e", pat])
-    target_path = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
-    cmd.extend(["--", target_path])
+    cmd.extend(["--", _rg_target(path_filter, cwd)])
 
     needles = patterns if case_sensitive else [p.lower() for p in patterns]
     scope_all = str(scope or "all").lower() in ("", "all")
@@ -520,7 +558,7 @@ def _run_rg_text_group(
                 l_num = 0
             text = _rg_json_text(data.get("lines")) or ""
             abs_file = raw_file if os.path.isabs(raw_file) else os.path.join(cwd, raw_file)
-            f_path = os.path.relpath(abs_file, cwd)
+            f_path = _display_path(abs_file, cwd)
             if not scope_all:
                 try:
                     if not ScopedSearch.is_match_file(f_path, f_path, str(scope).lower()):
@@ -528,15 +566,15 @@ def _run_rg_text_group(
                 except Exception as _ts_exc:
                     _ts_record_swallowed('batch_search', _ts_exc)
             hay = text if case_sensitive else text.lower()
-            subs = _rg_submatch_texts(data)
-            if not case_sensitive:
-                subs = [x.lower() for x in subs]
-            entry = {"file": f_path, "line": l_num, "content": text.strip()[:180]}
+            raw_subs = _rg_submatch_texts(data)
+            subs = raw_subs if case_sensitive else [x.lower() for x in raw_subs]
+            entry = {"file": f_path, "line": l_num}
             for i, needle in enumerate(needles):
                 if len(results[i]) >= caps[i]:
                     continue
                 if needle in hay or needle in subs:
-                    results[i].append(dict(entry))
+                    shown = next((r for r, s in zip(raw_subs, subs) if needle in s), "")
+                    results[i].append({**entry, "content": _hit_text(text, shown)})
     except Exception:
         try:
             proc.kill()
@@ -641,7 +679,7 @@ def _iter_search_files(
     a finished walk from a cut one.
     """
     if os.path.isfile(search_root):
-        yield search_root, os.path.relpath(search_root, cwd)
+        yield search_root, _display_path(search_root, cwd)
         return
     for root, dirs, files in os.walk(search_root):
         if budget is not None and budget.expired():
@@ -658,10 +696,10 @@ def _iter_search_files(
                 return
             # Secrets stay invisible even when the dot-dir allowlist lets the
             # walker into .github/.claude. `.env.example` remains searchable.
-            if f == ".env" or (f.startswith(".env.") and f != ".env.example"):
+            if f == ".env" or (f.startswith(".env.") and f != ".env.example") or f.endswith((".pem", ".key")):
                 continue
             full_path = os.path.join(root, f)
-            yield full_path, os.path.relpath(full_path, cwd)
+            yield full_path, _display_path(full_path, cwd)
 
 
 def _read_regular_file(full_path: str, limit: int) -> Optional[Tuple[bytes, bool]]:
@@ -779,85 +817,111 @@ def _run_python_text_search(
     if is_regex:
         flags = 0 if case_sensitive else re.IGNORECASE
         try:
-            regex = re.compile(pattern, flags)
+            regex = regex_guard.compile_guarded(pattern, flags, budget.remaining() if budget is not None else 5.0)
         except re.error as e:
             # Never degrade to a literal search: that silently returns bogus hits.
             raise ValueError(f"invalid regular expression: {e}")
 
     matches: List[Dict[str, Any]] = []
-    target_lower = pattern if case_sensitive else pattern.lower()
-    explicit_file = os.path.isfile(search_root)
-    scope_all = str(scope or "all").lower() in ("", "all")
-
-    for full_path, rel_p in _iter_search_files(search_root, cwd, budget):
-        # An explicitly named file is searched as-is: extension, scope, and glob
-        # filters only make sense when walking a directory tree.
+    reading = ""
+    try:
+        target_lower = pattern if case_sensitive else pattern.lower()
+        explicit_file = os.path.isfile(search_root)
+        scope_all = str(scope or "all").lower() in ("", "all")
+        glob_patterns = compile_patterns(glob_filter) if glob_filter else None
+        # ripgrep honours .gitignore natively; the answer must not depend on it
+        # being installed. A file or ignored folder named in `path` is still read.
+        ignored: set = set()
         if not explicit_file:
-            ext = os.path.splitext(full_path)[1].lower()
-            if ext in IGNORED_EXTENSIONS:
+            left = budget.remaining() if budget is not None else 1.0
+            if left > 0.3:
+                ignored = ScopedSearch._gitignored(search_root, timeout=min(1.0, left / 2))
+
+        for full_path, rel_p in _iter_search_files(search_root, cwd, budget):
+            if ignored and ScopedSearch._is_gitignored(
+                os.path.relpath(full_path, search_root).replace("\\", "/"), ignored
+            ):
                 continue
-            # One matcher for every scope ("code", "config", extensions, globs):
-            # reusing ScopedSearch keeps the fallback identical to the rg path.
-            if not scope_all:
-                try:
-                    if not ScopedSearch.is_match_file(full_path, rel_p, str(scope).lower()):
-                        continue
-                except Exception:
-                    if scope == "code" and ext not in CODE_EXTENSIONS:
-                        continue
-            if type_exts is not None and ext not in type_exts:
+            # An explicitly named file is searched as-is: extension, scope, and glob
+            # filters only make sense when walking a directory tree.
+            if not explicit_file:
+                ext = os.path.splitext(full_path)[1].lower()
+                if ext in IGNORED_EXTENSIONS:
+                    continue
+                # One matcher for every scope ("code", "config", extensions, globs):
+                # reusing ScopedSearch keeps the fallback identical to the rg path.
+                if not scope_all:
+                    try:
+                        if not ScopedSearch.is_match_file(full_path, rel_p, str(scope).lower()):
+                            continue
+                    except Exception:
+                        if scope == "code" and ext not in CODE_EXTENSIONS:
+                            continue
+                if type_exts is not None and ext not in type_exts:
+                    continue
+                if glob_patterns and not matches_any(
+                    glob_patterns, rel_p.replace("\\", "/"), os.path.basename(full_path)
+                ):
+                    continue
+
+            if stats["scanned_files"] >= max_files:
+                stats["stopped_reason"] = "file_budget"
+                break
+            if stats["bytes_scanned"] >= max_total_bytes:
+                stats["stopped_reason"] = "byte_budget"
+                break
+
+            read = _read_regular_file(full_path, min(max_file_bytes, max_total_bytes - stats["bytes_scanned"]))
+            if read is None:
                 continue
-            if glob_filter and not (fnmatch.fnmatch(os.path.basename(full_path), glob_filter) or fnmatch.fnmatch(rel_p, glob_filter)):
+            data, cut = read
+            stats["scanned_files"] += 1
+            stats["bytes_scanned"] += len(data)
+            if cut:
+                stats["files_cut"] += 1
+            # Skip binary files when walking a tree, as ripgrep does.
+            if not explicit_file and b"\x00" in data[:_BINARY_PROBE_BYTES]:
                 continue
 
-        if stats["scanned_files"] >= max_files:
-            stats["stopped_reason"] = "file_budget"
-            break
-        if stats["bytes_scanned"] >= max_total_bytes:
-            stats["stopped_reason"] = "byte_budget"
-            break
-
-        read = _read_regular_file(full_path, min(max_file_bytes, max_total_bytes - stats["bytes_scanned"]))
-        if read is None:
-            continue
-        data, cut = read
-        stats["scanned_files"] += 1
-        stats["bytes_scanned"] += len(data)
-        if cut:
-            stats["files_cut"] += 1
-        # Skip binary files when walking a tree, as ripgrep does.
-        if not explicit_file and b"\x00" in data[:_BINARY_PROBE_BYTES]:
-            continue
-
-        text = data.decode("utf-8", errors="replace")
-        # Split on "\n" only, so line numbers agree with ripgrep's.
-        lines = text.split("\n")
-        if lines and lines[-1] == "":
-            lines.pop()
-        for line_idx, line in enumerate(lines):
-            if line_idx and line_idx % 2048 == 0 and budget is not None and budget.expired():
-                stats["stopped_reason"] = "time_budget"
-                return matches
-            if regex:
-                hit = bool(regex.search(line))
-            elif case_sensitive:
-                hit = pattern in line
-            else:
-                hit = target_lower in line.lower()
-
-            if hit:
-                matches.append({
-                    "file": rel_p,
-                    "line": line_idx + 1,
-                    "content": line.strip()[:180]
-                })
-                if len(matches) >= max_results:
-                    stats["stopped_reason"] = "max_results"
+            text = data.decode("utf-8", errors="replace")
+            # Split on "\n" only, so line numbers agree with ripgrep's.
+            lines = text.split("\n")
+            if lines and lines[-1] == "":
+                lines.pop()
+            reading = rel_p
+            regex_guard.prefetch(regex, lines)
+            for line_idx, line in enumerate(lines):
+                if line_idx and line_idx % 2048 == 0 and budget is not None and budget.expired():
+                    stats["stopped_reason"] = "time_budget"
                     return matches
+                if regex:
+                    found = regex.search(line)
+                    hit = found is not None
+                    shown = found.group(0) if found else ""
+                else:
+                    at = line.find(pattern) if case_sensitive else line.lower().find(target_lower)
+                    hit = at >= 0
+                    shown = line[at:at + len(pattern)] if hit else ""
 
-    if stats["stopped_reason"] == "complete" and budget is not None and budget.expired():
+                if hit:
+                    matches.append({
+                        "file": rel_p,
+                        "line": line_idx + 1,
+                        "content": _hit_text(line, shown)
+                    })
+                    if len(matches) >= max_results:
+                        stats["stopped_reason"] = "max_results"
+                        return matches
+
+        if stats["stopped_reason"] == "complete" and budget is not None and budget.expired():
+            stats["stopped_reason"] = "time_budget"
+        return matches
+    except regex_guard.RegexStopped as stopped:
         stats["stopped_reason"] = "time_budget"
-    return matches
+        stats["regex_note"] = regex_guard.stopped_note(stopped, reading)
+        return matches
+    finally:
+        regex_guard.close(regex)
 
 
 def _run_glob_search(
@@ -872,6 +936,7 @@ def _run_glob_search(
     Returns (hits, scanned, total); the walk completes unless the batch deadline
     cuts it, in which case total is None so the caller reports partial coverage.
     """
+    validate_glob(pattern)
     patterns = compile_patterns(pattern)
     search_root = os.path.normpath(os.path.join(cwd, path_filter)) if path_filter else cwd
     if not os.path.exists(search_root):
@@ -919,6 +984,28 @@ def _run_fuzzy_search(
     return results
 
 
+def _missing_path_error(path_filter: str, cwd: str, budget: SearchBudget) -> str:
+    """Names the root a path was joined to and where a file of that name is.
+
+    "path does not exist: src/x.py" left the caller guessing whether the path or
+    the root was wrong, and the usual next call was another wrong guess.
+    """
+    want = os.path.basename(os.path.normpath(str(path_filter)))
+    near: List[str] = []
+    for _, rel in _iter_search_files(cwd, cwd, budget):
+        rel = rel.replace("\\", "/")
+        parts = rel.split("/")
+        found = rel if parts[-1] == want else (
+            "/".join(parts[:parts.index(want) + 1]) if want in parts[:-1] else ""
+        )
+        if found and found not in near:
+            near.append(found)
+            if len(near) >= 3:
+                break
+    hint = "; did you mean " + ", ".join(f"'{n}'" for n in near) + "?" if near else ""
+    return f"path does not exist: {path_filter} (under root '{cwd}'){hint}"
+
+
 def _execute_single_query(
     query_dict: Dict[str, Any],
     cwd: str,
@@ -964,7 +1051,7 @@ def _execute_single_query(
             return {
                 "type": q_type,
                 "pattern": pattern,
-                "error": f"path does not exist: {path_filter}",
+                "error": _missing_path_error(str(path_filter), cwd, budget),
                 "matches": [],
                 "count": 0,
             }
@@ -1035,6 +1122,8 @@ def _execute_single_query(
         fuzzy_extra: Dict[str, Any] = {}
         if len(matched_paths) < max_res and budget.expired():
             fuzzy_extra = {"partial": True, "stopped_reason": "time_budget"}
+        elif len(matched_paths) >= max_res:
+            fuzzy_extra = {"truncated": True}
         if output_mode == "count":
             return {"type": "fuzzy", "pattern": pattern, "count": len(matched_paths), **fuzzy_extra}
         return {"type": "fuzzy", "pattern": pattern, "matches": matched_paths,
@@ -1116,7 +1205,7 @@ def _execute_single_query(
                 retry_source = "python"
         except ValueError:
             retry_matches = []
-        if retry_matches:
+        if retry_matches or retry_stats.get("regex_note"):
             matches, stats, source = retry_matches, retry_stats, retry_source
             zero_note = f"_[auto-retried as regex: literal '{pattern}' had 0 matches]_"
         else:
@@ -1132,9 +1221,11 @@ def _execute_single_query(
     }
     if stopped_reason != "complete":
         meta["stopped_reason"] = stopped_reason
+    if stats.get("regex_note"):
+        zero_note = "\n".join(filter(None, (zero_note, stats["regex_note"])))
     if zero_note:
         meta["regex_note"] = zero_note
-        meta["retried_as_regex"] = bool(matches)
+        meta["retried_as_regex"] = bool(matches) and q_type == "text"
     if source == "python":
         meta["scanned_files"] = stats.get("scanned_files", 0)
         if stats.get("files_cut"):
@@ -1242,6 +1333,19 @@ def execute_batch_search(
         }
 
     base_dir = os.path.abspath(cwd or os.getcwd())
+    # A glob in `path` (`src/**/*.ts`) names a directory and a file filter.
+    for q in queries:
+        if not isinstance(q, dict) or q.get("glob") or not q.get("path"):
+            continue
+        if str(q.get("type") or "text").lower() not in ("text", "regex"):
+            continue
+        if os.path.exists(os.path.join(base_dir, str(q["path"]))):
+            continue  # brackets are ordinary characters in real names: app/[id]
+        split = split_path_glob(str(q["path"]))
+        if split:
+            q["path"], q["glob"] = split[0], str(q["path"]).replace("\\", "/")
+            if os.path.isabs(q["glob"]):
+                q["glob"] = os.path.relpath(q["glob"], base_dir).replace("\\", "/")
     results: List[Dict[str, Any]] = [{} for _ in queries]
     budget = SearchBudget(BATCH_DEADLINE_SECONDS if deadline_s is None else deadline_s)
 
@@ -1361,14 +1465,18 @@ def execute_batch_search(
         elif isinstance(matches, list):
             # Honor the caller's max_results instead of a fixed 15-item cap;
             # the Zero-Spill Guard folds oversized payloads at the MCP boundary.
+            # A file's path is printed with its first hit only: repeating it on
+            # every line was 14% of all search output in recorded sessions.
+            by_file: Dict[str, List[Dict[str, Any]]] = {}
             for m in matches:
                 if isinstance(m, dict):
-                    f_name = m.get("file", "")
-                    l_num = m.get("line", "")
-                    content = m.get("content", "")
-                    md_lines.append(f"- `{f_name}:{l_num}`: {content}")
+                    by_file.setdefault(str(m.get("file", "")), []).append(m)
                 elif isinstance(m, str):
                     md_lines.append(f"- `{m}`")
+            for f_name, hits in by_file.items():
+                for n, m in enumerate(hits):
+                    where = f"  - L{m.get('line', '')}" if n else f"- `{f_name}:{m.get('line', '')}`"
+                    md_lines.append(f"{where}: {m.get('content') or m.get('text') or ''}")
         if res.get("regex_note"):
             md_lines.append(str(res["regex_note"]))
         note = _coverage_note(res)

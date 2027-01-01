@@ -75,6 +75,19 @@ def budget_warning(tracker: Any, session_id: str, *, model: str = "",
         return {}
     used = int(budget.get("used_tokens") or budget.get("used_estimated") or 0)
     limit = int(budget.get("effective_limit_tokens") or budget.get("window_tokens") or 0)
+    if used > int(budget.get("window_tokens") or 0) > 0:
+        # A prompt larger than the assumed window was accepted, so the assumption
+        # (200k for any "claude") is wrong: this is a 1M-window session.
+        try:
+            from tokensafe.governor import ContextBudget
+            window_real = max(1_000_000, used)
+            limit = ContextBudget.effective_limit(eff_model, window_real) or limit
+            budget_pct = round(used * 100.0 / max(1, limit), 1)
+            budget = {**budget, "window_tokens": window_real, "effective_limit_tokens": limit,
+                      "used_pct": round(used * 100.0 / window_real, 1)}
+            band = "critical" if budget_pct >= 95.0 else "warning" if budget_pct >= 80.0 else "healthy"
+        except Exception:
+            pass
     autopilot_note = ""
     try:
         from tokensafe.quota_autopilot import evaluate_autopilot as _qa_eval

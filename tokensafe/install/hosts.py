@@ -209,6 +209,11 @@ class _HostsMixin(_InstallerMixinBase):
                 except Exception:
                     return False
             return False
+        if info.get("type") == "kimi_plugin" and fget("os", os).path.isdir(info.get("managed_plugin_path") or ""):
+            # Install drops the user-level server once the managed plugin
+            # declares it, so mcp.json alone reads as "never wired" and
+            # self-heal skipped Kimi on every upgrade.
+            return True
         if key == "zcode":
             p = info.get("config_path", "")
             if fget("os", os).path.isfile(p):
@@ -256,7 +261,8 @@ class _HostsMixin(_InstallerMixinBase):
                 ok, msg = cls._host_wiring_outcome(exc)
                 if not ok:
                     failures[key] = msg
-            details[key] = {"name": info["name"], "success": ok, "message": msg}
+            details[key] = cls.host_result(info["name"], ok, msg)
+        cls._refresh_gemini_cli_mcp()
         rules = cls._refresh_global_rules()
         for path, err in (rules.get("errors") or {}).items():
             failures[f"rules:{path}"] = err

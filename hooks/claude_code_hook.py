@@ -28,9 +28,40 @@ AGENT = "claude_code"
 # compaction hook must not pay for the guard/metrics/loop-detector stack (§6).
 
 
+def _context_window(payload: dict, session_id: str, transcript_path: str) -> tuple:
+    """(key, transcript) of the context window an event belongs to.
+
+    A subagent's events carry the parent's session_id and transcript_path. Without
+    its own key, a compacting subagent handed its restore card to the parent's
+    next prompt, and read the parent's goal instead of its own task.
+    """
+    if not payload.get("agent_id"):
+        return session_id, transcript_path
+    from tokensafe.adapter_core import context_window_id
+    window_id = context_window_id(payload, session_id)
+    if window_id == session_id:
+        return session_id, transcript_path
+    agent_id = str(payload["agent_id"])
+    own = os.path.join(os.path.splitext(transcript_path)[0], "subagents", f"agent-{os.path.basename(agent_id)}.jsonl")
+    return window_id, own if os.path.isfile(own) else transcript_path
+
+
+def _restore_card(window_id: str, transcript_path: str, agent: str):
+    """The one-shot restore card, when this window was compacted."""
+    from tokensafe.compaction_recovery import consume_digest, read_pending
+    if agent == AGENT:
+        # Claude Code announces every compaction. Guessing from the transcript or
+        # from a smaller prompt sent the card twice, or with no compaction at all.
+        marker = read_pending(window_id)
+        if not marker or marker.get("reason") == "context_drop":
+            return None
+    return consume_digest(window_id, transcript_path, agent)
+
+
 def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
     session_id = str(payload.get("session_id") or "") or f"hook_{agent}"
     transcript_path = str(payload.get("transcript_path") or "")
+    window_id, window_transcript = _context_window(payload, session_id, transcript_path)
 
     if event == "PreCompact":
         # Arm the one-shot digest while the pre-compaction turns still exist.
@@ -39,8 +70,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
             from tokensafe.compaction_recovery import mark_pending
             from tokensafe.session_handoff import extract_and_save
             cwd_val = str(payload.get("cwd") or "")
-            remember_session(session_id, transcript_path, agent=agent, cwd=cwd_val)
-            mark_pending(session_id, transcript_path, agent=agent, reason=str(payload.get("trigger") or "pre_compact"))
+            remember_session(window_id, window_transcript, agent=agent, cwd=cwd_val)
+            mark_pending(window_id, window_transcript, agent=agent, reason=str(payload.get("trigger") or "pre_compact"))
             extract_and_save(session_id, transcript_path, agent=agent, cwd=cwd_val)
         except Exception:
             pass
@@ -51,9 +82,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # would otherwise reconstruct by re-reading files.
         try:
             from tokensafe.transcript_recall import remember_session
-            from tokensafe.compaction_recovery import consume_digest
-            remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
-            digest = consume_digest(session_id, transcript_path, agent)
+            remember_session(window_id, window_transcript, agent=agent, cwd=str(payload.get("cwd") or ""))
+            digest = _restore_card(window_id, window_transcript, agent)
             if digest:
                 return {
                     "hookSpecificOutput": {
@@ -71,6 +101,14 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # ends + provenance), without the full project banner that would eat
         # the subagent's budget before it reads anything.
         try:
+            # Its tool calls are bound to its own window, so it needs its own turn.
+            if window_id != session_id:
+                try:
+                    from tokensafe.adapter_core import record_turn_start
+                    from tokensafe.metrics import MetricsTracker
+                    record_turn_start(MetricsTracker(), window_id, root=str(payload.get("cwd") or os.getcwd()), agent=agent)
+                except Exception:
+                    pass
             parts = []
             try:
                 from tokensafe.session_handoff import resume_card_for_session
@@ -150,8 +188,8 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # the host's global instructions; re-sending it costs ~1.3k tokens a
         # session and adds nothing. Only the dynamic state follows.
         try:
-            from tokensafe.rule_marker import rule_block_current
-            _rules_installed = rule_block_current(agent)
+            from tokensafe.rule_marker import rule_block_major_current
+            _rules_installed = rule_block_major_current(agent)
         except Exception:
             _rules_installed = False
         if not _rules_installed:
@@ -210,15 +248,11 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                 graph = GraphEngine.get_cached(start_cwd)
                 banner = graph.format_topology_banner() if graph is not None else ""
                 if banner:
-                    extra = (
-                        f"{extra}\n\n{banner}\n"
-                        "⚡ Core God Nodes and dependency hubs mapped above. "
-                        "Call 'tokensafe:repo_map(view=\"graph\", project_path=...)' for full dependency trees."
-                    )
+                    extra = f"{extra}\n\n{banner}"
                 elif graph is None:
                     extra = (
                         f"{extra}\n\n"
-                        "⚡ Graph index warming in background; call 'tokensafe:repo_map(view=\"graph\", project_path=...)' if needed immediately."
+                        "⚡ Graph index warming in background."
                     )
         except Exception:
             pass
@@ -254,12 +288,12 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # armed a marker on the previous Stop).
         try:
             from tokensafe.transcript_recall import remember_session
-            from tokensafe.compaction_recovery import sweep_stale, mark_pending, consume_digest
-            remember_session(session_id, transcript_path, agent=agent, cwd=str(payload.get("cwd") or ""))
+            from tokensafe.compaction_recovery import sweep_stale, mark_pending
+            remember_session(window_id, window_transcript, agent=agent, cwd=str(payload.get("cwd") or ""))
             sweep_stale()
             if str(payload.get("source") or "").strip().lower() == "compact":
-                mark_pending(session_id, transcript_path, agent=agent, reason="session_start_compact")
-            digest = consume_digest(session_id, transcript_path, agent)
+                mark_pending(window_id, window_transcript, agent=agent, reason="session_start_compact")
+            digest = _restore_card(window_id, window_transcript, agent)
             if digest:
                 extra = f"{extra}\n\n{digest}"
         except Exception:
@@ -294,6 +328,12 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
     if event == "UserPromptSubmit":
         prompt = str(payload.get("prompt") or "")
         parts = []
+        try:
+            from tokensafe.loop_detector import LoopDetector
+            LoopDetector.reset_session(session_id)
+            LoopDetector.reset_session(f"conv:{session_id}")  # the MCP server's count
+        except Exception:
+            pass
         quota = {"is_quota_exceeded": False, "warning": None}
         tracker = None
         try:
@@ -420,7 +460,10 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                         if prev_event and isinstance(prev_event.get("details"), dict):
                             prev_orig = prev_event["details"].get("total_accum_orig", 0) or prev_event.get("original_tokens", 0)
                         delta_orig = max(0, orig_hist - prev_orig)
-                        if prev_event is None or delta_orig >= 1500:
+                        # The history is still in the window, so a repeat only
+                        # costs tokens: 108 real digests came one per prompt.
+                        # Compaction recovery has its own digest (below).
+                        if prev_event is None or delta_orig >= window_cap // 2:
                             inc_orig = orig_hist if prev_event is None else delta_orig
                             # The digest is ADDED to the context; the history it
                             # summarizes stays there. Record the injected mass
@@ -455,10 +498,9 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
         # fallback detection on the previous Stop).
         try:
             from tokensafe.transcript_recall import maybe_match_first_prompt, remember_session
-            from tokensafe.compaction_recovery import consume_digest
             cwd_val = str(payload.get("cwd") or "")
             remember_session(session_id, transcript_path, agent=agent, cwd=cwd_val)
-            digest = consume_digest(session_id, transcript_path, agent)
+            digest = _restore_card(session_id, transcript_path, agent)
             if digest:
                 parts.append(digest)
             prior_match = maybe_match_first_prompt(
@@ -512,8 +554,13 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
     if event == "PreToolUse":
         try:
             from tokensafe.host_session import record_tool_call
+            if window_id != session_id:
+                # The MCP server finds a window's transcript through this map.
+                from tokensafe.transcript_recall import lookup_session, remember_session
+                if (lookup_session(window_id) or {}).get("path") != window_transcript:
+                    remember_session(window_id, window_transcript, agent=agent, cwd=str(payload.get("cwd") or ""))
             record_tool_call(
-                session_id,
+                window_id,
                 str(payload.get("cwd") or os.getcwd()),
                 agent,
                 str(payload.get("tool_name") or ""),
@@ -618,7 +665,7 @@ def handle(event: str, payload: dict, agent: str = AGENT) -> dict:
                             record_read_seen(
                                 track_fp,
                                 agent=agent,
-                                session_id=session_id,
+                                session_id=window_id,
                                 cwd=str(payload.get("cwd") or ""),
                                 tool_input=ti,
                             )

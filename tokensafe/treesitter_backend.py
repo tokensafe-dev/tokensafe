@@ -126,6 +126,8 @@ _SKIP_CALL_NAMES = {
 
 import threading
 
+from tokensafe.repo_layout import split_lines
+
 
 class TreeSitterBackend:
     """Lazy, cached wrapper around optional `tree_sitter` language parsers."""
@@ -431,7 +433,7 @@ class TreeSitterBackend:
         except Exception:
             return None
 
-        lines = code.splitlines()
+        lines = split_lines(code)
         imports: List[str] = []
         imported_symbols: List[str] = []
         glob_imports: List[str] = []

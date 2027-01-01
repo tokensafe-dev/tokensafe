@@ -34,7 +34,7 @@ import tempfile
 import time
 from typing import Dict, Any, List, Optional, Tuple
 
-from tokensafe.call_context import check_cancelled, mark_write_phase_done
+from tokensafe.call_context import CallCancelled, check_cancelled, mark_write_phase_done, remaining
 from tokensafe.guard import TokenSafeGuard
 from tokensafe.line_origins import LineOrigins, changed_spans
 from tokensafe.paths import is_plugin_or_system_dir
@@ -49,6 +49,9 @@ MAX_VERIFY_OUTPUT_CHARS = 4000
 # bound keeps the historical "this file is cheap" case working.
 _UNREAD_GUARD_MIN_LINES = int(os.environ.get("TOKENSAFE_UNREAD_GUARD_LINES", "80") or 80)
 _UNREAD_GUARD_MIN_BYTES = int(os.environ.get("TOKENSAFE_UNREAD_GUARD_BYTES", "8000") or 8000)
+# An unread range up to this size is returned inside the refusal itself.
+_UNREAD_INLINE_LINES = 40
+_UNREAD_INLINE_CHARS = 2500
 # Payload caps: a single call that re-emits libraries is a rewrite in disguise.
 MAX_REPLACEMENT_CHARS = int(os.environ.get("TOKENSAFE_MAX_REPLACEMENT_CHARS", "200000") or 200000)
 MAX_HUNKS_PER_FILE = int(os.environ.get("TOKENSAFE_MAX_HUNKS_PER_FILE", "200") or 200)
@@ -163,11 +166,37 @@ def _rel_segments(path: str, base: str) -> List[str]:
     return [part for part in rel.replace("\\", "/").split("/") if part and part != "."]
 
 
+def as_flag(value: Any) -> bool:
+    """A JSON boolean, also when a host sent it as text: "false" is not True."""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off", "none", "null")
+    return bool(value)
+
+
 _CONV_ID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
 
 
+def _is_claude_scratch_file(real_rep: str) -> bool:
+    """A file of this user's Claude Code scratchpad: <tmp>/claude-<uid>/.../scratchpad/."""
+    if not hasattr(os, "getuid"):
+        return False
+    base = os.path.join(os.path.realpath("/tmp"), f"claude-{os.getuid()}")
+    try:
+        if os.path.commonpath([base, real_rep]) != base or os.stat(base).st_uid != os.getuid():
+            return False
+    except (OSError, ValueError):
+        return False
+    return "scratchpad" in os.path.relpath(real_rep, base).split(os.sep)[:-1]
+
+
 def _is_allowed_agent_scratch_file(real_rep: str) -> bool:
-    """Allow replacement_file inside ~/.gemini/antigravity/brain/<conv_id>/scratch/."""
+    """Allow replacement_file inside the agent host's own per-session scratch directory.
+
+    Antigravity: ~/.gemini/antigravity/brain/<conv_id>/scratch/. Claude Code tells
+    the model to keep temporary files in its scratchpad, never in the project.
+    """
+    if _is_claude_scratch_file(real_rep):
+        return True
     try:
         brain_root = os.path.realpath(
             os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "brain")
@@ -605,7 +634,10 @@ def _replace_line_span(
         # Text-like semantics: the block's own line break stays after it, so a
         # replacement written without one still lands on its own line.
         tail = newline
-    return content[:start_char] + _normalize_eol(replacement, newline) + tail + content[end_char:]
+    # The byte order mark belongs to the file, not to line 1: no reader shows it,
+    # so a caller replacing that line cannot know it has to send it back.
+    bom = "\ufeff" if start_char == 0 and content.startswith("\ufeff") and not replacement.startswith("\ufeff") else ""
+    return content[:start_char] + bom + _normalize_eol(replacement, newline) + tail + content[end_char:]
 
 
 def _diff_label(ln: str) -> str:
@@ -727,7 +759,7 @@ def _find_closest_line_hint(target: str, content: str) -> str:
 
     located = _locate_closest_block(target_lines, file_lines) or _locate_similar_block(target_lines, file_lines)
     if not located:
-        return "Target string not found anywhere in file."
+        return "Target string not found anywhere in file: no line of it, or similar to it, is there."
     start = located["start"] + 1
     end = located["end"]
     block_lines = [part.rstrip() for part in file_lines[located["start"]:located["end"]]]
@@ -778,7 +810,7 @@ def _find_closest_line_hint(target: str, content: str) -> str:
         )
     # Self-healing numbered context window (~15 lines) when the miss is not a
     # tiny confident diff (which already echoes the exact differing lines).
-    file_lines = content.splitlines()
+    file_lines = [line.rstrip("\r") for line in content.split("\n")[:_count_lines(content)]]
     if file_lines and (not located["confident"] or len(diff) >= 4) and 1 <= start <= len(file_lines):
         win_lo = start
         win_hi = min(len(file_lines), min(end, win_lo + 14))
@@ -813,11 +845,30 @@ def _normalize_eol(text: str, newline: str) -> str:
     return text.replace("\r\n", "\n").replace("\n", newline)
 
 
-def _write_atomic(abs_path: str, content: str, mode: Optional[int]) -> None:
-    """Writes through a same-directory temp file + os.replace, so a failed write
-    never leaves a truncated target. Preserves `mode` when provided."""
-    from tokensafe.atomic_io import write_text_atomic
-    write_text_atomic(abs_path, content, mode=stat.S_IMODE(mode) if mode is not None else None)
+def _tree_before_edit(root: str, prepared: Dict[str, Dict[str, Any]]) -> str:
+    """Stamp of the tree when this batch only touches comments or formatting, else ""."""
+    try:
+        from tokensafe import verify_cache
+        if verify_cache.enabled() and all(
+            not info.get("is_create") and verify_cache.is_semantically_unchanged(
+                str(info.get("rel_path") or ""), info.get("original_text") or "", info.get("new_content") or "")
+            for info in prepared.values()
+        ):
+            return verify_cache.tree_stamp(root)
+    except Exception as _ts_exc:
+        _ts_record_swallowed('batch_editor', _ts_exc)
+    return ""
+
+
+def _make_parents(abs_path: str) -> List[str]:
+    """Creates the missing parent directories; returns them, outermost first."""
+    missing: List[str] = []
+    current = os.path.dirname(abs_path)
+    while current and not os.path.isdir(current) and current != os.path.dirname(current):
+        missing.append(current)
+        current = os.path.dirname(current)
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    return list(reversed(missing))
 
 
 def _apply_hunk_to_text(
@@ -870,10 +921,12 @@ def _apply_hunk_to_text(
     # Line-bounded search if start_line or end_line is specified
     if start_line is not None or end_line is not None:
         s_idx = start_line - 1 if start_line is not None else 0
-        line_total = _count_lines(content)
+        line_total = _count_lines(content) or 1  # an empty file still has line 1
         e_idx = end_line if end_line is not None else line_total
         if s_idx >= line_total:
-            return None, f"start_line {start_line} is outside file length ({line_total} lines).", None
+            hint = (f" To append, replace line {line_total} with its own text plus the new lines."
+                    if start_line == line_total + 1 else "")
+            return None, f"start_line {start_line} is outside file length ({line_total} lines).{hint}", None
         if e_idx > line_total:
             return None, f"end_line {end_line} is outside file length ({line_total} lines).", None
         if s_idx >= e_idx:
@@ -969,6 +1022,31 @@ def _apply_hunk_to_text(
     prepared_replacement = _normalize_eol(replacement, nl)
     new_content = content.replace(match_target, prepared_replacement) if replace_all else content.replace(match_target, prepared_replacement, 1)
     return new_content, None, None
+
+
+def _explain_on_original(
+    original: str, hunk: Dict[str, Any], start_line: Any, end_line: Any, replace_all: bool, match_whitespace: bool
+) -> str:
+    """Why a hunk failed, in the line numbers of the file on disk.
+
+    A miss is found in the partly edited text, but the batch is rejected as a
+    whole and the retry addresses the untouched file: a suggested start_line
+    taken from the edited text pointed at other lines.
+    """
+    total = _count_lines(original) or 1
+    target = str(hunk.get("target") or "")
+    _text, err, _moved = _apply_hunk_to_text(
+        original, target=target, replacement=str(hunk.get("replacement") or ""),
+        start_line=int(start_line) if start_line is not None else None,
+        end_line=min(int(end_line), total) if end_line is not None else None,
+        replace_all=replace_all, match_whitespace=match_whitespace,
+    )
+    if err is not None:
+        return err
+    at = _target_occurrence_lines(original, target, limit=1) if target else []
+    where = f" (line {at[0]} of the file on disk)" if at else ""
+    return (f"Target matches the file on disk{where}, but an earlier hunk of this batch changed or repeated "
+            "that text. Merge the two hunks, or give this one start_line/end_line.")
 
 
 _PY_TEST_DIRS = ("tests", "test")
@@ -1334,8 +1412,7 @@ def detect_verify_command(base_dir: str, files: Optional[List[str]] = None) -> O
 
 
 STRING_REPLACEMENT_WARNING = (
-    'replacement as a string is deprecated: send an array of lines '
-    '(the string form is rejected from 5.15)'
+    'replacement as a string is deprecated: send an array of lines'
 )
 
 # A hunk that names a file and also carries text is ambiguous; the file is the
@@ -1445,8 +1522,19 @@ def _normalize_hunks(
                         }
                     )
             for key in ("target", "replacement"):
-                if isinstance(hunk.get(key), list):
-                    hunk[key] = _normalize_hunk_text(hunk[key])
+                value = hunk.get(key)
+                if isinstance(value, list):
+                    # A null or nested entry is a parse drop; str() wrote "None" into the file.
+                    broken = next((i for i, part in enumerate(value)
+                                   if isinstance(part, bool) or not isinstance(part, (str, int, float))), None)
+                    if broken is not None:
+                        return (f"{rel}: `{key}`[{broken}] is {type(value[broken]).__name__}, not a line of text: "
+                                "send an array of strings, one per line. 0 files modified.")
+                    hunk[key] = _normalize_hunk_text(value)
+            if hunk.get("target") == "":
+                # No text to match: this is a line-range hunk and gets its checks
+                # (overlap with earlier hunks, range delivered this session).
+                hunk["target"] = None
             if not file_path:
                 continue
             effective_base = os.path.realpath(base_dir or os.getcwd())
@@ -1460,7 +1548,7 @@ def _normalize_hunks(
                 return (
                     f"replacement_file '{file_path}' escapes workspace root '{effective_base}'. "
                     "Write the snippet inside the workspace (e.g. '.tokensafe_tmp_patch.txt') "
-                    "or your conversation scratch/ directory and pass that path."
+                    "or your session's scratch/ or scratchpad/ directory and pass that path."
                 )
             try:
                 from tokensafe.mcp.read_tools import is_sensitive_credential_basename
@@ -1553,6 +1641,8 @@ def execute_batch_edits(
                                          allow_unread_range=allow_unread_range)
     from contextlib import ExitStack
     from tokensafe import oumv_home
+    from tokensafe.atomic_io import recover_journals
+    recover_journals()
     with ExitStack() as stack:
         try:
             stack.enter_context(oumv_home.file_write_locks(_lock_targets(edits, cwd)))
@@ -1643,30 +1733,13 @@ def _execute_batch_edits_impl(
     auto_verify_note = ""
     auto_run_note = ""
     auto_source = ""
+    auto_verify = False
     if verify:
-        # verify="auto" -> run the project's own declared test command. This is the
-        # tool's strongest convergence lever (edit + verdict in one call) and it was
-        # never used because agents had to type the command from the task text.
-        if str(verify).strip().lower() == "auto":
-            requested = [str(e.get("path") or "") for e in edits if isinstance(e, dict) and e.get("path")]
-            verified_argv, resolve_note, auto_source = resolve_auto_verify(
-                real_base, files=requested, with_source=True
-            )
-            if verified_argv:
-                from tokensafe.project_commands import project_roots, resolve_for_files
-
-                # Run in the edited files' own project: a scoped command (`npm test`
-                # in a nested package) would fail from the workspace root, and the
-                # root may belong to an unrelated project.
-                verify_cwd = resolve_for_files(real_base, "test", files=requested)[1]
-                # shlex.join round-trips through validate_verify_command's shlex.split
-                # (a test path with a space stays one argument).
-                verify = shlex.join(verified_argv)
-                auto_run_note = resolve_note
-            else:
-                auto_verify_note = resolve_note
-                verify = ""
-        if verify:
+        # verify="auto" runs the project's own declared test command. It is resolved
+        # after the write (see below): finding it is our work, not the caller's
+        # input, so it may neither delay the edit nor refuse it.
+        auto_verify = str(verify).strip().lower() == "auto"
+        if not auto_verify:
             verified_argv, verify_err, verify_check = validate_verify_command(str(verify), base_dir=real_base)
             if verify_err or not verified_argv:
                 return {
@@ -1699,6 +1772,9 @@ def _execute_batch_edits_impl(
         rel_path = str(item.get("path") or "").strip()
         if not rel_path:
             failed_files.append({"path": "", "error": "Missing 'path' parameter in edit entry."})
+            continue
+        if "\0" in rel_path:
+            failed_files.append({"path": rel_path.replace("\0", "\\0"), "error": "'path' contains a NUL byte."})
             continue
 
         if os.path.isabs(rel_path):
@@ -1766,7 +1842,7 @@ def _execute_batch_edits_impl(
 
         # File creation vs hunk modification
         create_content = item.get("create")
-        overwrite = bool(item.get("overwrite"))
+        overwrite = as_flag(item.get("overwrite"))
         hunks = item.get("hunks") or []
         item_path = str(item.get("path") or "?")
 
@@ -1811,7 +1887,7 @@ def _execute_batch_edits_impl(
                 try:
                     with open(abs_path, "rb") as bf:
                         existing_text = bf.read().decode("utf-8")
-                    existing_lines = existing_text.splitlines()
+                    existing_lines = existing_text.split("\n")
                     if len(existing_lines) >= 40:
                         ratio = difflib.SequenceMatcher(None, existing_text, create_content).quick_ratio()
                         if ratio >= 0.6:
@@ -1975,6 +2051,12 @@ def _execute_batch_edits_impl(
             range_hunks = []
         # What was on disk when this call read the file: the write re-checks it.
         original_text = prior_prepared.get("original_text") if prior_prepared is not None else current_text
+        # The text hunk line numbers address: the file as read, or for a file this
+        # batch creates, the created content.
+        if prior_prepared is None:
+            numbered_text = current_text
+        else:
+            numbered_text = prior_prepared.get("numbered_text") or original_text or current_text
         line_origins = (prior_prepared or {}).get("line_origins") or LineOrigins(current_text)
 
         # Compact OCC-guarded line-range edits (v5.25): optional expected_version
@@ -1983,8 +2065,18 @@ def _execute_batch_edits_impl(
         if _exp_ver.startswith("sha256:"):
             _exp_ver = _exp_ver[7:]
         _occ_verified = False
+        # op=delete|move|rename planned its hunks from a read made before the file
+        # lock: bare line numbers must not land on a file another writer changed.
+        _planned = item.get("_planned_sha256")
+        if _planned and hashlib.sha256(numbered_text.encode("utf-8")).hexdigest() != _planned:
+            failed_files.append({
+                "path": rel_path,
+                "error": (f"CONFLICT_DETECTED: '{rel_path}' changed while this edit was being planned "
+                          "(another writer); re-read it and retry."),
+            })
+            continue
         if _exp_ver and os.path.isfile(abs_path):
-            _cur_sha = hashlib.sha256(original_text.encode("utf-8", errors="replace")).hexdigest()
+            _cur_sha = hashlib.sha256(numbered_text.encode("utf-8", errors="replace")).hexdigest()
             if not _cur_sha.startswith(_exp_ver):
                 failed_files.append({
                     "path": rel_path,
@@ -2001,6 +2093,7 @@ def _execute_batch_edits_impl(
         noop_hunk_count = prev_noop_count
         clamped_hunk_count = 0
         hunk_clamped = False
+        hunk_errors: List[str] = []
 
         for hunk_idx, hunk in enumerate(hunks):
             if not isinstance(hunk, dict):
@@ -2025,8 +2118,8 @@ def _execute_batch_edits_impl(
             replacement = hunk.get("replacement")
             start_line = hunk.get("start_line")
             end_line = hunk.get("end_line")
-            replace_all = bool(hunk.get("replace_all"))
-            match_whitespace = bool(hunk.get("match_whitespace"))
+            replace_all = as_flag(hunk.get("replace_all"))
+            match_whitespace = as_flag(hunk.get("match_whitespace"))
 
             # A target-less hunk replaces exactly start_line..end_line: the cheapest
             # edit (no old text to emit) and the exit a mismatch diagnosis names.
@@ -2090,7 +2183,7 @@ def _execute_batch_edits_impl(
             # reports clamped_hunks so a shrunken region is never silent. The bound
             # is the ORIGINAL file: start_line/end_line address the text the agent
             # read, not the text after earlier hunks in this batch shifted it.
-            original_line_count = _count_lines(original_text)
+            original_line_count = _count_lines(numbered_text) or 1
             if e_val is not None and e_val > 0 and e_val > original_line_count:
                 e_val = original_line_count
                 hunk_clamped = True
@@ -2110,11 +2203,12 @@ def _execute_batch_edits_impl(
                 and read_coverage is not None
                 and not allow_unread_range
                 and not _occ_verified
-                and not hunk.get("allow_unread_range")
+                and not as_flag(hunk.get("allow_unread_range"))
+                and not as_flag(item.get("allow_unread_range"))
                 and s_val is not None
                 and e_val is not None
                 and (original_line_count > _UNREAD_GUARD_MIN_LINES
-                     or len(original_text.encode("utf-8", "replace")) > _UNREAD_GUARD_MIN_BYTES)
+                     or len(numbered_text.encode("utf-8", "replace")) > _UNREAD_GUARD_MIN_BYTES)
             ):
                 try:
                     covered, requested = read_coverage(abs_path, s_val, e_val)
@@ -2122,33 +2216,35 @@ def _execute_batch_edits_impl(
                     covered, requested = [], 0
                 covered_lines = sum(int(hi) - int(lo) + 1 for lo, hi in (covered or []))
                 if requested and covered_lines < int(requested):
-                    failed_files.append({
-                        "path": rel_path,
-                        "error": (
-                            f"Hunk #{hunk_idx+1} replaces lines {s_val}-{e_val}, but only "
-                            f"{covered_lines} of {requested} were delivered this session. "
-                            f"Read the range first: smart_read_file(path='{rel_path}', "
+                    head = (f"Hunk #{hunk_idx+1} replaces lines {s_val}-{e_val}, but only "
+                            f"{covered_lines} of {requested} were delivered this session. ")
+                    block = "\n".join(
+                        f"{n}: {line}" for n, line in enumerate(
+                            numbered_text.split("\n")[s_val - 1:e_val], s_val))
+                    if requested <= _UNREAD_INLINE_LINES and len(block) <= _UNREAD_INLINE_CHARS:
+                        # Cheaper than sending the caller away for a read: the
+                        # refusal itself delivers the lines.
+                        hunk_errors.append(
+                            head + "They are shown below: if this is the block you mean, repeat the "
+                            "same call (allow_unread_range=true skips this check).\n"
+                            f"Context (L{s_val}-L{e_val}):\n{block}")
+                    else:
+                        hunk_errors.append(
+                            head + f"Read the range first: smart_read_file(path='{rel_path}', "
                             f"start_line={s_val}, end_line={e_val}) — or pass "
-                            "allow_unread_range=true (top level of the call or on this hunk)."
-                        ),
-                    })
-                    file_failed = True
-                    break
+                            "allow_unread_range=true (top level of the call or on this hunk).")
+                    continue
 
             # Hunks address the original file; earlier ones moved its lines.
             if target is None:
                 clash = line_origins.overlap(s_val, e_val)
                 if clash is not None:
-                    failed_files.append({
-                        "path": rel_path,
-                        "error": (
-                            f"Hunk #{hunk_idx+1} replaces lines {s_val}-{e_val}, but an earlier hunk in "
-                            f"this batch already changed line {clash}. Line numbers address the original "
-                            "file, so merge the overlapping hunks into one."
-                        ),
-                    })
-                    file_failed = True
-                    break
+                    hunk_errors.append(
+                        f"Hunk #{hunk_idx+1} replaces lines {s_val}-{e_val}, but an earlier hunk in "
+                        f"this batch already changed line {clash}. Line numbers address the original "
+                        "file, so merge the overlapping hunks into one."
+                    )
+                    continue
             s_val, e_val = line_origins.rebase(s_val, e_val)
 
             new_text, err, relocation = _apply_hunk_to_text(
@@ -2162,9 +2258,13 @@ def _execute_batch_edits_impl(
             )
 
             if err is not None:
-                failed_files.append({"path": rel_path, "error": f"Hunk #{hunk_idx+1} failed: {err}"})
-                file_failed = True
-                break
+                if current_text != numbered_text:
+                    err = _explain_on_original(
+                        numbered_text, hunk, start_line, end_line, replace_all, match_whitespace) or err
+                # Nothing of this file is written any more, but the later hunks are
+                # still checked: one reply names every hunk that needs a correction.
+                hunk_errors.append(f"Hunk #{hunk_idx+1} failed: {err}")
+                continue
 
             # A unique target found outside the declared range was applied anyway;
             # record the real line so the move is reported, never silent.
@@ -2205,6 +2305,13 @@ def _execute_batch_edits_impl(
                 clamped_hunk_count += 1
                 hunk_clamped = False
 
+        if hunk_errors:
+            more = len(hunk_errors) - 5
+            failed_files.append({
+                "path": rel_path,
+                "error": "\n".join(hunk_errors[:5]) + (f"\n+{more} more hunk(s) failed" if more > 0 else ""),
+            })
+            file_failed = True
         if not file_failed:
             replacement_chars = sum(len(str(h.get("replacement") or "")) for h in hunks if isinstance(h, dict))
             if original_lines >= 40 and replacement_chars / max(1, original_chars) >= 0.6:
@@ -2222,6 +2329,8 @@ def _execute_batch_edits_impl(
                 "original_chars": original_chars,
                 "original_lines": original_lines,
                 "original_text": original_text,
+                "numbered_text": numbered_text,
+                "allow_overwrite": bool((prior_prepared or {}).get("allow_overwrite")),
                 "line_shifts": line_shifts,
                 "line_origins": line_origins,
                 "relocated": relocated_hunks,
@@ -2286,6 +2395,22 @@ def _execute_batch_edits_impl(
                 )
                 _syntax_info["syntax"] = _syntax_result
                 if _syntax_result.get("status") == "failed":
+                    _before = _syntax_info.get("original_text")
+                    if _before and _check_syntax(_syntax_path, _before).get("status") == "failed":
+                        # Broken (or beyond this checker) before the edit: refusing
+                        # would make the file uneditable, including its own repair.
+                        _syntax_info["syntax"] = {
+                            "status": "failed", "tool": _syntax_result.get("tool"),
+                            "warning": (f"{_syntax_result.get('error')}; the file already failed this check "
+                                        "before the edit, so it was applied"),
+                        }
+                        continue
+                    _line_no = re.search(r"line (\d+)", str(_syntax_result.get("error") or ""))
+                    _new_lines = str(_syntax_info.get("new_content") or "").split("\n")
+                    if _line_no and 1 <= int(_line_no.group(1)) <= len(_new_lines):
+                        # The rejected text is not on disk: quote the line.
+                        _syntax_result["error"] = (
+                            f"{_syntax_result.get('error')}: `{_new_lines[int(_line_no.group(1)) - 1].strip()[:160]}`")
                     _syntax_failures.append({
                         "path": _syntax_info.get("rel_path") or _syntax_path,
                         "error": (
@@ -2308,6 +2433,8 @@ def _execute_batch_edits_impl(
     # Restore points for atomic rollback: registered BEFORE a file can be truncated.
     backups: List[Tuple[str, Optional[bytes], Optional[bytes], Optional[int]]] = []
     rolled_back = False
+    created_dirs: List[str] = []
+    tree_before = ""
     rollback_conflicts: List[str] = []
     rollback_errors: List[Dict[str, str]] = []
 
@@ -2320,6 +2447,8 @@ def _execute_batch_edits_impl(
                 if os.path.exists(b_path):
                     with open(b_path, "rb") as cf:
                         current = cf.read()
+                if current == b_bytes:
+                    continue  # never written, or already restored
                 if written_bytes is not None and current != written_bytes:
                     rollback_conflicts.append(b_path)
                     continue
@@ -2339,7 +2468,43 @@ def _execute_batch_edits_impl(
         # never leave a multi-file edit half-applied.
         check_cancelled()
         write_aborted = False
-        for abs_p, p_info in prepared_files.items():
+        if (verified_argv or auto_verify) and prepared_files:
+            tree_before = _tree_before_edit(real_base, prepared_files)
+        # Every new file body is written and flushed next to its target first; the
+        # loop below only renames. Running out of space or permission therefore
+        # fails before the first target changes, and a kill has a sub-millisecond
+        # window between files instead of one disk flush per file.
+        from tokensafe.atomic_io import (
+            commit_staged, discard_staged, fsync_directory, open_journal, stage_write, sweep_stale,
+        )
+        staged: Dict[str, str] = {}
+        unstaged: set = set()
+        to_write = [
+            (abs_p, p_info) for abs_p, p_info in prepared_files.items()
+            if p_info["hunk_count"] or p_info["is_create"] or p_info.get("allow_overwrite")
+        ]
+        for directory in {os.path.dirname(abs_p) for abs_p, _info in to_write}:
+            sweep_stale(directory)
+        for abs_p, p_info in to_write:
+            try:
+                if os.path.isdir(abs_p):
+                    raise IsADirectoryError("it is a directory")
+                created_dirs.extend(_make_parents(abs_p))
+                # A created file must be readable by the project's tools: mkstemp's
+                # 0600 default left every new source file owner-only.
+                mode = stat.S_IMODE(os.stat(abs_p).st_mode) if os.path.exists(abs_p) else 0o644
+                staged[abs_p] = stage_write(abs_p, p_info["new_content"].encode("utf-8"), mode)
+            except Exception as e:
+                unstaged.add(abs_p)
+                failed_files.append({"path": p_info["rel_path"], "error": f"Disk write failed: {e}"})
+                if not best_effort:
+                    write_aborted = True
+                    break
+        journal = open_journal([(tmp, target) for target, tmp in staged.items()]) \
+            if len(staged) > 1 and not write_aborted else ""
+        for abs_p, p_info in ([] if write_aborted else prepared_files.items()):
+            if abs_p in unstaged:
+                continue  # best_effort: already reported as failed
             try:
                 if (p_info["hunk_count"] == 0 and not p_info["is_create"]
                         and not p_info.get("allow_overwrite")):
@@ -2377,18 +2542,16 @@ def _execute_batch_edits_impl(
                 # Final re-check: TokenSafe writers are serialized by the lock, an
                 # external editor is not. Never overwrite bytes this call did not read.
                 snapshot = p_info.get("original_text")
-                if snapshot is not None and orig_bytes is not None and \
-                        orig_bytes != snapshot.encode("utf-8"):
+                if snapshot is not None and orig_bytes != snapshot.encode("utf-8"):
                     raise RuntimeError(
-                        f"'{p_info['rel_path']}' changed on disk after it was read "
+                        f"'{p_info['rel_path']}' {'changed on disk' if existed else 'was deleted'} after it was read "
                         "(another writer); re-read it and retry"
                     )
                 # Register the restore point before any byte of this file changes.
-                backups.append((abs_p, orig_bytes, p_info["new_content"].encode("utf-8"), orig_mode))
-                os.makedirs(os.path.dirname(abs_p), exist_ok=True)
-                # A created file must be readable by the project's tools: mkstemp's
-                # 0600 default left every new source file owner-only.
-                _write_atomic(abs_p, p_info["new_content"], orig_mode if orig_mode is not None else 0o644)
+                new_bytes = p_info["new_content"].encode("utf-8")
+                backups.append((abs_p, orig_bytes, new_bytes, orig_mode))
+                if orig_bytes != new_bytes:
+                    commit_staged(staged.pop(abs_p), abs_p, fsync=False)
                 written_info = {
                     "path": p_info["rel_path"],
                     "hunks": p_info["hunk_count"],
@@ -2412,14 +2575,24 @@ def _execute_batch_edits_impl(
                 if not best_effort:
                     write_aborted = True
                     break
+        for directory in {os.path.dirname(path) for path, _old, _new, _mode in backups}:
+            fsync_directory(directory)
+        discard_staged(staged.values())
         if write_aborted:
             _restore_backups()
+            for directory in reversed(created_dirs):
+                try:
+                    os.rmdir(directory)
+                except OSError:
+                    break
             if rollback_conflicts:
                 warnings.append({"message": f"Rollback conflicts: {len(rollback_conflicts)}", "code": "ROLLBACK_CONFLICTS"})
             if rollback_errors:
                 warnings.append({"message": f"Rollback errors: {len(rollback_errors)}", "code": "ROLLBACK_ERRORS"})
             rolled_back = True
             applied_files_info = []
+        if journal:
+            discard_staged([journal])
     else:
         for abs_p, p_info in prepared_files.items():
             dry_info = {
@@ -2440,7 +2613,11 @@ def _execute_batch_edits_impl(
                 dry_info["range_hunks"] = p_info["range_hunks"]
             applied_files_info.append(dry_info)
 
-    # Writes are done: the verify command must not hold other writers off.
+    # Writes are done: the verify command must not hold other writers off, and a
+    # call cut from here on can be told exactly which files are on disk.
+    if not dry_run:
+        mark_write_phase_done(
+            [] if rolled_back else [str(i.get("path") or "") for i in applied_files_info if not i.get("unchanged")])
     if release_locks is not None:
         release_locks()
     if not dry_run and applied_files_info:
@@ -2455,9 +2632,6 @@ def _execute_batch_edits_impl(
                 GraphEngine.invalidate(cwd or ".")
         except Exception as _ts_exc:
             _ts_record_swallowed('batch_editor', _ts_exc)
-    if not dry_run:
-        # The bytes are on disk; an EOF drain may stop waiting for this call now.
-        mark_write_phase_done()
 
     total_changed_hunks = sum(int(info.get("hunks") or 0) for info in applied_files_info)
     result: Dict[str, Any] = {
@@ -2494,6 +2668,11 @@ def _execute_batch_edits_impl(
                 _restore_backups()
         else:
             _restore_backups()
+        for directory in reversed(created_dirs):
+            try:
+                os.rmdir(directory)
+            except OSError:
+                break
         rolled_back = True
         if rollback_conflicts:
             result["rollback_conflicts"] = list(rollback_conflicts)
@@ -2516,14 +2695,37 @@ def _execute_batch_edits_impl(
         if isinstance(result.get("verify"), dict):
             result["verify"]["rolled_back"] = True
 
-    # Execute inline verify command if requested and at least one byte actually changed
+    # Execute inline verify command if requested and at least one byte actually
+    # changed (a created or overwritten file has no hunks, but it is a change).
+    something_written = not dry_run and any(not info.get("unchanged") for info in applied_files_info)
+    if auto_verify and something_written:
+        requested = [str(info.get("path") or "") for info in applied_files_info if not info.get("unchanged")]
+        try:
+            verified_argv, resolve_note, auto_source = resolve_auto_verify(real_base, files=requested, with_source=True)
+            if verified_argv:
+                # Run in the edited files' own project: a scoped command (`npm test`
+                # in a nested package) would fail from the workspace root, and the
+                # root may belong to an unrelated project.
+                from tokensafe.project_commands import resolve_for_files
+                verify_cwd = resolve_for_files(real_base, "test", files=requested)[1]
+                # shlex.join round-trips through validate_verify_command's shlex.split
+                # (a test path with a space stays one argument).
+                verify = shlex.join(verified_argv)
+                auto_run_note = resolve_note
+                verified_argv, verify_err, _check = validate_verify_command(verify, base_dir=real_base)
+                if not verified_argv:
+                    auto_verify_note = f"the project's test command was not run: {verify_err}"
+            else:
+                auto_verify_note = resolve_note
+        except CallCancelled:
+            verified_argv, auto_verify_note = None, "the call ran out of time before the project's tests were found"
     _verify_cache_hit = None
     _verify_cache_key = None
-    if verified_argv and applied_files_info and not dry_run and total_changed_hunks > 0:
+    if verified_argv and something_written:
         try:
             from tokensafe import verify_cache
 
-            _verify_cache_key = verify_cache.key_for(verify_cwd, verified_argv, applied_files_info)
+            _verify_cache_key = verify_cache.key_for(verify_cwd, verified_argv, applied_files_info, root=real_base)
             _verify_cache_hit = verify_cache.lookup(_verify_cache_key)
             if _verify_cache_hit is None:
                 _sem_pairs = [
@@ -2531,8 +2733,10 @@ def _execute_batch_edits_impl(
                     for p, pf in prepared_files.items()
                     if isinstance(pf, dict) and not pf.get("is_create")
                 ]
-                if _sem_pairs:
-                    _verify_cache_hit = verify_cache.lookup_semantic(verify_cwd, verified_argv, _sem_pairs)
+                if _sem_pairs and tree_before:
+                    _verify_cache_hit = verify_cache.lookup_semantic(
+                        verify_cwd, verified_argv, _sem_pairs, stamp=tree_before,
+                        new_stamp=verify_cache.tree_stamp(real_base))
         except Exception:
             _verify_cache_hit = None
     if _verify_cache_hit is not None:
@@ -2547,9 +2751,17 @@ def _execute_batch_edits_impl(
         }
         if auto_run_note:
             result['verify']['note'] = auto_run_note
-    elif verified_argv and applied_files_info and not dry_run and total_changed_hunks > 0:
+    elif verified_argv and something_written and _verify_budget(verify_timeout_sec) < 1:
+        auto_verify_note = (f"no time left in this call to run `{str(verify).strip()}`; "
+                            "run it separately or raise verify_timeout_sec")
+    elif verified_argv and something_written:
         cmd_str = str(verify).strip()
         t0 = time.time()
+        verify_budget = _verify_budget(verify_timeout_sec)
+        tree_tested = ""
+        if _verify_cache_key:
+            from tokensafe.verify_cache import tree_stamp
+            tree_tested = tree_stamp(real_base)
         try:
             # Own process group, polled against the tools/call context: a cancelled
             # or timed-out call stops the whole test-runner tree within ~2 s instead
@@ -2562,10 +2774,10 @@ def _execute_batch_edits_impl(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                timeout=max(1, min(verify_timeout_sec, 120)),
+                timeout=verify_budget,
             )
             if proc.status == "timeout":
-                raise subprocess.TimeoutExpired(verified_argv, verify_timeout_sec, output=proc.stdout)
+                raise subprocess.TimeoutExpired(verified_argv, verify_budget, output=proc.stdout)
             if proc.status == "cancelled":
                 raise _VerifyCancelled(proc.stdout or "")
             elapsed = time.time() - t0
@@ -2602,10 +2814,11 @@ def _execute_batch_edits_impl(
             try:
                 from tokensafe import verify_cache
 
-                verify_cache.note_command(real_base, verified_argv, elapsed, passed=(proc.returncode == 0))
+                verify_cache.note_command(verify_cwd, verified_argv, elapsed,
+                                          passed=(proc.returncode == 0 and bool(tree_tested)), stamp=tree_tested)
                 if proc.returncode == 0:
-                    verify_cache.store(_verify_cache_key, elapsed, real_base=real_base, argv=verified_argv)
-                _slow = verify_cache.slow_hint(real_base, verified_argv, elapsed)
+                    verify_cache.store(_verify_cache_key, elapsed)
+                _slow = verify_cache.slow_hint(verify_cwd, verified_argv, elapsed)
                 if _slow:
                     result['verify']['slow_seconds'] = _slow
                     _note = result['verify'].get('note') or ''
@@ -2646,7 +2859,8 @@ def _execute_batch_edits_impl(
                 "passed": False,
                 "exit_code": -1,
                 "duration_seconds": round(time.time() - t0, 2),
-                "error": f"Verification command timed out after {verify_timeout_sec}s"
+                "timed_out": True,
+                "error": f"Verification command timed out after {verify_budget:.0f}s"
             }
             if _partial:
                 result["verify"]["output"] = _partial[-1500:]
@@ -2703,6 +2917,18 @@ def _execute_batch_edits_impl(
     # failed edit).
     result["edits_applied"] = bool(result.get("applied_files")) and not result.get("rolled_back") and not dry_run
     return result
+
+
+# Kept back from the call's deadline so the verdict still reaches the client:
+# stopping the test runner's process group (up to 4 s) and writing the report.
+_VERIFY_REPLY_RESERVE_SEC = 6.0
+
+
+def _verify_budget(declared: float) -> float:
+    """Seconds the verify command may run: what was asked for, and what the call has left."""
+    budget = float(max(1, min(declared, 120)))
+    left = remaining()
+    return budget if left is None else min(budget, left - _VERIFY_REPLY_RESERVE_SEC)
 
 
 def _verify_runner_missing(argv: Optional[List[str]], returncode: int, output: str) -> str:

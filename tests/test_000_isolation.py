@@ -48,6 +48,58 @@ class TestSuiteIsolation(unittest.TestCase):
         self.assertFalse(os.path.exists(root))
 
 
+class BareRunTest(unittest.TestCase):
+    """Runs that never import tests/__init__.py must not see the real home.
+
+    `unittest discover -s tests -p "test_*inject*"` skipped the isolation and
+    re-pointed the developer's live ~/.tokensafe/current at a git worktree."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _leaks(self, argv, cwd=None):
+        import subprocess
+        import sys
+        import tempfile
+        home = tempfile.mkdtemp()
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("TOKENSAFE") and k != "TMPDIR"}
+        env["HOME"] = home
+        env["PYTHONPATH"] = self.ROOT
+        proc = subprocess.run([sys.executable, *argv], cwd=cwd or self.ROOT, env=env,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1500:])
+        return os.listdir(home)
+
+    def test_every_way_to_start_one_module_is_isolated(self):
+        tests = os.path.join(self.ROOT, "tests")
+        for argv, cwd in (
+            (["-m", "unittest", "discover", "-s", "tests", "-p", "test_paths.py"], None),
+            (["tests/test_paths.py"], None),
+            (["-m", "unittest", "test_paths"], tests),
+            (["-m", "unittest", "tests.test_paths"], None),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._leaks(argv, cwd), [])
+
+    def test_every_module_imports_tokensafe_or_the_isolation(self):
+        import ast
+        import glob
+        missing = []
+        for path in glob.glob(os.path.join(self.ROOT, "tests", "test_*.py")):
+            with open(path, encoding="utf-8") as handle:
+                body = ast.parse(handle.read()).body
+            roots = set()
+            for node in body:
+                for inner in [node] + (node.body if isinstance(node, ast.Try) else []):
+                    if isinstance(inner, ast.Import):
+                        roots |= {alias.name.split(".")[0] for alias in inner.names}
+                    elif isinstance(inner, ast.ImportFrom):
+                        roots.add((inner.module or "").split(".")[0])
+            if not roots & {"tokensafe", "tests"}:
+                missing.append(os.path.basename(path))
+        self.assertEqual(missing, [], "add the `_isolation` import header (see tests/test_hook_exit.py)")
+
+
 # A dead run's directory goes at the next start, not six hours later.
 class SweepTest(unittest.TestCase):
     def _run_dir(self, base, name, pid=None, age_seconds=0):

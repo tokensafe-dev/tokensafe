@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from tokensafe.backend_release import BACKEND_NPM_VERSION
 from tokensafe.error_telemetry import record_swallowed as _ts_record_swallowed
-from tokensafe.inject.common import (_MARK_BEGIN, _MARK_END, _app_root, _backup_path, _delete_manifest, _read_manifest, _sha256_file, _write_manifest)
+from tokensafe.inject.common import (_MARK_BEGIN, _MARK_END, _app_root, _backup_path, _delete_manifest, _read_manifest, _sha256_file, _write_manifest, _write_source)
 
 
 def _find_node_entrypoint(workspace: str) -> Optional[str]:
@@ -225,8 +225,7 @@ def apply_node_patch(workspace: str, dry_run: bool = False, root: str = ".") -> 
     backup_path = _backup_path(workspace, path)
     os.makedirs(os.path.dirname(backup_path), exist_ok=True)
     shutil.copy2(path, backup_path)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(patched)
+    _write_source(path, patched)
     _write_manifest(workspace, "node", {
         "kind": "node",
         "app": root,
@@ -363,8 +362,7 @@ def apply_elysia_patch(workspace: str, dry_run: bool = False, root: str = ".") -
     backup_path = _backup_path(workspace, path)
     os.makedirs(os.path.dirname(backup_path), exist_ok=True)
     shutil.copy2(path, backup_path)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(patched)
+    _write_source(path, patched)
     _write_manifest(workspace, "elysia", {
         "kind": "elysia",
         "app": root,

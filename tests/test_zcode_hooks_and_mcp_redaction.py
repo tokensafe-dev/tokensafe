@@ -7,6 +7,11 @@
 3. _redact_result_secrets strips recognized secrets from MCP tool results.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import json
 import os
 import shutil

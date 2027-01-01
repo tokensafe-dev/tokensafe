@@ -1,5 +1,10 @@
 """A literal (text-mode) query written in regex syntax must not answer a silent
 '0 matches': it is retried once as regex and labelled, or the zero is explained."""
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import os
 import shutil
 import tempfile

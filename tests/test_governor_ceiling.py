@@ -6,6 +6,11 @@ budget HUD reports both figures: `used_pct` stays the truthful share of the
 window, `budget_pct` is the share of the budget that actually triggers folding.
 """
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import os
 import shutil
 import tempfile
@@ -33,19 +38,20 @@ class TestFoldPolicy(unittest.TestCase):
     def test_effective_limit_is_band_of_window_capped_by_ceiling(self):
         from tokensafe.governor import ContextBudget
         self.assertEqual(ContextBudget.effective_limit("gemini-3.8-flash"), 200_000)
-        self.assertEqual(ContextBudget.effective_limit("claude-opus-4.6"), 140_000)
-        self.assertEqual(ContextBudget.effective_limit("gpt-5"), 89_600)
+        self.assertEqual(ContextBudget.effective_limit("claude-opus-4.6"), 200_000)
+        self.assertEqual(ContextBudget.effective_limit("gpt-4o"), 89_600)
+        self.assertEqual(ContextBudget.effective_limit("gpt-5.5"), 180_880)
         self.assertEqual(ContextBudget.effective_limit(""), 140_000)
 
     def test_band_and_ceiling_are_overridable(self):
         from tokensafe.governor import ContextBudget
         with patch.dict(os.environ, {"TOKENSAFE_FOLD_BAND": "0.50"}):
-            self.assertEqual(ContextBudget.effective_limit("claude-opus-4.6"), 100_000)
+            self.assertEqual(ContextBudget.effective_limit("claude-haiku-4.5"), 100_000)
         with patch.dict(os.environ, {"TOKENSAFE_CONTEXT_CEILING": "100000"}):
             self.assertEqual(ContextBudget.effective_limit("gemini-3.8-flash"), 100_000)
         # Nonsense values fall back to the defaults instead of crashing.
         with patch.dict(os.environ, {"TOKENSAFE_FOLD_BAND": "nonsense", "TOKENSAFE_CONTEXT_CEILING": "-1"}):
-            self.assertEqual(ContextBudget.effective_limit("claude-opus-4.6"), 140_000)
+            self.assertEqual(ContextBudget.effective_limit("claude-opus-4.6"), 200_000)
 
     def test_the_warning_band_follows_the_fold_budget_not_the_window(self):
         from tokensafe.governor import ContextBudget

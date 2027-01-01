@@ -66,8 +66,8 @@ def handle(event: str, payload: dict) -> dict:
         # Rules dedup: the installed ~/.kimi-code/AGENTS.md already carries the
         # protocol; only the dynamic state is sent.
         try:
-            from tokensafe.rule_marker import rule_block_current
-            _rules_installed = rule_block_current(AGENT)
+            from tokensafe.rule_marker import rule_block_major_current
+            _rules_installed = rule_block_major_current(AGENT)
         except Exception:
             _rules_installed = False
         if not _rules_installed:
@@ -161,6 +161,12 @@ def handle(event: str, payload: dict) -> dict:
     if event == "UserPromptSubmit":
         prompt = str(payload.get("prompt") or "")
         parts = []
+        try:
+            from tokensafe.loop_detector import LoopDetector
+            LoopDetector.reset_session(session_id)
+            LoopDetector.reset_session(f"conv:{session_id}")  # the MCP server's count
+        except Exception:
+            pass
         quota = {"is_quota_exceeded": False, "warning": None}
         tracker = None
         try:

@@ -22,6 +22,7 @@ from tokensafe.metrics import MetricsTracker
 class ContextGovernor:
     """Monitors and enforces context ceilings with cache-safe Append-Only Epochs."""
 
+    COLD_ROLLOVER_RATIO = 0.75  # share of the epoch limit at which a cold cache drops turns
     EPOCH_WINDOW_RATIO = 0.80  # legacy percentage; the fold policy lives in ContextBudget.effective_limit
     DEFAULT_MAX_TURN_TOKENS = int(os.environ.get("TOKENSAFE_MAX_TURN_TOKENS", "16000"))
     DEFAULT_TARGET_TURN_TOKENS = int(os.environ.get("TOKENSAFE_TARGET_TURN_TOKENS", "10000"))
@@ -38,7 +39,7 @@ class ContextGovernor:
         """Epoch ceiling: the fold band of the model window, capped by the cost ceiling.
 
         When `gear` (0..3 from Quota Autopilot) is supplied, applies the adaptive
-        gear ceiling (80k / 45k / 24k / 16k), still respecting any lower explicit
+        gear ceiling (200k / 45k / 24k / 16k), still respecting any lower explicit
         TOKENSAFE_CONTEXT_CEILING override.
         """
         return ContextBudget.effective_limit(model, window_tokens, gear=gear)
@@ -56,11 +57,16 @@ class ContextGovernor:
 
         Collapses historical middle turns into a compact State Ledger + trailing
         `keep_recent` messages when the upstream prefix TTL has already expired.
+
+        Only for a conversation close to the epoch limit: a pause of five minutes
+        is how long a person takes to read an answer, and below that size the
+        recoverable folds of tool results and thinking are enough.
         """
         if not messages or len(messages) <= keep_recent + 2:
             return messages, {"applied": False, "saved_tokens": 0, "initial_tokens": 0, "current_tokens": 0}
         initial_tokens = cls._calculate_total_tokens(messages)
-        if initial_tokens < 20_000:
+        max_budget = cls.resolve_epoch_limit(model=model, gear=gear)
+        if initial_tokens < max(20_000, int(max_budget * cls.COLD_ROLLOVER_RATIO)):
             return messages, {
                 "applied": False,
                 "saved_tokens": 0,
@@ -78,7 +84,6 @@ class ContextGovernor:
                 "initial_tokens": initial_tokens,
                 "current_tokens": initial_tokens,
             }
-        max_budget = cls.resolve_epoch_limit(model=model, gear=gear)
         consolidated = cls._consolidate_middle_turns(
             [dict(m) for m in messages],
             label="Cold-Cache Epoch Ledger",
@@ -170,7 +175,9 @@ class ContextGovernor:
                     return match.group(0)
                 skel = Skeletonizer.skeletonize_code(code_text, ext)
                 if count_tokens(skel) < count_tokens(code_text) - 50:
-                    return f"```{lang}\n// [Context Governor: AST-folded {len(lines)} lines]\n{skel}\n```"
+                    from tokensafe.stash import stash_block
+                    _ref, marker = stash_block(code_text, source="governor:code")
+                    return f"```{lang}\n// [Context Governor: AST-folded {len(lines)} lines]\n// {marker}\n{skel}\n```"
                 return match.group(0)
             return cls.CODE_BLOCK_REGEX.sub(fold_match, text)
 
@@ -230,9 +237,9 @@ class ContextGovernor:
         for text in texts:
             clean = text
             try:
-                from tokensafe.injection_frame import extract_user_text
+                from tokensafe.history_compactor import typed_words
 
-                clean = extract_user_text(text)
+                clean = typed_words(text)
             except Exception:
                 clean = text
             if clean.strip():
@@ -244,7 +251,19 @@ class ContextGovernor:
         stripped = (clean_text or "").strip()
         if not stripped:
             return True
-        return any(stripped.startswith(prefix) for prefix in cls._HARNESS_USER_PREFIXES)
+        from tokensafe.history_compactor import _INJECTED_PROMPT_EXACT
+
+        return (
+            stripped.startswith(cls._HARNESS_USER_PREFIXES)
+            or stripped.lower() in _INJECTED_PROMPT_EXACT
+            or cls._is_from_other_sender(stripped)
+        )
+
+    @staticmethod
+    def _is_from_other_sender(clean_text: str) -> bool:
+        from tokensafe.history_compactor import OTHER_SENDER_PREFIXES
+
+        return (clean_text or "").strip().lower().startswith(OTHER_SENDER_PREFIXES)
 
     @classmethod
     def _is_real_user_message(cls, msg: Dict[str, Any]) -> bool:
@@ -266,6 +285,8 @@ class ContextGovernor:
             return collapsed
         return collapsed[: max_chars - 1].rstrip() + "…"
 
+    LEDGER_PROMPT_CHARS = 24_000  # user words and closing replies kept in an epoch ledger
+    LEDGER_REPLY_CHARS = 600
     ACTIVE_REQUEST_MAX_CHARS = int(os.environ.get("TOKENSAFE_ACTIVE_REQUEST_MAX_CHARS", "32000"))
     _PATH_ARG_KEYS = ("path", "file_path", "filepath", "file")
     _PATH_LIST_KEYS = ("files", "paths", "targets")
@@ -480,20 +501,36 @@ class ContextGovernor:
         middle_turns: List[Dict[str, Any]],
         label: str,
         has_recent_user: bool = False,
+        max_budget: Optional[int] = None,
     ) -> str:
         """Deterministic ledger for folded turns: same turns in, same bytes out."""
         intents: List[str] = []
+        prompts: List[Tuple[Any, str]] = []
         last_real_user_content: Any = None
+        replies: Dict[int, str] = {}  # the last thing the assistant said per prompt
+        other_senders: List[str] = []
         tool_counts: Dict[str, int] = {}
         tool_results = 0
         tool_errors = 0
         for m in middle_turns:
             role = m.get("role")
-            if role == "user" and not cls._starts_with_tool_result(m):
+            if role == "user":
+                # A mid-turn message travels beside the tool results it arrived with.
                 goal = cls._format_user_goal(m.get("content", ""))
                 if goal:
-                    intents.append(f"- {goal}")
+                    prompts.append((m.get("content", ""), goal))
                     last_real_user_content = m.get("content", "")
+                else:
+                    note = cls._extract_clean_user_text(m.get("content", ""))
+                    if cls._is_from_other_sender(note):
+                        note = " ".join(note.split())
+                        if len(note) > cls.LEDGER_REPLY_CHARS:
+                            note = note[: cls.LEDGER_REPLY_CHARS].rstrip() + "… [shortened]"
+                        other_senders.append(f"- {note}")
+            elif role == "assistant" and prompts:
+                reply = cls._extract_clean_user_text(m.get("content") or "")
+                if reply:
+                    replies[len(prompts) - 1] = reply
             for tc in m.get("tool_calls") or []:
                 if isinstance(tc, dict):
                     name = str((tc.get("function") or {}).get("name") or "tool")
@@ -502,17 +539,44 @@ class ContextGovernor:
                 tool_results += 1
                 if m.get("_tokensafe_is_error"):
                     tool_errors += 1
+        # The user's words are kept as written, newest first, while the budget
+        # lasts; what does not fit is shortened and says so.
+        room = cls.LEDGER_PROMPT_CHARS
+        if max_budget:
+            room = min(room, max_budget // 2)  # about an eighth of a small window
+        active = len(prompts) - 1 if not has_recent_user else -1
+        kept: List[Tuple[int, str]] = []
+        for index in range(len(prompts) - 1, -1, -1):
+            content, goal = prompts[index]
+            words = goal if index == active else cls._extract_clean_user_text(content)
+            if len(words) > room:
+                words = f"{goal} [shortened, {len(words)} chars]" if words != goal else goal
+            if len(words) > room:
+                break
+            room -= len(words)
+            kept.append((index, words))
+        # What is left of the budget goes to how each of those turns ended.
+        for index, words in kept:
+            reply = " ".join(replies.get(index, "").split())
+            if len(reply) > cls.LEDGER_REPLY_CHARS:
+                reply = reply[: cls.LEDGER_REPLY_CHARS].rstrip() + "… [shortened]"
+            if reply and len(reply) <= room:
+                room -= len(reply)
+                words += f"\n  assistant: {reply}"
+            intents.append(f"- {words}")
+        if len(kept) < len(prompts):
+            intents.append(f"- (... {len(prompts) - len(kept)} earlier user turns omitted)")
+        intents.reverse()
         lines = [f"[{label}: Consolidated {len(middle_turns)} turns]", "Historical turn goals:"]
-        if len(intents) > 8:
-            lines.append(f"- (... {len(intents) - 8} earlier user turns omitted)")
-            lines.extend(intents[-8:])
-        else:
-            lines.extend(intents or ["- (none recorded)"])
+        lines.extend(intents or ["- (none recorded)"])
         if not has_recent_user and last_real_user_content is not None:
             active_req = cls._format_active_user_request(last_real_user_content)
             if active_req:
                 lines.append("Active user request (verbatim):")
                 lines.append(active_req)
+        if other_senders:
+            lines.append("Latest messages from other agents and the harness (not the user):")
+            lines.extend(other_senders[-3:])
         if tool_counts:
             used = ", ".join(f"{n}×{c}" for n, c in sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12])
             lines.append(f"Tools used: {used}")
@@ -541,6 +605,25 @@ class ContextGovernor:
             lines.append("Known-good command: " + str(recall_ctx["run"]))
         lines.append("...")
         return "\n".join(lines)
+
+    @classmethod
+    def _archive_turns(cls, turns: List[Dict[str, Any]]) -> str:
+        """Stores the folded turns as readable text and returns the line that names them."""
+        from tokensafe.stash import stash_block
+
+        parts: List[str] = []
+        for m in turns:
+            content = m.get("content")
+            text = content if isinstance(content, str) else "\n".join(
+                str(b.get("text") or b.get("content") or f"[{b.get('type')}]")
+                for b in content or [] if isinstance(b, dict)
+            )
+            parts.append(f"## {m.get('role')}\n{text}")
+            for tc in m.get("tool_calls") or []:
+                fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
+                parts.append(f"-> {fn.get('name')} {fn.get('arguments')}")
+        _ref, marker = stash_block("\n".join(parts), source="epoch")
+        return f"\nFolded turns in full: {marker}" if marker else ""
 
     @classmethod
     def _rollover_cut(
@@ -596,7 +679,8 @@ class ContextGovernor:
         summary_note = (
             summary_override
             if summary_override is not None
-            else cls._epoch_summary(middle_turns, label, has_recent_user=has_recent_user)
+            else cls._epoch_summary(middle_turns, label, has_recent_user=has_recent_user, max_budget=max_budget)
+            + cls._archive_turns(middle_turns)
         )
         consolidated = []
         if sys_msg:
@@ -751,6 +835,16 @@ class ContextGovernor:
         return reused[0] if reused is not None else None
 
     @classmethod
+    def active_epoch_size(cls, session_id: str, messages: List[Dict[str, Any]]) -> int:
+        """How many messages the conversation had when its active epoch began, 0 without one."""
+        if not messages:
+            return 0
+        conv_key = cls._conversation_key(session_id, messages)
+        if cls._reuse_epoch(conv_key, messages) is None:
+            return 0
+        return int(cls._EPOCHS[conv_key].get("size") or 0)
+
+    @classmethod
     def _store_epoch(
         cls,
         key: str,
@@ -763,6 +857,8 @@ class ContextGovernor:
             "cut": cut,
             "prefix": cls._prefix_digest(messages, cut),
             "summary": summary,
+            # The messages there were: their thinking belongs to the unfolded history.
+            "size": len(messages),
         }
         while len(cls._EPOCHS) > cls._EPOCHS_MAX:
             cls._EPOCHS.pop(next(iter(cls._EPOCHS)), None)
@@ -797,7 +893,11 @@ class ContextGovernor:
             target_budget = target_tokens if target_tokens is not None else int(max_budget * 0.65)
 
         initial_tokens = cls._calculate_total_tokens(messages)
-        if initial_tokens <= max_budget:
+        # An epoch already sent stays in force below the limit too: dropping it
+        # would change the cached history back and bill all of it again.
+        conv_key = cls._conversation_key(session_id, messages) if is_append_only and messages else ""
+        reused = cls._reuse_epoch(conv_key, messages) if conv_key else None
+        if initial_tokens <= max_budget and reused is None:
             return messages, {
                 "throttled": False,
                 "epoch_rollover": False,
@@ -817,7 +917,8 @@ class ContextGovernor:
             # Tail-only fold: never mutate messages[0..N-2] so prefix KV-cache holds
             # A user message is exempt: the code in it is what the user asks about.
             if (
-                governed_messages
+                current_tokens > max_budget
+                and governed_messages
                 and governed_messages[-1].get("role") != "user"
                 and cls._fold_code_blocks_in_message(governed_messages[-1])
             ):
@@ -829,9 +930,7 @@ class ContextGovernor:
             # unchanged, so the ledger and everything before the cut stay
             # byte-identical across turns (prompt cache holds). A new cut is taken
             # only when the reused epoch is itself over the limit again.
-            if current_tokens > max_budget and len(governed_messages) > 6:
-                conv_key = cls._conversation_key(session_id, governed_messages)
-                reused = cls._reuse_epoch(conv_key, governed_messages)
+            if reused is not None or (current_tokens > max_budget and len(governed_messages) > 6):
                 cut: Optional[int] = reused[0] if reused is not None else None
                 cached_summary: Optional[str] = reused[1] if reused is not None else None
                 if cut is not None:
@@ -903,7 +1002,8 @@ class ContextGovernor:
                 current_tokens = cls._calculate_total_tokens(governed_messages)
 
         saved = max(0, initial_tokens - current_tokens)
-        if saved > 0:
+        # A reused epoch is the same saving again; it was recorded when it was made.
+        if saved > 0 and "epoch_reuse" not in actions_taken:
             try:
                 tracker = MetricsTracker()
                 tracker.record_event(
@@ -945,21 +1045,39 @@ class ContextBudget:
 
     # Conservative defaults by model family substring (tokens)
     WINDOW_DEFAULTS = [
+        ("[1m]", 1_000_000),
         ("gemini", 1_000_000),
+        # Published windows; most of these also served prompts over 200k in local transcripts.
+        ("claude-opus-4-6", 1_000_000),
+        ("claude-opus-4-7", 1_000_000),
+        ("claude-opus-4-8", 1_000_000),
+        ("claude-opus-5", 1_000_000),
+        ("claude-sonnet-4-6", 1_000_000),
+        ("claude-sonnet-5", 1_000_000),
+        ("claude-haiku-5", 1_000_000),
+        ("claude-fable-5", 1_000_000),
+        ("claude-mythos-5", 1_000_000),
+        ("claude-haiku-4", 200_000),
+        ("claude-opus-4", 200_000),
+        ("claude-sonnet-4", 200_000),
+        ("claude-3", 200_000),
         ("claude", 200_000),
+        ("gpt-5", 258_400),  # what Codex reports as model_context_window
         ("gpt", 128_000),
         ("codex", 128_000),
         ("o1", 200_000),
         ("o3", 200_000),
     ]
     DEFAULT_WINDOW = 200_000
+    # Families too wide to name one window: good enough to plan with, not to warn on.
+    GUESSED_FAMILIES = frozenset({"claude", "gpt", "codex"})
 
     # Fold policy: a percentage of the model window, capped by an absolute
     # ceiling. Percent-only is wrong for 1M-token models (80% = 800k), and the
     # ceiling keeps the HUD honest even when a caller passes window_tokens.
     DEFAULT_FOLD_BAND = 0.70
     DEFAULT_CEILING = 200_000
-    GEAR_CEILINGS = {0: 80_000, 1: 45_000, 2: 24_000, 3: 16_000}
+    GEAR_CEILINGS = {0: 200_000, 1: 45_000, 2: 24_000, 3: 16_000}
 
     @classmethod
     def fold_band(cls) -> float:
@@ -990,7 +1108,7 @@ class ContextBudget:
         window = cls.resolve_window(model, window_tokens)
         ceiling = cls.context_ceiling()
         if gear is not None:
-            g_cap = cls.GEAR_CEILINGS.get(max(0, min(3, int(gear))), 80_000)
+            g_cap = cls.GEAR_CEILINGS[max(0, min(3, int(gear)))]
             ceiling = min(ceiling, g_cap)
         return max(1, int(min(window * cls.fold_band(), ceiling)))
     @classmethod
@@ -1001,11 +1119,22 @@ class ContextBudget:
         env = os.environ.get("TOKENSAFE_CONTEXT_WINDOW", "")
         if env.strip().isdigit() and int(env) > 0:
             return int(env)
-        model_l = (model or "").lower()
+        model_l = (model or "").lower().replace(".", "-")
         for family, window in cls.WINDOW_DEFAULTS:
             if family in model_l:
                 return window
         return cls.DEFAULT_WINDOW
+
+    @classmethod
+    def window_is_guess(cls, model: str = "", window_tokens: Optional[int] = None) -> bool:
+        """True when neither the caller, the user nor the model name settles the window."""
+        if window_tokens and int(window_tokens) > 0:
+            return False
+        if any((os.environ.get(name) or "").strip() for name in ("TOKENSAFE_CONTEXT_WINDOW", "TOKENSAFE_CONTEXT_CEILING")):
+            return False
+        model_l = (model or "").lower().replace(".", "-")
+        family = next((name for name, _window in cls.WINDOW_DEFAULTS if name in model_l), "")
+        return not family or family in cls.GUESSED_FAMILIES
 
     # Category mapping for the HUD breakdown (event_type -> bucket)
     CATEGORY_MAP = {
@@ -1181,6 +1310,17 @@ class ContextBudget:
                 measured_source = "turn_inputs"
 
         estimate_used = sum(breakdown.values())
+        largest = int(measured or 0)
+        if measured is not None:
+            try:
+                row = tracker.get_usage_session(session_id or conversation_id or "") or {}
+                largest = max(largest, int(row.get("peak_context_tokens") or 0))
+            except Exception as _ts_exc:
+                _ts_record_swallowed('governor', _ts_exc)
+        if largest > window:
+            # A prompt the provider accepted proves the window is larger.
+            window = max(largest, 1_000_000)
+            window_tokens = window
         effective_limit = cls.effective_limit(model, window_tokens)
         if measured is not None:
             used: Optional[int] = measured
@@ -1191,6 +1331,11 @@ class ContextBudget:
             measurement = "measured"
             used_source = measured_source
             threshold, recommendation = _band(budget_pct or 0.0)
+            if threshold in ("critical", "warning") and cls.window_is_guess(model, window_tokens):
+                threshold = "notice"
+                recommendation = (
+                    f"The last prompt was {measured} tokens; this model's window is not known, so no "
+                    "compaction is advised. Set TOKENSAFE_CONTEXT_WINDOW to get warnings for it.")
             caveat = (
                 "Measured: prompt tokens of the last request, read from the agent "
                 "transcript usage block."

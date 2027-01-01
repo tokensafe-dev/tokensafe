@@ -8,7 +8,7 @@ import subprocess
 from typing import Any, Dict, Optional, Tuple
 
 from tokensafe.backend_release import BACKEND_DOTNET_VERSION
-from tokensafe.inject.common import (_app_root, _backup_path, _delete_manifest, _read_manifest, _sha256_file, _write_manifest)
+from tokensafe.inject.common import (_app_root, _backup_path, _delete_manifest, _read_manifest, _sha256_file, _write_manifest, _write_source)
 
 _DOTNET_MARK_BEGIN = "// tokensafe:oumv:begin"
 
@@ -217,8 +217,7 @@ def apply_dotnet_patch(workspace: str, dry_run: bool = False, root: str = ".") -
         shutil.copy2(project, project_backup)
         project_before = _sha256_file(project)
 
-    with open(entrypoint, "w", encoding="utf-8") as handle:
-        handle.write(patched)
+    _write_source(entrypoint, patched)
 
     dependency_note, mutated = _ensure_dotnet_dependency(project)
     if mutated and project_backup:
@@ -297,8 +296,7 @@ def revert_dotnet_patch(
             content = ""
         stripped, count = pattern.subn("", content)
         if count:
-            with open(project, "w", encoding="utf-8") as handle:
-                handle.write(stripped)
+            _write_source(project, stripped)
             project_status = "package_reference_removed"
     _delete_manifest(manifest)
     return {

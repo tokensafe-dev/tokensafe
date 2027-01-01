@@ -25,6 +25,20 @@ def _workspace_id(workspace: str) -> str:
     return hashlib.sha256(os.path.realpath(workspace).encode("utf-8")).hexdigest()[:16]
 
 
+def _write_source(path: str, text: str) -> None:
+    """Writes a patched file of the user's project atomically, keeping its CRLF endings.
+
+    The patch is computed on text read with universal newlines."""
+    from tokensafe.atomic_io import write_atomic
+    with open(path, "rb") as handle:
+        before = handle.read()
+    text = text.replace("\r\n", "\n")
+    crlf = before.count(b"\r\n")
+    if crlf and crlf * 2 > before.count(b"\n"):
+        text = text.replace("\n", "\r\n")
+    write_atomic(os.path.realpath(path), text)
+
+
 def _inject_dir(workspace: str) -> str:
     return os.path.join(_tokensafe_home(), _INJECT_DIRNAME, _workspace_id(workspace))
 

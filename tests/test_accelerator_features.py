@@ -638,7 +638,8 @@ class TestAcceleratorFeatures(unittest.TestCase):
             cwd=self.tmp_dir,
         )
         self.assertTrue(res["success"])
-        rendered = res["summary_md"].count("- `many.txt:")
+        # The path leads the first hit; the rest of the file's hits follow it.
+        rendered = res["summary_md"].count("- `many.txt:") + res["summary_md"].count("\n  - L")
         self.assertEqual(rendered, 30, res["summary_md"][:400])
 
     def test_workspace_snapshot(self):

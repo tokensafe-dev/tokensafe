@@ -2,6 +2,23 @@
 
 from __future__ import annotations
 
+
+def split_lines(text: str) -> list[str]:
+    """Physical lines of ``text`` as every reader numbers them: one per ``\\n``.
+
+    ``str.splitlines()`` also breaks on form feeds, NEL and U+2028, so a list
+    built with it drifts from ``ast``/tree-sitter rows, ``open()`` iteration,
+    ripgrep and the editor after the first such character, and slices taken
+    from it return the wrong lines.
+    """
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in lines] if "\r" in text else lines
+
+
 DEFAULT_IGNORED_DIRS = frozenset({
     ".git", ".hg", ".svn", "node_modules", "vendor", ".venv", "venv", "__pycache__", "dist", "build",
     ".next", ".turbo", ".idea", ".vscode", "coverage", ".pytest_cache",
@@ -32,8 +49,9 @@ DEFAULT_FIXTURE_DIRS = frozenset({
 })
 
 # v8: JS/TS dynamic imports & import.meta.glob; v9: Python submodule imports & decorator ranges;
-# v10: content_hash + scip_doc_hash on file_stats, provenance on edges.
-CACHE_SCHEMA_VERSION = 11
+# v10: content_hash + scip_doc_hash on file_stats, provenance on edges;
+# v12: lines counted on "\n" only (form feed, U+2028), BOM files parse.
+CACHE_SCHEMA_VERSION = 12
 
 
 def load_graph_excludes(root: str):

@@ -23,12 +23,12 @@ _SIDECARS = {
     "spring": (
         "java/src/dev/tokensafe/oumv/OumvSpring.java",
         "OumvSpring.java",
-        "8b1a65025cdcb91b55e4e3e8691f96b060d372b2254fe431c63f633e0113ec8b",
+        "1a511ed47756b6afa3770ab52536f4e14c315e715c9bb8a4297e6752e22fbc8c",
     ),
     "php": (
         "php/bin/oumv-php",
         "oumv-php",
-        "dd4484bdccd16bbb5ef61940832810d3a1dea35407b981a6a4ccda79241a0f69",
+        "450c3592010ac28f893f794e9c9953456833fb6777acaf946afa2f523c0a7020",
     ),
 }
 
@@ -47,7 +47,7 @@ _MIDDLEWARE = {
     "php": (
         "php/laravel/OumvSandbox.php",
         "OumvSandbox.php",
-        "6b09d512e40ad1211b5888be18dfd1da947878046bfa6cfa7d483e560ee49211",
+        "49f53bee828f0389ef4c60084fbf89044279f1689bf8d6a472d59fd08617aa87",
     ),
 }
 

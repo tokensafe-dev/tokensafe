@@ -11,6 +11,9 @@ tool subset) and routes eligible mechanical turns to:
 - Tier 1 (3-10% cost): ultra-cheap API model with independent micro-context
 
 Never touches `frozen_from` of the primary frontier model. Fail-open everywhere.
+In normal operation (gear 0) it is off unless `TOKENSAFE_MICRO_OFFLOAD=1` is set: the
+worker sees the last few messages and a handful of tools, so the turn after a
+file read could no longer edit that file.
 Kill switches: `TOKENSAFE_MICRO_OFFLOAD=0`, `TOKENSAFE_LOCAL_SLM=0`.
 """
 from __future__ import annotations
@@ -236,6 +239,8 @@ def classify_offload_eligibility(
         return {"eligible": False, "reason": "disabled"}
 
     eff_gear = max(0, min(3, int(gear or 0)))
+    if eff_gear == 0 and not os.environ.get("TOKENSAFE_MICRO_OFFLOAD", "").strip():
+        return {"eligible": False, "reason": "primary_required"}
     last_msg = messages[-1] if isinstance(messages[-1], dict) else {}
     last_role = str(last_msg.get("role") or "")
     user_txt = _last_user_text(messages)

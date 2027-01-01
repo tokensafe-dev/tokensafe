@@ -145,6 +145,9 @@ def main(argv=None) -> int:
     if not args:
         return 2
     warm_now(args[0])
+    from tokensafe.state_retention import prune_state_daily
+
+    prune_state_daily()
     return 0
 
 

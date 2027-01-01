@@ -256,6 +256,8 @@ class PromptCacheNormalizer:
         tools: Optional[List[Dict[str, Any]]] = None,
         frozen_from: Optional[int] = None,
         cache_ttl: str = "5m",
+        history_ttl: str = "5m",
+        rewrite: bool = True,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Normalizes message list and optional tool schemas:
@@ -263,11 +265,19 @@ class PromptCacheNormalizer:
         2. Strips volatile timestamps, counters, and ephemeral request IDs
            (plus host metadata outside code fences in historical turns)
         3. For Anthropic/generic: injects multi-breakpoint 'cache_control'
-           (tools[-1], last static system message, optional frozen_from anchor,
-           and rolling penultimate turn messages[-2]); supports optional ttl='1h'
+           (tools[-1], last static system message, the newest message, and the
+           end of the previous request or the penultimate message); supports
+           optional ttl='1h', for the history only with history_ttl='1h'
         4. For OpenAI: emits deterministic prompt_cache_key without mutating message shape
+
+        With rewrite=False only breakpoints are set; no text or tool order changes.
         """
-        norm_tools = cls.normalize_tools(tools, provider=provider, inject_cache_control=False) if tools is not None else None
+        if rewrite:
+            norm_tools = cls.normalize_tools(tools, provider=provider, inject_cache_control=False) if tools is not None else None
+            clean_static, clean_history = cls.strip_volatile_elements, cls._strip_history_volatile
+        else:
+            norm_tools = [dict(t) if isinstance(t, dict) else t for t in tools] if tools is not None else None
+            clean_static, clean_history = (lambda text: text), (lambda text, _role: text)
         if not messages:
             return messages, {
                 "prefix_tokens": 0,
@@ -292,7 +302,7 @@ class PromptCacheNormalizer:
 
             if role in ("system", "developer") and not seen_non_static:
                 if isinstance(content, str):
-                    cleaned_content = cls.strip_volatile_elements(content)
+                    cleaned_content = clean_static(content)
                     msg_copy["content"] = cleaned_content
                     static_prefix_parts.append(cleaned_content)
                     last_static_idx = idx
@@ -301,7 +311,7 @@ class PromptCacheNormalizer:
                     for blk in content:
                         if isinstance(blk, dict) and isinstance(blk.get("text"), str):
                             blk_copy = dict(blk)
-                            blk_copy["text"] = cls.strip_volatile_elements(blk_copy["text"])
+                            blk_copy["text"] = clean_static(blk_copy["text"])
                             cleaned_blocks.append(blk_copy)
                             static_prefix_parts.append(blk_copy["text"])
                         else:
@@ -310,15 +320,19 @@ class PromptCacheNormalizer:
                     last_static_idx = idx
             else:
                 seen_non_static = True
-                if idx < last_idx and role in ("user", "system", "assistant"):
+                # Anthropic ties later thinking to these bytes, so what was the newest
+                # message has to stay as it was sent.
+                if idx < last_idx and role in ("user", "system", "assistant") and not (
+                    provider == "anthropic" and role == "user"
+                ):
                     if isinstance(content, str):
-                        msg_copy["content"] = cls._strip_history_volatile(content, role)
+                        msg_copy["content"] = clean_history(content, role)
                     elif isinstance(content, list):
                         cleaned_blocks = []
                         for blk in content:
                             if isinstance(blk, dict) and isinstance(blk.get("text"), str):
                                 blk_copy = dict(blk)
-                                blk_copy["text"] = cls._strip_history_volatile(blk_copy["text"], role)
+                                blk_copy["text"] = clean_history(blk_copy["text"], role)
                                 cleaned_blocks.append(blk_copy)
                             else:
                                 cleaned_blocks.append(blk)
@@ -351,27 +365,25 @@ class PromptCacheNormalizer:
                 if _inject_cache_control_on_msg(normalized[last_static_idx], ttl=bp2_ttl):
                     breakpoints_injected += 1
 
-            # Breakpoint #3 (anchor): Epoch/frozen_from boundary for long histories
-            if (
-                provider == "anthropic"
-                and frozen_from is not None
-                and len(normalized) >= 5
-                and (existing_cc + breakpoints_injected) < 4
-            ):
-                anchor_idx = int(frozen_from) - 1
-                if (last_static_idx + 1) < anchor_idx < len(normalized) - 2:
-                    if _inject_cache_control_on_msg(normalized[anchor_idx]):
-                        breakpoints_injected += 1
-
-            # Breakpoint #4: Rolling history checkpoint (penultimate turn before new user input)
-            if provider == "anthropic" and len(normalized) >= 3 and (existing_cc + breakpoints_injected) < 4:
-                penultimate_idx = len(normalized) - 2
-                if penultimate_idx > last_static_idx:
-                    upto_tokens = prefix_tokens + sum(
-                        count_tokens(_message_text(m))
-                        for m in normalized[last_static_idx + 1 : penultimate_idx + 1]
-                    )
-                    if upto_tokens >= 1024 and _inject_cache_control_on_msg(normalized[penultimate_idx]):
+            # Breakpoints #3 and #4: the newest message, so that it is written to the
+            # cache now and not billed once plain and once more as a cache write on the
+            # next turn, and the end of the previous request, where that one was written:
+            # a turn can add more blocks than the 20 the API looks back over.
+            if provider == "anthropic" and len(normalized) >= 3:
+                roll_ttl = "1h" if (use_1h and history_ttl == "1h") else ""
+                last = len(normalized) - 1
+                previous_end = int(frozen_from) - 1 if frozen_from is not None else last - 1
+                if not last_static_idx < previous_end < last:
+                    previous_end = last - 1
+                upto_tokens = prefix_tokens + sum(
+                    count_tokens(_message_text(m)) for m in normalized[last_static_idx + 1 :]
+                )
+                for idx in (last, previous_end):
+                    if (
+                        idx > last_static_idx and upto_tokens >= 1024
+                        and (existing_cc + breakpoints_injected) < 4
+                        and _inject_cache_control_on_msg(normalized[idx], ttl=roll_ttl)
+                    ):
                         breakpoints_injected += 1
 
         if provider == "anthropic":

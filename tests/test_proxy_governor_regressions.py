@@ -198,8 +198,8 @@ class TestGovernorEpochs(unittest.TestCase):
         out, stats = self._govern(msgs)
         self.assertIn("epoch_rollover", stats["actions"])
         ledger = out[1]["content"]
-        # Keeps the LATEST 8 goals (not the oldest 8), skipping TodoWrite noise.
-        self.assertNotIn("user goal 0", ledger)
+        # Every goal that fits is kept, TodoWrite noise is skipped.
+        self.assertIn("user goal 0", ledger)
         self.assertIn("user goal 9", ledger)
         self.assertNotIn("TodoWrite", ledger)
         # Full multiline active user request survives verbatim inside the ledger.

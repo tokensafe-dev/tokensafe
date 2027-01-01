@@ -23,9 +23,11 @@ _SEARCH_TRANSPORT_RESERVE_S = 1.2
 
 from tokensafe import ssl_context as _ssl_context  # noqa: F401
 from tokensafe.agent_firewall import AgentFirewall
+from tokensafe.globmatch import split_path_glob
 from tokensafe.graph_engine import GraphEngine
 from tokensafe.license_manager import LicenseManager
 from tokensafe.paths import is_plugin_or_system_dir
+from tokensafe.repo_layout import split_lines
 from tokensafe.scoped_search import ScopedSearch
 from tokensafe.team_cache import TeamCache
 from tokensafe.tokenizer import count_tokens
@@ -340,11 +342,16 @@ def _oumv_paths_hint(root_dir: str, args: dict, candidate_paths: Any) -> str:
 
 
 def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    from tokensafe.mcp.context_tools import _forget_deliveries_after_host_compaction
+    _forget_deliveries_after_host_compaction()
     query_alias_regex = bool(args.get("regex")) and not (
         args.get("query") or args.get("q") or args.get("pattern") or args.get("text")
     )
     query = (args.get("query") or args.get("q") or args.get("pattern")
              or args.get("text") or args.get("regex") or "")
+    if isinstance(query, (int, float)) and not isinstance(query, bool):
+        query = str(query)
+    query = query.strip() if isinstance(query, str) else ""
     if not query:
         return fget("_input_error", _input_error)(
             "scoped_search",
@@ -380,6 +387,14 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
 
     # 1. Resolve base directory safely without scanning plugin or system roots
     single_file: Optional[str] = None
+    path_glob = ""
+    if raw_path and not args.get("glob") and not fget("os", os).path.exists(
+        fget("os", os).path.join(str(base_dir or ""), str(raw_path))
+    ):
+        # `path="src/**/*.ts"` names a directory and a file filter.
+        glob_split = split_path_glob(str(raw_path))
+        if glob_split:
+            raw_path, path_glob = glob_split
     if raw_path:
         if not fget("os", os).path.isabs(raw_path):
             # A FILE path used to join `cwd` only when the join was a
@@ -531,7 +546,7 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
     # `scope` values (an extension or a glob). They win over `scope`, which
     # the schema now limits to code|config|all; `ScopedSearch.search` takes
     # one filter, so the value is translated here.
-    explicit_glob = str(args.get("glob") or "").strip()
+    explicit_glob = str(args.get("glob") or path_glob or "").strip()
     explicit_type = str(args.get("file_type") or "").strip().lstrip(".")
     if explicit_glob:
         scope = explicit_glob
@@ -663,6 +678,15 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
             snippet_block = _inline_match_snippets(matches_list, target_path, max_bytes=1800)
             if snippet_block:
                 md_text += snippet_block
+    if not res.get("success", True) and str(res.get("error") or "").startswith("Invalid "):
+        return fget("_input_error", _input_error)(
+            "scoped_search",
+            str(res["error"]),
+            fix=(
+                "pass a valid glob such as '*.{ts,tsx}' or 'src/**/*.py'" if "glob" in str(res["error"])
+                else "correct the pattern, or pass use_regex=false to search the text literally"
+            ),
+        )
     if not res.get("success", True):
         return fget("_fallback_error", _fallback_error)("scoped_search", md_text)
 
@@ -702,6 +726,8 @@ def handle_scoped_search(name: str, args: dict, tracker: Any, quota: dict, is_qu
 
 
 def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quota_exceeded: bool) -> dict:
+    from tokensafe.mcp.context_tools import _forget_deliveries_after_host_compaction
+    _forget_deliveries_after_host_compaction()
     try:
         from tokensafe.batch_search import execute_batch_search
         queries = args.get("queries")
@@ -757,6 +783,14 @@ def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quo
             cwd = fget("os", os).path.dirname(resolved) if fget("os", os).path.isfile(resolved) else resolved
         else:
             cwd, err = fget("_resolve_project_root", _resolve_project_root)(args)
+            if err or not cwd:
+                # A folder of repositories has no root of its own, but absolute
+                # sub-query paths already say which repos are meant.
+                sub_paths = [q.get("path") if isinstance(q, dict) else None for q in queries]
+                if active_ws and fget("os", os).path.isdir(active_ws) and all(
+                    p and fget("os", os).path.isabs(str(p)) and fget("os", os).path.exists(str(p)) for p in sub_paths
+                ):
+                    cwd, err = active_ws, None
             if err or not cwd:
                 return fget("_input_error", _input_error)(
                     "batch_search",
@@ -826,24 +860,29 @@ def handle_batch_search(name: str, args: dict, tracker: Any, quota: dict, is_quo
         rebased_from: Optional[str] = None
         if outside:
             shared_root = fget("_shared_batch_root", _shared_batch_root)(outside, real_cwd) if len(outside) == len(path_abs) else None
-            if not shared_root:
-                detail = (
-                    "queries mix paths inside and outside it"
-                    if len(outside) != len(path_abs)
-                    else "they share no single enclosing project directory"
-                )
-                return fget("_input_error", _input_error)(
-                    "batch_search",
-                    f"subquery paths resolve outside project root '{real_cwd}' and {detail}.",
-                    fix="pass that repo as `root`/`cwd` with repo-relative paths, and split queries for other repos into separate calls",
-                    example={"root": real_cwd, "queries": [{"pattern": "foo", "path": "."}]},
-                )
-            rebased_from = cwd
-            cwd = shared_root
-            real_cwd = fget("os", os).path.realpath(shared_root)
-            for idx, sub_abs in path_abs.items():
-                if isinstance(q_copies[idx], dict):
-                    q_copies[idx]["path"] = fget("os", os).path.relpath(sub_abs, shared_root)
+            if shared_root:
+                rebased_from = cwd
+                cwd = shared_root
+                real_cwd = fget("os", os).path.realpath(shared_root)
+                for idx, sub_abs in path_abs.items():
+                    if isinstance(q_copies[idx], dict):
+                        q_copies[idx]["path"] = fget("os", os).path.relpath(sub_abs, shared_root)
+            else:
+                # Paths in several repos: each absolute path is its own explicit
+                # target, so every query runs where it points. A path that only
+                # exists as a wide parent (or the home directory) is refused.
+                for sub_abs in outside:
+                    if not fget("_shared_batch_root", _shared_batch_root)([sub_abs], real_cwd):
+                        return fget("_input_error", _input_error)(
+                            "batch_search",
+                            f"subquery path '{sub_abs}' is outside project root '{real_cwd}' and is not "
+                            "a file or folder inside another project.",
+                            fix="pass an existing path inside one repository, or that repo as `root`",
+                            example={"root": real_cwd, "queries": [{"pattern": "foo", "path": "."}]},
+                        )
+                for idx, sub_abs in path_abs.items():
+                    if isinstance(q_copies[idx], dict) and sub_abs in outside:
+                        q_copies[idx]["path"] = sub_abs
 
         for q_copy in q_copies:
             if not isinstance(q_copy, dict):
@@ -1475,7 +1514,7 @@ def _inline_match_snippets(matches: List[Dict[str, Any]], root_dir: str, max_byt
             with open(abs_p, "rb") as fh:
                 blob = fh.read(256_000)
             sha12 = hashlib.sha256(blob).hexdigest()[:12]
-            lines = blob.decode("utf-8", errors="replace").splitlines()
+            lines = split_lines(blob.decode("utf-8", errors="replace"))
         except OSError:
             continue
         hi = min(len(lines), hi)
@@ -1534,7 +1573,7 @@ def _build_task_context_pack(
             continue
         ext = fget("os", os).path.splitext(abs_p)[1].lower()
         # Extract focused slice using hit lines if available, else skeleton
-        lines = text.splitlines()
+        lines = split_lines(text)
         hit_lns = sorted(set(match_lines.get(rel) or []))
         if len(lines) <= 80:
             body = text

@@ -301,10 +301,8 @@ def disable_duplicate(dup: Dict[str, Any], dry_run: bool = False) -> tuple:
         return True, f"[dry-run] would move '{name}' to disabledMcpServers in {path}"
     try:
         shutil.copy2(path, path + ".backup")
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(data, handle, indent=2, ensure_ascii=False)
-        os.replace(tmp, path)
+        from tokensafe.installer import AgentInstaller
+        AgentInstaller._atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
         if not removed_only:
             _record_auto_deduped(path, name)
     except OSError as exc:

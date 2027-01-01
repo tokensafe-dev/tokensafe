@@ -1,5 +1,10 @@
 """Regression tests for Go route extraction, OUMV gateway/brief/tools, census, dict, and guard audit fixes."""
 
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import json
 import os
 import tempfile

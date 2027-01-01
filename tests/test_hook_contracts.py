@@ -347,7 +347,6 @@ class TestSessionStartHook(unittest.TestCase):
             texts = [s["systemMessage"]["systemMessage"] for s in steps if "systemMessage" in s and s["systemMessage"]["systemMessage"]]
             self.assertEqual(len(texts), 1, "Directives and topology banner should be unified into a single systemMessage card")
             self.assertTrue(any("TokenSafe Architecture Map" in t for t in texts))
-            self.assertTrue(any("Core God Nodes and dependency hubs mapped above" in t for t in texts))
 
     def test_directives_and_mistake_guard_unified_into_single_system_message(self):
         from hooks import session_start
@@ -395,7 +394,7 @@ class TestSessionStartHook(unittest.TestCase):
             )
             self.assertNotIn("Mandatory Directives", text)
             self.assertIn("[TokenSafe SessionStart", text)
-            self.assertIn("workspace-scoped", text)
+            self.assertIn("Ignore this block if", text)
 
     def test_guest_pitch_fires_once_for_guest_quota(self):
         from hooks import session_start

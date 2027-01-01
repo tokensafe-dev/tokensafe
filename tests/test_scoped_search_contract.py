@@ -1,4 +1,9 @@
 """Regression tests for the scoped_search coverage contract and brace globs."""
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import os
 import shutil
 import tempfile

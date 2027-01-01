@@ -3,6 +3,11 @@
 The paidz session reported `directDependents: []` for a component consumed only
 through `React.lazy(() => import('./X'))`; these fixtures reproduce that shape.
 """
+try:
+    from tests import _isolation  # noqa: F401  (keeps a bare run out of the real home)
+except ImportError:
+    import _isolation  # noqa: F401
+
 import json
 import os
 import shutil
