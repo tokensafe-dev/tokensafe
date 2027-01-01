@@ -127,6 +127,7 @@ class ExchangeCase(unittest.TestCase):
     def post(self, path, body, dialect="anthropic", headers=None, session="s", raw=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         self.addCleanup(conn.close)
+        self.posted_at = time.time()
         with self.route(dialect):
             conn.request("POST", path, raw if raw is not None else json.dumps(body).encode(), {
                 "Content-Type": "application/json", "x-api-key": "k", "Authorization": "Bearer k",
@@ -358,6 +359,12 @@ def to_responses(messages):
 class InvariantTest(ExchangeCase):
     TOOLS = ("Write", "Read", "Bash", "Grep")
 
+    def settle(self):
+        """The proxy notes the cache state just after the client has its answer."""
+        deadline = time.time() + 10
+        while max(list(proxy_governor._SESSION_LAST_TS.values()), default=0) < self.posted_at and time.time() < deadline:
+            time.sleep(0.002)
+
     def age(self):
         """A pause longer than any prompt cache lives."""
         with proxy_governor._CACHE_STATE_LOCK:
@@ -420,6 +427,7 @@ class InvariantTest(ExchangeCase):
             path, body = self.request(shape, messages[:end])
             status, data, _ = self.post(path, body, dialect=dialect, session=f"{shape}{seed}")
             self.assertEqual(status, 200, data)
+            self.settle()
             last = self.upstream.seen[-1]
             self.assert_tools_paired(last)
             sent = json.dumps(last, ensure_ascii=False)
