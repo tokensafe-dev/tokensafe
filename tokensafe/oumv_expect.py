@@ -111,7 +111,8 @@ def evaluate_expect(
     """Evaluates an OUMV `expect` object.
 
     Returns:
-        ("not_checked", []) when expect is empty/None;
+        ("not_checked", []) when expect is empty/None, or when nothing failed but
+        it carries sqlInvariants, which need the runtime's own transaction;
         ("passed", []) when all assertions pass;
         ("failed", mismatches) otherwise.
     """
@@ -177,7 +178,9 @@ def evaluate_expect(
                     "message": f"Expected state '{key}' == {exp_val!r}, received {'<missing>' if actual is _MISSING else repr(actual)}",
                 })
 
-    return ("failed", mismatches) if mismatches else ("passed", [])
+    if mismatches:
+        return "failed", mismatches
+    return ("not_checked" if expect.get("sqlInvariants") else "passed"), []
 
 
 def synthesize_default_expect(

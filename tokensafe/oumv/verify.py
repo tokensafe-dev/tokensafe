@@ -144,9 +144,9 @@ class _OUMVVerifyMixin(_OUMVMixinBase):
                 if notice:
                     return {"status": "unsupported", **notice}
         # Reuse a fresh, byte-identical live verdict from the Unified Verification
-        # Ledger when the caller did not request a forced re-run or sandbox probe.
-        _force_verify = isinstance(payload, dict) and bool(payload.get("force"))
-        if not _force_verify and not sandbox and action == "invoke":
+        # Ledger when the caller asked for nothing beyond it: the ledger keys on file
+        # bytes only, so it cannot answer a payload (expect, contractSchema, force...).
+        if not payload and not sandbox and action == "invoke":
             try:
                 from tokensafe.verify_ledger import lookup_cached_verdict
                 _ws_cache = workspace_dir or get_active_workspace_via_facade() or safe_getcwd()
@@ -309,6 +309,8 @@ class _OUMVVerifyMixin(_OUMVMixinBase):
                     if mismatches:
                         res["assertionMismatches"] = mismatches
                         res["status"] = "failed"
+                    if _expect_arg.get("sqlInvariants") and isinstance(scope.get("notExecuted"), list):
+                        scope["notExecuted"].insert(0, "expect.sqlInvariants (not evaluated by this runtime)")
                 except Exception as _ts_exc:
                     res.setdefault("adapterWarnings", []).append(f"expect evaluator warning: {_ts_exc}")
             res.setdefault("assertionStatus", "not_checked")
@@ -769,6 +771,10 @@ class _OUMVVerifyMixin(_OUMVMixinBase):
             except Exception as _ts_exc:
                 _ts_record_swallowed("oumv_gateway.schema_constraints", _ts_exc)
 
+        has_expect = isinstance(payload, dict) and bool(payload.get("expect"))
+        if has_expect:
+            not_executed.insert(0, "expect assertions (no live OUMV runtime response)")
+
         checks["action"] = {
             "requested": action,
             "executed": False,
@@ -835,6 +841,8 @@ class _OUMVVerifyMixin(_OUMVMixinBase):
             },
             "hint": hint,
         }
+        if has_expect:
+            result["assertionStatus"] = "not_checked"
         if sandbox_note:
             result["sandbox"] = sandbox_note
         if failures:
