@@ -36,6 +36,7 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from tokensafe.call_context import check_cancelled, mark_write_phase_done
 from tokensafe.guard import TokenSafeGuard
+from tokensafe.line_origins import LineOrigins, changed_spans
 from tokensafe.paths import is_plugin_or_system_dir
 from tokensafe.secret_redactor import SecretRedactor
 from tokensafe.format_parsers.ansi import strip_ansi
@@ -1974,6 +1975,7 @@ def _execute_batch_edits_impl(
             range_hunks = []
         # What was on disk when this call read the file: the write re-checks it.
         original_text = prior_prepared.get("original_text") if prior_prepared is not None else current_text
+        line_origins = (prior_prepared or {}).get("line_origins") or LineOrigins(current_text)
 
         # Compact OCC-guarded line-range edits (v5.25): optional expected_version
         # proves the caller holds a fresh SHA prefix from smart_read_file (`ver=`).
@@ -2133,14 +2135,21 @@ def _execute_batch_edits_impl(
                     file_failed = True
                     break
 
-            # Earlier hunks above this range changed the line count; rebase the
-            # original coordinates so the target is searched where the agent saw it.
-            shift = 0
-            if s_val is not None:
-                shift = sum(int(item["delta"]) for item in line_shifts if int(item["end"]) < s_val)
-                s_val += shift
-                if e_val is not None:
-                    e_val += shift
+            # Hunks address the original file; earlier ones moved its lines.
+            if target is None:
+                clash = line_origins.overlap(s_val, e_val)
+                if clash is not None:
+                    failed_files.append({
+                        "path": rel_path,
+                        "error": (
+                            f"Hunk #{hunk_idx+1} replaces lines {s_val}-{e_val}, but an earlier hunk in "
+                            f"this batch already changed line {clash}. Line numbers address the original "
+                            "file, so merge the overlapping hunks into one."
+                        ),
+                    })
+                    file_failed = True
+                    break
+            s_val, e_val = line_origins.rebase(s_val, e_val)
 
             new_text, err, relocation = _apply_hunk_to_text(
                 current_text,
@@ -2161,25 +2170,19 @@ def _execute_batch_edits_impl(
             # record the real line so the move is reported, never silent.
             if relocation:
                 relocated_hunks.append({"hunk": hunk_idx + 1, **relocation})
-            # The hunk -> lines map: where each hunk actually landed and how
-            # far it moved the rest of the file. A plain (unranged) hunk still
-            # reports its line: the target's position in the current text.
-            span = (e_val - s_val + 1) if target is None else max(1, _count_lines(str(target)))
-            effective_start = None
-            if s_val is not None:
-                effective_start = int(relocation["actual_line"]) if relocation else s_val - shift
-            elif relocation:
-                effective_start = int(relocation["actual_line"])
-            else:
-                found_at = current_text.find(str(target))
-                if found_at >= 0:
-                    effective_start = current_text.count("\n", 0, found_at) + 1
-            if effective_start is not None:
+            # The hunk -> lines map: a range hunk reports the original lines it
+            # replaced, a target hunk the line it landed on.
+            spans = changed_spans(current_text, new_text, str(target) if target is not None else None,
+                                  str(replacement), s_val, e_val, replace_all)
+            landed = line_origins.record(spans, _count_lines(new_text))
+            if landed is not None and target is not None and s_val is None:
+                landed = spans[0][:2]
+            if landed is not None:
                 line_shifts.append({
                     "hunk": hunk_idx + 1,
-                    "start": effective_start,
-                    "end": effective_start + span - 1,
-                    "lines": max(0, _count_lines(str(replacement))) if str(replacement) else 0,
+                    "start": landed[0],
+                    "end": landed[1],
+                    "lines": _count_lines(str(replacement)),
                     "delta": _count_lines(new_text) - _count_lines(current_text),
                 })
 
@@ -2220,6 +2223,7 @@ def _execute_batch_edits_impl(
                 "original_lines": original_lines,
                 "original_text": original_text,
                 "line_shifts": line_shifts,
+                "line_origins": line_origins,
                 "relocated": relocated_hunks,
                 "range_hunks": range_hunks,
             }
@@ -2821,14 +2825,18 @@ def plan_move_range(text: str, from_line: Any, to_line: Any, dest: Any):
         return None, (f"dest must point outside the moved block (block is {f_val}-{t_val}; "
                       f"dest {d_val} would be a no-op or land inside it)")
     block = lines[f_val - 1:t_val]
+    # A trailing "" in a replacement array means "ends with a newline", so a real
+    # blank last line needs one more.
+    def _complete(rows):
+        return rows + [""] if rows and rows[-1] == "" else rows
     if d_val <= total:
         # Insert before line dest by re-emitting that line after the block: the
         # engine rejects start_line > end_line, so an empty-span hunk is not an option.
         insert = {"start_line": d_val, "end_line": d_val,
-                  "replacement": block + [lines[d_val - 1]]}
+                  "replacement": _complete(block + [lines[d_val - 1]])}
     else:
         insert = {"start_line": total, "end_line": total,
-                  "replacement": [lines[total - 1]] + block}
+                  "replacement": _complete([lines[total - 1]] + block)}
     # Arrays of lines in every hunk: `replacement` as a string is rejected from 5.15.
     return [{"start_line": f_val, "end_line": t_val, "replacement": []}, insert], None
 

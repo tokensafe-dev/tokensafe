@@ -1213,6 +1213,11 @@ class CommandSanitizer:
             if not res:
                 continue
             new_stage, saved, reason, rule_cap = res
+            piped = i + 1 < len(pairs) and pairs[i + 1][0] in ("|", "|&")
+            if "git log" in reason and (piped or cls._has_redirect(stage)):
+                # The history feeds another program or a file, not the model:
+                # capping it makes `git log | grep fix` miss matches silently.
+                continue
             if new_stage != stage:
                 pairs[i] = (op, new_stage)
                 string_changed = True

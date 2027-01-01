@@ -348,9 +348,17 @@ _INJECTED_PROMPT_PREFIXES = (
 )
 
 
+# Whole-message harness notices. Claude Code sends "Tool loaded." as a user turn
+# after every ToolSearch; taking it for the goal wiped the real request from the
+# digest and the post-compaction card.
+_INJECTED_PROMPT_EXACT = frozenset({"tool loaded.", "tools loaded."})
+
+
 def _is_injected_prompt(text: str) -> bool:
     """True for harness-injected reminders that arrive as user-role messages."""
     lowered = text.lower()
+    if lowered.strip() in _INJECTED_PROMPT_EXACT:
+        return True
     if any(marker in lowered for marker in _INJECTED_PROMPT_MARKERS):
         return True
     return lowered.lstrip().startswith(_INJECTED_PROMPT_PREFIXES)
@@ -482,11 +490,26 @@ def _tool_summary(tool: Optional[Tuple[str, dict]]) -> Optional[Dict[str, str]]:
     }
 
 
-_FOLD_STATE_VERSION = 3
+_FOLD_STATE_VERSION = 4
 _FOLD_CACHE_MAX = 16
 _FOLD_HEAD_BYTES = 256
 _FOLD_TAIL_BYTES = 64
 _FOLD_STATE_MAX_AGE = 14 * 86400
+
+
+def _command_name(cmd: str) -> str:
+    """Program a shell line runs, past leading `cd dir &&` and `VAR=value` parts."""
+    first = ""
+    for part in re.split(r"&&|;|\n", cmd):
+        words = part.split()
+        while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
+            words.pop(0)
+        if not words:
+            continue
+        first = first or words[0]
+        if words[0] not in ("cd", "export", "set"):
+            return words[0]
+    return first or (cmd.split() or [cmd])[0]
 
 
 def _new_fold_state() -> Dict[str, Any]:
@@ -566,7 +589,7 @@ def _apply_transcript_line(state: Dict[str, Any], line: str) -> None:
         elif name in _COMMAND_TOOLS:
             cmd = _arg_value(args, _COMMAND_KEYS)
             if cmd:
-                clean_cmd = cmd.split()[0] if cmd.split() else cmd
+                clean_cmd = _command_name(cmd)
                 if clean_cmd not in state["executed_commands"]:
                     state["executed_commands"].append(clean_cmd)
 

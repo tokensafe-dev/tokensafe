@@ -256,7 +256,7 @@ class WireSSEBuffer:
             if kept_any and payload.get("choices") and any(
                 isinstance(c, dict) and (c.get("delta") or c.get("finish_reason")) for c in payload["choices"]
             ):
-                out.append(_sse_event(payload, "message" if False else ""))
+                out.append(_sse_event(payload, ""))
         # Count surviving calls (allowed or rewritten) so the client keeps
         # looping; only a drop-only turn may end with finish=stop.
         if len(dropped) < len(args) or unchecked:

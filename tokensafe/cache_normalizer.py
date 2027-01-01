@@ -229,8 +229,10 @@ class PromptCacheNormalizer:
         pats = (
             re.compile(r"The current local time is:.*?(?=\n|$)", re.IGNORECASE),
             re.compile(r"Conversation ID:\s*[a-f0-9-]{8,36}", re.IGNORECASE),
-            re.compile(r"turn_count=\d+", re.IGNORECASE),
-            re.compile(r'invocationNum["\']?\s*[:=]\s*\d+', re.IGNORECASE),
+            # Counters are host metadata only when they fill the whole line: inside a
+            # sentence ("assert turn_count=3") they are the user's own words.
+            re.compile(r"^[ \t]*turn_count=\d+[ \t]*$", re.IGNORECASE | re.MULTILINE),
+            re.compile(r'^[ \t]*["\']?invocationNum["\']?\s*[:=]\s*\d+[ \t]*,?$', re.IGNORECASE | re.MULTILINE),
             re.compile(r"⚡\ufe0f?\s*\*{0,2}\s*TokenSafe(?:\s+Turn\s+Savings)?\s*\*{0,2}\s*:.*?(?=\n|$)", re.IGNORECASE),
         )
         parts = re.split(r"(```[\s\S]*?```)", text)

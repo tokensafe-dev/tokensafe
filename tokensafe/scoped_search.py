@@ -997,6 +997,7 @@ class ScopedSearch:
         matches: List[Dict[str, Any]] = []
         path_matches: List[Dict[str, Any]] = []
         seen_path_rels = set()
+        oversized: List[str] = []  # matching files too large to scan; reported, never silent
         total_scanned_files = 0
         hit_files = set()
         per_file_cap = cls._resolve_per_file(per_file, max_results)
@@ -1060,7 +1061,10 @@ class ScopedSearch:
                 # Skip non-regular files (FIFOs/pipes/devices), >1MB files, and binary files (NUL byte probe)
                 try:
                     st = os.stat(full_path)
-                    if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if st.st_size > 1024 * 1024:
+                        oversized.append(rel_path)
                         continue
                     with open(full_path, "rb") as bf:
                         if b"\x00" in bf.read(2048):
@@ -1177,8 +1181,12 @@ class ScopedSearch:
             per_file_cap=per_file_cap,
             total_files=total_candidate_files,
             stopped_reason=stopped_reason,
-            coverage_complete=coverage_complete,
+            coverage_complete=coverage_complete and not oversized,
         )
+        if oversized:
+            named = ", ".join(f"`{name}`" for name in oversized[:5])
+            more = f" and {len(oversized) - 5} more" if len(oversized) > 5 else ""
+            markdown += f"\n_Not searched (over 1 MB): {named}{more}. Search one directly with `path`._"
 
         if partial and not matches:
             markdown += (
@@ -1208,7 +1216,8 @@ class ScopedSearch:
             "partial": partial,
             "truncated": truncated,
             "coverage": {
-                "complete": coverage_complete,
+                "complete": coverage_complete and not oversized,
+                "skipped_large_files": oversized[:20],
                 "stopped_reason": stopped_reason,
                 "source": "disk_scan",
                 "file_budget": max_scanned_files,

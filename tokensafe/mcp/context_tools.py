@@ -666,8 +666,10 @@ def handle_compact_conversation(name: str, args: dict, tracker: Any, quota: dict
         "original_tokens": orig_t,
         "folded_tokens": folded_t,
         "saved_tokens": saved,
-        "note": "Inject this ledger and 3-line orientation digest as a system message to resume flow instantly.",
-        "stats": stats
+        "note": "The history itself is unchanged: saved_tokens is what the host would free by replacing it "
+                "with this ledger (host /compact or a fresh session).",
+        # The digest is already above and inside the ledger.
+        "stats": {k: v for k, v in stats.items() if k != "orientation_digest"}
     }, indent=2, ensure_ascii=False)}]}
 
 

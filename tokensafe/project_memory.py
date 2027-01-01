@@ -590,8 +590,6 @@ class ProjectMemory:
             data[bucket] = active_notes + sup_notes
         self._save(data)
         return entry
-        self._save(data)
-        return entry
 
     def add_pending(
         self,

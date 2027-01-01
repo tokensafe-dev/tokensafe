@@ -126,15 +126,12 @@ def _apply_effort_clamp(
     if last_role == "tool":
         target_effort = "low"
         target_budget = 256 if eff_gear >= 3 else 512
-        max_out_cap = 1536 if eff_gear >= 2 else 2048
     elif eff_gear >= 2:
         target_effort = "low"
         target_budget = 256 if eff_gear >= 3 else 512
-        max_out_cap = 1536 if eff_gear >= 3 else 2048
     elif not is_deep or eff_gear == 1:
         target_effort = "medium"
         target_budget = 1024 if eff_gear == 1 else 2048
-        max_out_cap = 3072 if eff_gear == 1 else 4096
     else:
         return None
 
@@ -174,10 +171,6 @@ def _apply_effort_clamp(
                     if isinstance(cur_max, int) and not isinstance(cur_max, bool) and cur_max <= new_think["budget_tokens"]:
                         payload["max_tokens"] = new_think["budget_tokens"] + 1024
                     clamped_any = True
-        if last_role == "tool" and not has_err and isinstance(payload.get("max_tokens"), int):
-            if payload["max_tokens"] > max_out_cap and not isinstance(thinking_cfg, dict):
-                payload["max_tokens"] = max_out_cap
-                clamped_any = True
         if thinking_cfg is None and out_cfg is None and "glm" not in model_l and "claude" not in model_l:
             return target_effort if clamped_any else None
         out_cfg_dict = dict(out_cfg) if isinstance(out_cfg, dict) else {}
@@ -201,12 +194,8 @@ def _apply_effort_clamp(
         if cur_r in ("", "high", "xhigh", "max") or strict:
             payload["reasoning"]["effort"] = target_effort
             clamped = True
-    if last_role == "tool" and not has_err:
-        for cap_key in ("max_completion_tokens", "max_output_tokens", "max_tokens"):
-            val = payload.get(cap_key)
-            if isinstance(val, int) and not isinstance(val, bool) and val > max_out_cap:
-                payload[cap_key] = max_out_cap
-                clamped = True
+    # The client's output limit is never lowered: the reply after a tool result is
+    # often the large file write, and a cut-off write costs a full retry.
     return target_effort if clamped else None
 
 

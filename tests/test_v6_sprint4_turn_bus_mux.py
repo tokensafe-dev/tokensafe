@@ -81,7 +81,7 @@ class TestV6Sprint4(unittest.TestCase):
         p_resp = {"model": "gpt-5", "reasoning": {"effort": "high"}, "max_output_tokens": 8192}
         self.assertEqual(pgov._apply_effort_clamp(p_resp, ok_msgs, "openai", gear=2), "low")
         self.assertEqual(p_resp["reasoning"]["effort"], "low")
-        self.assertLessEqual(p_resp["max_output_tokens"], 1536)
+        self.assertEqual(p_resp["max_output_tokens"], 8192)  # the client limit is never lowered
         # Gemini thinkingBudget + thinkingLevel
         p_gem = {"model": "gemini-2.5-pro", "generationConfig": {"thinkingConfig": {"thinkingBudget": 16384, "thinkingLevel": "HIGH"}}}
         self.assertEqual(pgov._apply_effort_clamp(p_gem, ok_msgs, "gemini", gear=2), "low")
