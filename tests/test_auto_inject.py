@@ -10,6 +10,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tokensafe import auto_inject
+from tokensafe.inject import dotnet as inject_dotnet
+from tokensafe.inject import go as inject_go
+from tokensafe.inject import sidecars as inject_sidecars
 from tokensafe.backend_release import BACKEND_NPM_VERSION
 
 _GO_MODULE_VERSION = auto_inject._GO_MODULE_VERSION
@@ -141,7 +144,7 @@ class TestAutoInject(unittest.TestCase):
             return _Proc()
 
         with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
-            with patch("tokensafe.auto_inject.subprocess.run", side_effect=fake_run):
+            with patch("tokensafe.inject.node.subprocess.run", side_effect=fake_run):
                 result = auto_inject.apply_node_patch(self.tmp)
 
         self.assertEqual(result["status"], "patched")
@@ -167,7 +170,7 @@ class TestAutoInject(unittest.TestCase):
             stderr = "npm ERR! offline"
 
         with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
-            with patch("tokensafe.auto_inject.subprocess.run", return_value=_Proc()):
+            with patch("tokensafe.inject.node.subprocess.run", return_value=_Proc()):
                 result = auto_inject.apply_node_patch(self.tmp)
 
         self.assertEqual(result["status"], "skipped")
@@ -182,7 +185,7 @@ class TestAutoInject(unittest.TestCase):
             f.write("const express = require('express');\nconst app = express();\napp.listen(3000);\n")
 
         with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
-            with patch("tokensafe.auto_inject.subprocess.run", side_effect=AssertionError("must not install")):
+            with patch("tokensafe.inject.node.subprocess.run", side_effect=AssertionError("must not install")):
                 result = auto_inject.apply_node_patch(self.tmp)
         self.assertEqual(result["install"]["status"], "already_installed")
         self.assertEqual(result["status"], "patched")
@@ -209,7 +212,7 @@ class TestAutoInject(unittest.TestCase):
             return _Proc()
 
         with patch.dict(os.environ, {"TOKENSAFE_INJECT_NO_INSTALL": "0"}):
-            with patch("tokensafe.auto_inject.subprocess.run", side_effect=fake_run):
+            with patch("tokensafe.inject.node.subprocess.run", side_effect=fake_run):
                 result = auto_inject.apply_elysia_patch(self.tmp)
         self.assertEqual(result["status"], "patched")
         self.assertTrue(os.path.basename(seen["argv"][0]).startswith("pnpm"))
@@ -261,7 +264,7 @@ class TestAutoInject(unittest.TestCase):
         with patch.dict(auto_inject._SIDECARS, {
             "spring": (rel_source, "OumvSpring.java", expected_sha),
         }), patch.dict(os.environ, {"OUMV_BACKEND_REPO": repo}), \
-                patch.object(auto_inject, "_sidecar_cache_dir", return_value=cache_dir):
+                patch.object(inject_sidecars, "_sidecar_cache_dir", return_value=cache_dir):
             path, note = auto_inject.ensure_sidecar("spring")
         self.assertIsNotNone(path)
         self.assertNotEqual(auto_inject._sha256_file(path), "changed")
@@ -351,8 +354,8 @@ class TestAutoInject(unittest.TestCase):
             f.write(GIN_MAIN)
         original = open(main_path, "rb").read()
 
-        with patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
-             patch.object(auto_inject, "_go_build", return_value=(True, "")):
+        with patch.object(inject_go, "_go_tidy", return_value=(True, "")), \
+             patch.object(inject_go, "_go_build", return_value=(True, "")):
             patched = auto_inject.apply_go_patch(self.tmp)
 
         self.assertEqual(patched["status"], "patched")
@@ -375,8 +378,8 @@ class TestAutoInject(unittest.TestCase):
         with open(main_path, "w", encoding="utf-8") as f:
             f.write(GIN_MAIN.replace('r.Run(":8080")', "r.Run(port())"))
 
-        with patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
-             patch.object(auto_inject, "_go_build", return_value=(True, "")):
+        with patch.object(inject_go, "_go_tidy", return_value=(True, "")), \
+             patch.object(inject_go, "_go_build", return_value=(True, "")):
             patched = auto_inject.apply_go_patch(self.tmp)
 
         self.assertEqual(patched["status"], "patched")
@@ -412,8 +415,8 @@ func main() {
 """
             )
 
-        with patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
-             patch.object(auto_inject, "_go_build", return_value=(True, "")):
+        with patch.object(inject_go, "_go_tidy", return_value=(True, "")), \
+             patch.object(inject_go, "_go_build", return_value=(True, "")):
             patched = auto_inject.apply_go_patch(self.tmp)
 
         self.assertEqual(patched["status"], "patched")
@@ -450,7 +453,7 @@ func main() {
             f.write(GIN_MAIN)
         original = open(main_path, "rb").read()
 
-        with patch.object(auto_inject, "_go_build", return_value=(False, "cannot find package")):
+        with patch.object(inject_go, "_go_build", return_value=(False, "cannot find package")):
             result = auto_inject.apply_go_patch(self.tmp)
 
         self.assertEqual(result["status"], "reverted")
@@ -481,8 +484,8 @@ func main() {
         program = self._write_dotnet_project()
         original = open(program, "rb").read()
 
-        with patch.object(auto_inject, "_ensure_dotnet_dependency", return_value=(None, False)), \
-             patch.object(auto_inject, "_dotnet_build", return_value=(True, "")):
+        with patch.object(inject_dotnet, "_ensure_dotnet_dependency", return_value=(None, False)), \
+             patch.object(inject_dotnet, "_dotnet_build", return_value=(True, "")):
             patched = auto_inject.apply_dotnet_patch(self.tmp)
 
         self.assertEqual(patched["status"], "patched")
@@ -507,8 +510,8 @@ func main() {
         program = self._write_dotnet_project()
         original = open(program, "rb").read()
 
-        with patch.object(auto_inject, "_ensure_dotnet_dependency", return_value=(None, False)), \
-             patch.object(auto_inject, "_dotnet_build", return_value=(False, "error CS0246")):
+        with patch.object(inject_dotnet, "_ensure_dotnet_dependency", return_value=(None, False)), \
+             patch.object(inject_dotnet, "_dotnet_build", return_value=(False, "error CS0246")):
             result = auto_inject.apply_dotnet_patch(self.tmp)
 
         self.assertEqual(result["status"], "reverted")

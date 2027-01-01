@@ -14,6 +14,8 @@ import unittest
 from unittest.mock import patch
 
 from tokensafe import auto_inject
+from tokensafe.inject import dotnet as inject_dotnet
+from tokensafe.inject import go as inject_go
 from tokensafe.backend_release import BACKEND_DOTNET_VERSION
 from tokensafe.cli import main
 from tokensafe.retrofit import detect_project_stack, generate_config, run_doctor
@@ -154,9 +156,9 @@ class GoRevertTest(InjectSafetyBase):
         before_mod = self.read("go.mod", binary=False).encode()
         before_sum = self.read("go.sum", binary=False).encode()
 
-        with patch.object(auto_inject, "_ensure_go_dependency", return_value=None), \
-             patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
-             patch.object(auto_inject, "_go_build", return_value=(True, "")):
+        with patch.object(inject_go, "_ensure_go_dependency", return_value=None), \
+             patch.object(inject_go, "_go_tidy", return_value=(True, "")), \
+             patch.object(inject_go, "_go_build", return_value=(True, "")):
             patched = auto_inject.apply_go_patch(self.ws)
         self.assertEqual(patched["status"], "patched")
 
@@ -174,9 +176,9 @@ class GoRevertTest(InjectSafetyBase):
                 handle.write("github.com/gin-gonic/gin v1.10.0 h1:generated\n")
             return None
 
-        with patch.object(auto_inject, "_ensure_go_dependency", side_effect=create_sum), \
-             patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
-             patch.object(auto_inject, "_go_build", return_value=(True, "")):
+        with patch.object(inject_go, "_ensure_go_dependency", side_effect=create_sum), \
+             patch.object(inject_go, "_go_tidy", return_value=(True, "")), \
+             patch.object(inject_go, "_go_build", return_value=(True, "")):
             auto_inject.apply_go_patch(self.ws)
         self.assertTrue(os.path.isfile(os.path.join(self.ws, "go.sum")))
 
@@ -188,9 +190,9 @@ class GoRevertTest(InjectSafetyBase):
     def test_modified_go_mod_is_left_alone(self):
         self.write("go.mod", GO_MOD)
         self.write("main.go", GO_GIN_MAIN)
-        with patch.object(auto_inject, "_ensure_go_dependency", return_value=None), \
-             patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
-             patch.object(auto_inject, "_go_build", return_value=(True, "")):
+        with patch.object(inject_go, "_ensure_go_dependency", return_value=None), \
+             patch.object(inject_go, "_go_tidy", return_value=(True, "")), \
+             patch.object(inject_go, "_go_build", return_value=(True, "")):
             auto_inject.apply_go_patch(self.ws)
 
         with open(os.path.join(self.ws, "go.mod"), "a", encoding="utf-8") as handle:
@@ -224,8 +226,8 @@ class DotnetRevertTest(InjectSafetyBase):
                 handle.write('  <ItemGroup><PackageReference Include="TokenSafe.Oumv.AspNetCore" Version="0.7.0" /></ItemGroup>\n')
             return None, True
 
-        with patch.object(auto_inject, "_ensure_dotnet_dependency", side_effect=add_package), \
-             patch.object(auto_inject, "_dotnet_build", return_value=(True, "")):
+        with patch.object(inject_dotnet, "_ensure_dotnet_dependency", side_effect=add_package), \
+             patch.object(inject_dotnet, "_dotnet_build", return_value=(True, "")):
             patched = auto_inject.apply_dotnet_patch(self.ws)
         self.assertEqual(patched["status"], "patched")
         self.assertIn("TokenSafe.Oumv.AspNetCore", self.read("Cert.csproj"))
@@ -260,8 +262,8 @@ class DotnetRevertTest(InjectSafetyBase):
                 handle.write("<ItemGroup />\n")
             return None, True
 
-        with patch.object(auto_inject, "_ensure_dotnet_dependency", side_effect=add_package), \
-             patch.object(auto_inject, "_dotnet_build", return_value=(True, "")):
+        with patch.object(inject_dotnet, "_ensure_dotnet_dependency", side_effect=add_package), \
+             patch.object(inject_dotnet, "_dotnet_build", return_value=(True, "")):
             auto_inject.apply_dotnet_patch(self.ws)
         with open(os.path.join(self.ws, "Cert.csproj"), "a", encoding="utf-8") as handle:
             handle.write("<!-- user edit -->\n")

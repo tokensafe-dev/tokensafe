@@ -14,6 +14,9 @@ import unittest
 from unittest.mock import patch
 
 from tokensafe import auto_inject
+from tokensafe.inject import dotnet as inject_dotnet
+from tokensafe.inject import go as inject_go
+from tokensafe.inject import middleware as inject_middleware
 
 
 STUB_FILTER = "package dev.tokensafe.oumv;\n\npublic class OumvSandboxFilter {}\n"
@@ -131,13 +134,13 @@ class RevertMatrixTest(unittest.TestCase):
             raise AssertionError(f"unknown matrix project {kind}")
 
     def _apply(self):
-        with patch.object(auto_inject, "_ensure_go_dependency", return_value=None), \
-                patch.object(auto_inject, "_go_tidy", return_value=(True, "")), \
-                patch.object(auto_inject, "_go_build", return_value=(True, "")), \
-                patch.object(auto_inject, "_ensure_dotnet_dependency", return_value=(None, False)), \
-                patch.object(auto_inject, "_dotnet_build", return_value=(True, "")), \
+        with patch.object(inject_go, "_ensure_go_dependency", return_value=None), \
+                patch.object(inject_go, "_go_tidy", return_value=(True, "")), \
+                patch.object(inject_go, "_go_build", return_value=(True, "")), \
+                patch.object(inject_dotnet, "_ensure_dotnet_dependency", return_value=(None, False)), \
+                patch.object(inject_dotnet, "_dotnet_build", return_value=(True, "")), \
                 patch.object(auto_inject, "ensure_sidecar", return_value=(None, "not cached")), \
-                patch.object(auto_inject, "ensure_middleware",
+                patch.object(inject_middleware, "ensure_middleware",
                              side_effect=lambda kind: (self.stubs[kind], "stub")):
             return auto_inject.apply(self.ws)
 
@@ -284,7 +287,7 @@ class RevertMatrixTest(unittest.TestCase):
 
     def test_plan_never_downloads_the_middleware(self):
         self._project("spring")
-        with patch.object(auto_inject, "ensure_middleware", side_effect=AssertionError("network in plan")), \
+        with patch.object(inject_middleware, "ensure_middleware", side_effect=AssertionError("network in plan")), \
                 patch.object(auto_inject, "ensure_sidecar", side_effect=AssertionError("network in plan")):
             planned = auto_inject.plan(self.ws)
         action = next(a for a in planned["actions"] if a["kind"] == "sidecar")
