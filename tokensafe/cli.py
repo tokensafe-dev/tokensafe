@@ -170,6 +170,17 @@ def _maybe_handle_help(command: str, args: List[str]) -> bool:
     return False
 
 
+def _pipe_has_no_reader(stream: Any) -> bool:
+    try:
+        import select
+
+        probe = select.poll()
+        probe.register(stream.fileno(), select.POLLOUT)
+        return any(event & (select.POLLERR | select.POLLHUP) for _fd, event in probe.poll(0))
+    except (AttributeError, OSError, TypeError, ValueError):  # no poll() on Windows, or not a real stream
+        return False
+
+
 def _stdout_reader_gone() -> bool:
     """True when stdout's reader closed the pipe (`tokensafe stats | head -1`).
 
@@ -178,17 +189,20 @@ def _stdout_reader_gone() -> bool:
     """
     try:
         sys.stdout.flush()
-        return False
+        # A write larger than the buffer fails by itself and leaves nothing to flush.
+        gone = _pipe_has_no_reader(sys.stdout)
     except BrokenPipeError:
+        gone = True
+    except (OSError, ValueError, AttributeError):
+        return False
+    if gone:
         try:
             devnull = os.open(os.devnull, os.O_WRONLY)
             os.dup2(devnull, sys.stdout.fileno())
             os.close(devnull)
         except (OSError, ValueError):
             pass
-        return True
-    except (OSError, ValueError, AttributeError):
-        return False
+    return gone
 
 
 def main(argv: Optional[List[str]] = None):

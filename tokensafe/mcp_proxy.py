@@ -177,6 +177,18 @@ def fold_tool_text(text: str, tool_name: str = "mcp_tool") -> Tuple[str, bool]:
     return folded_res, True
 
 
+def _redact_strings(value: Any) -> Any:
+    """Copy of a JSON value with secrets masked in every string."""
+    if isinstance(value, str):
+        from tokensafe.secret_redactor import SecretRedactor
+        return SecretRedactor.redact_text(value)[0]
+    if isinstance(value, list):
+        return [_redact_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_strings(item) for key, item in value.items()}
+    return value
+
+
 def compact_mcp_response(
     resp: Dict[str, Any],
     toolsafe_server: bool = False,
@@ -222,19 +234,33 @@ def compact_mcp_response(
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
                 raw_text = block.get("text", "")
-                folded_text, was_folded = fold_tool_text(raw_text, tool_name or "mcp_tool")
-                if was_folded:
+                folded_text, _ = fold_tool_text(raw_text, tool_name or "mcp_tool")
+                # A reply too short to fold can still have had a secret masked.
+                if folded_text != raw_text:
                     new_block = dict(block)
                     new_block["text"] = folded_text
                     new_content.append(new_block)
                     content_changed = True
                 else:
                     new_content.append(block)
+            elif isinstance(block, dict) and isinstance(block.get("resource"), dict):
+                resource = block["resource"]
+                text = _redact_strings(resource.get("text"))
+                if text != resource.get("text"):
+                    block = {**block, "resource": {**resource, "text": text}}
+                    content_changed = True
+                new_content.append(block)
             else:
                 new_content.append(block)
         if content_changed:
             new_result = dict(new_result or result)
             new_result["content"] = new_content
+            modified = True
+    if not toolsafe_server and result.get("structuredContent") is not None:
+        structured = _redact_strings(result["structuredContent"])
+        if structured != result["structuredContent"]:
+            new_result = dict(new_result or result)
+            new_result["structuredContent"] = structured
             modified = True
 
     if not modified:

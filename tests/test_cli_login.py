@@ -21,6 +21,15 @@ class TestCliLogin(unittest.TestCase):
         self.test_dir = tempfile.mkdtemp()
         self.patcher = mock.patch("tokensafe.license_manager.resolve_data_dir", return_value=self.test_dir)
         self.patcher.start()
+        # Without this the licenses saved here stay in the HOME every test module shares.
+        for name in ("LICENSE_FILE", "GLOBAL_LICENSE_FILE"):
+            path = mock.patch(f"tokensafe.license_manager.{name}", os.path.join(self.test_dir, "license.json"))
+            path.start()
+            self.addCleanup(path.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("TOKENSAFE_LICENSE_KEY", None)
 
     def tearDown(self):
         self.patcher.stop()

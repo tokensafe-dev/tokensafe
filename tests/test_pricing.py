@@ -52,6 +52,22 @@ class TestPricing(unittest.TestCase):
         self._write_config({"models": {"claude-opus": {"input_miss": 1.0, "output": 2.0}}})
         self.assertEqual(pricing.price_for("claude-opus-5-6")["output"], 2.0)
 
+    def test_a_long_haiku_prompt_costs_five_times_as_much(self):
+        for prompt, cost in ((100_000, 0.01), (100_001, 0.0500005)):
+            self.assertAlmostEqual(pricing.usd("claude-haiku-5-5", prompt, 0, 0, 0, prompt)["usd"], cost, places=6)
+        self.assertEqual(pricing.price_for("claude-opus-5-6", 900_000), pricing.price_for("claude-opus-5-6"))
+        self._write_config({"models": {"claude-haiku-5-5": {"input_miss": 1.0, "output": 2.0}}})
+        self.assertEqual(pricing.price_for("claude-haiku-5-5", 900_000)["output"], 2.0)
+
+    def test_reports_price_each_request_by_its_own_length(self):
+        from tokensafe.metrics import MetricsTracker
+        tracker = MetricsTracker(db_path=os.path.join(self.data_dir, "metrics.db"))
+        rows = [{"turn_index": i, "ts": "2099-01-01T00:00:00Z", "model": "claude-haiku-5-5", "fresh": n}
+                for i, n in enumerate((60_000, 60_000, 200_000))]
+        tracker.record_usage_turns("s1", "claude", rows)
+        spend = tracker.get_usage_session_spend({"session_id": "s1", "model": "claude-haiku-5-5", "miss_tokens": 320_000})
+        self.assertAlmostEqual(spend["usd"], 0.012 + 0.1, places=6)
+
     def test_unknown_model_is_unpriced_not_zero(self):
         cost = pricing.usd("acme-1", 1_000_000, 0, 0, 0)
         self.assertFalse(cost["priced"])

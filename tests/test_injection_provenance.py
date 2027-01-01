@@ -255,6 +255,13 @@ class FrameTest(unittest.TestCase):
             )
             self.assertEqual(clean["verdict"], "model-invented")
             self.assertTrue(clean["audit_present"])
+            # A record without text cannot prove the phrase was absent
+            with open(audit_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"session_id": "sess_a", "system_sha256": "ab"}) + "\n")
+            unproven = provenance.inspect("phantom phrase", session="sess_a", rollout_dir=d,
+                                          proxy_audit_path=audit_path)
+            self.assertEqual(unproven["verdict"], "proxy-rewritten")
+            self.assertIn("TOKENSAFE_PROXY_AUDIT=full", unproven["explanation"])
 
 
 if __name__ == "__main__":

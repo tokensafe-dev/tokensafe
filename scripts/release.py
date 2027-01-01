@@ -1269,15 +1269,20 @@ def parse_release_args(args: List[str]) -> Tuple[str, Optional[str], bool, bool]
             no_bump = True
         elif arg in ("--skip-api", "--skip-cloud"):
             skip_cloud = True
-        elif not arg.startswith("-"):
+        elif arg.startswith("-"):
+            sys.exit(f"Unknown option: {arg}. Nothing was released; see `python3 scripts/release.py --help`.")
+        else:
             positional.append(arg)
         i += 1
+    if len(positional) > 1:
+        sys.exit(f"Unexpected arguments: {' '.join(positional[1:])}. Nothing was released.")
     target = positional[0] if positional else "patch"
     return target, otp, no_bump, skip_cloud
 
 
 def main():
-    if len(sys.argv) < 2:
+    # Anywhere in the line: `release --help` once started a real release.
+    if len(sys.argv) < 2 or any(arg in ("-h", "--help", "help") for arg in sys.argv[1:]):
         print(__doc__)
         print(f"Current version: {get_current_version()}")
         print("\nUsage:")

@@ -911,7 +911,8 @@ def _schema_rent_usd(snapshot: Dict[str, Any], tool_tok: int) -> Optional[float]
     try:
         from tokensafe.pricing import usd
         priced = usd(str(snapshot.get("model") or ""), input_miss_tokens=0,
-                     cache_hit_tokens=int(tool_tok) * 1000, output_tokens=0)
+                     cache_hit_tokens=int(tool_tok) * 1000, output_tokens=0,
+                     prompt_tokens=int(snapshot.get("last_input_tokens") or 0))
     except Exception:
         return None
     return float(priced["usd"]) if priced.get("priced") else None

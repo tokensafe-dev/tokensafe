@@ -146,7 +146,8 @@ class VerdictReuseTest(EditCase):
             return self.edit({"path": name, "hunks": [{"target": old, "replacement": new}]}, verify=verify)
 
         self.assertTrue(change("m.py", "# c", "# d")["verify"]["passed"])
-        change("n.py", "W = 1", "W = 2", verify=None)
+        # Another length: Python reuses n.py's bytecode while its size and mtime second match.
+        change("n.py", "W = 1", "W = 22", verify=None)
         self.assertFalse(change("m.py", "# d", "# e")["verify"]["passed"])
 
     def test_code_that_looks_like_a_comment_is_code(self):

@@ -47,6 +47,20 @@ class CliStdioTest(unittest.TestCase):
             proc.wait(60)
             self.assertNotIn("BrokenPipe", err)
 
+    @unittest.skipIf(os.name == "nt", "POSIX pipes")
+    def test_a_closed_pipe_ends_quietly_when_the_write_itself_fails(self):
+        script = ("from unittest import mock; from tokensafe import cli\n"
+                  "with mock.patch.object(cli.command_registry, 'render_help', lambda _v: 'x' * 1_000_000):\n"
+                  "    cli.main(['help'])\n")
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            result = subprocess.run([sys.executable, "-c", script], cwd=self.home, env=self.env, stdout=writer,
+                                    stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+        finally:
+            os.close(writer)
+        self.assertEqual((result.returncode, result.stderr), (141, ""))
+
     @unittest.skipIf(os.name == "nt", "Windows cannot delete a folder in use")
     def test_a_deleted_folder_is_named_instead_of_a_traceback(self):
         script = 'd=$(mktemp -d); cd "$d"; rmdir "$d"; exec "$@"'

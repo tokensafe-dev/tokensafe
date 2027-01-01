@@ -439,13 +439,17 @@ def _record_proxy_audit(
     mutation_kinds: List[str],
     extra_metrics: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Append a bounded, secret-redacted outbound wire audit record to proxy_audit.jsonl.
+    """Append an outbound wire audit record (sizes, hashes, mutations) to proxy_audit.jsonl.
 
-    Keeps proxy.log completely free of request bodies while letting
-    `tokensafe injection-check` verify what the proxy actually sent upstream.
+    TOKENSAFE_PROXY_AUDIT=full also keeps the secret-redacted system prompt and
+    last user message, which `tokensafe injection-check` needs to search what the
+    proxy sent upstream. Redaction catches secrets, not private text, so the
+    words themselves are never stored by default.
     """
-    if str(os.environ.get("TOKENSAFE_PROXY_AUDIT", "1")).strip().lower() in ("0", "false", "no", "off"):
+    audit_mode = str(os.environ.get("TOKENSAFE_PROXY_AUDIT", "1")).strip().lower()
+    if audit_mode in ("0", "false", "no", "off"):
         return
+    keep_text = audit_mode == "full"
     explicit_path = os.environ.get("TOKENSAFE_PROXY_AUDIT_PATH", "").strip()
     if os.environ.get("TOKENSAFE_TESTS") == "1" and not explicit_path and not os.environ.get("TOKENSAFE_DATA_DIR"):
         return
@@ -462,8 +466,8 @@ def _record_proxy_audit(
 
         sys_raw = _extract_wire_system_text(payload)
         user_raw = _extract_wire_tail_user_text(payload)
-        sys_redacted = SecretRedactor.redact_text(sys_raw)[0] if sys_raw else ""
-        user_redacted = SecretRedactor.redact_text(user_raw)[0] if user_raw else ""
+        sys_redacted = SecretRedactor.redact_text(sys_raw)[0] if keep_text and sys_raw else ""
+        user_redacted = SecretRedactor.redact_text(user_raw)[0] if keep_text and user_raw else ""
         parsed_url = urllib.parse.urlsplit(upstream_url or "")
         tools_list = payload.get("tools") if isinstance(payload.get("tools"), list) else []
         wire_tools_bytes = len(json.dumps(tools_list, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) if tools_list else 0
@@ -481,9 +485,10 @@ def _record_proxy_audit(
             "wire_tools_count": len(tools_list),
             "system_sha256": hashlib.sha256(sys_raw.encode("utf-8", errors="replace")).hexdigest()[:16] if sys_raw else "",
             "tail_user_sha256": hashlib.sha256(user_raw.encode("utf-8", errors="replace")).hexdigest()[:16] if user_raw else "",
-            "system": sys_redacted[:max_chars],
-            "tail_user": user_redacted[:max_chars],
         }
+        if keep_text:
+            entry["system"] = sys_redacted[:max_chars]
+            entry["tail_user"] = user_redacted[:max_chars]
         if isinstance(extra_metrics, dict):
             entry.update(extra_metrics)
         line = json.dumps(entry, ensure_ascii=False) + "\n"

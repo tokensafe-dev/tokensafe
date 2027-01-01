@@ -249,7 +249,8 @@ class TestSecretRedaction(unittest.TestCase):
                           (split_synthetic_frames, "<system-reminder "), (TokenSafeGuard.inspect_command, "echo ((")):
             started = time.time()
             run(unit * (200_000 // len(unit)))
-            self.assertLess(time.time() - started, 3, unit)
+            # A quadratic scan takes minutes here; coverage tracing alone takes seconds.
+            self.assertLess(time.time() - started, 15, unit)
 
     def test_a_key_cut_off_before_its_end_line_is_redacted(self):
         from tokensafe.secret_redactor import SecretRedactor

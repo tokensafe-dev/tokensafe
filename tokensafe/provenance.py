@@ -219,11 +219,14 @@ def _proxy_audit_scan(
     sessions: List[str],
     session_filter: Optional[str],
     audit_path: str,
-) -> Tuple[bool, List[Dict[str, Any]]]:
-    """Check outbound wire audit records in proxy_audit.jsonl for matching sessions."""
+) -> Tuple[bool, List[Dict[str, Any]], bool]:
+    """Check outbound wire audit records in proxy_audit.jsonl for matching sessions.
+
+    Returns (records with text exist, matches, records without text exist): only
+    a record that kept its text can show that a string was not sent."""
     if not audit_path or not os.path.exists(audit_path):
-        return False, []
-    present = False
+        return False, [], False
+    present = textless = False
     matches: List[Dict[str, Any]] = []
     targets = [s for s in sessions if s]
     if session_filter and session_filter not in targets:
@@ -239,6 +242,9 @@ def _proxy_audit_scan(
                 if targets:
                     if not sid or not any((t == sid or t in sid or sid in t) for t in targets):
                         continue
+                if "system" not in rec and "tail_user" not in rec:
+                    textless = True
+                    continue
                 present = True
                 for field in ("system", "tail_user"):
                     val = str(rec.get(field) or "")
@@ -251,10 +257,11 @@ def _proxy_audit_scan(
                             "snippet": _snippet(val, needle),
                         })
                         if len(matches) >= 5:
-                            return True, matches
+                            return True, matches, textless
     except OSError:
-        return False, []
-    return present, matches
+        return False, [], False
+    # One unsearchable request is enough to leave the string's absence unproven.
+    return present and not textless, matches, textless
 
 
 def inspect(
@@ -345,10 +352,10 @@ def inspect(
                 break
             report["proxy_rewrites"].extend(_proxy_rewrites(sid)[:room])
     audit_path = _proxy_audit_path(proxy_audit_path, rollout_dir=rollout_dir)
-    audit_present, audit_matches = _proxy_audit_scan(needle, report["sessions"], session, audit_path)
+    audit_present, audit_matches, audit_textless = _proxy_audit_scan(needle, report["sessions"], session, audit_path)
     report["audit_present"] = audit_present
     report["audit_matches"] = audit_matches
-    proxied = bool(report.get("via_proxy") or report["proxy_rewrites"] or audit_present)
+    proxied = bool(report.get("via_proxy") or report["proxy_rewrites"] or audit_present or audit_textless)
 
     if audit_matches:
         first_hit = audit_matches[0]
@@ -412,8 +419,10 @@ def inspect(
             f"The earliest copy is {where}, but a local HTTP proxy sits in front of the "
             "model"
             + (f" ({srv})" if srv else "")
-            + ". It can rewrite requests after this rollout file logs `request`, and no "
-            "wire audit entry was recorded for this call, so authorship is unverified."
+            + ". It can rewrite requests after this rollout file logs `request`, and "
+            + ("the wire audit does not keep prompt text (set TOKENSAFE_PROXY_AUDIT=full for the "
+               "proxy to record it)" if audit_textless else "no wire audit entry was recorded for this call")
+            + ", so authorship is unverified."
         )
         if report["proxy_rewrites"]:
             seen = "; ".join(

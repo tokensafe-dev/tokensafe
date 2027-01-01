@@ -759,9 +759,7 @@ def handle_usage(command: str, args: List[str], cli: Any) -> None:
             cache_label = f"{cache_pct}%" if cache_pct is not None else "unknown"
             print(f"  Context:             last {last_ctx:,} · peak {peak:,} · compactions {comps}")
             print(f"  Cache:               read {cache_read:,} ({cache_label}) · miss {miss:,} · miss events {miss_events}")
-            cache_write = int(row.get("cache_write_tokens") or 0)
-            from tokensafe import pricing as _pricing
-            spend = _pricing.usd(row.get("model") or "", miss, cache_read, out, cache_write)
+            spend = tracker.get_usage_session_spend(row)
             spend_note = "" if spend["priced"] else " · model not in the price table, tokens only"
             print(f"  Spend (API list):    ${spend['usd']:.4f}{spend_note}")
             print(f"  Output / call:       {round(out / turns, 1) if turns else 'unknown'}")

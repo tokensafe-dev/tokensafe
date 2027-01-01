@@ -1671,7 +1671,7 @@ class ScopedSearch:
                 and (not d.startswith(".") or d in ALLOWED_DOT_DIRS)
                 and not (_in_claude and d == "worktrees")
             ]
-            for fname in filenames:
+            for fname in sorted(filenames):
                 if time.monotonic() - start > budget_s:
                     return None, False
                 full_path = os.path.join(dirpath, fname)

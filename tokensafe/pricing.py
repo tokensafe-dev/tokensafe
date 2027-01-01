@@ -48,7 +48,7 @@ DEFAULT_MODELS: Tuple[Tuple[str, Dict[str, float]], ...] = (
     ("claude-sonnet-5-5", _claude(2.0, 10.0, hit=0.10)),
     ("claude-sonnet-5-6", _claude(2.0, 10.0, hit=0.10)),
     ("claude-haiku", _claude(1.0, 5.0)),
-    # Prompts up to 100k tokens; longer ones cost five times as much.
+    # Prompts up to 100k tokens; LONG_PROMPTS has the rest.
     ("claude-haiku-5-5", _claude(0.10, 0.50)),
     ("claude-opus", _claude(5.0, 25.0)),
     ("claude-opus-4-0", _claude(15.0, 75.0)),
@@ -149,16 +149,31 @@ def snapshot() -> str:
     return PRICE_SNAPSHOT
 
 
-def price_for(model: str) -> Optional[Dict[str, float]]:
-    """Rates for a model name, resolved by the longest matching prefix."""
+# Model -> (prompt tokens, multiplier): a request whose prompt is longer pays the
+# multiplier on every rate. Cache reads and writes count towards the length.
+LONG_PROMPTS: Dict[str, Tuple[int, float]] = {"claude-haiku-5-5": (100_000, 5.0)}
+
+
+def price_for(model: str, prompt_tokens: int = 0) -> Optional[Dict[str, float]]:
+    """Rates for a model name, resolved by the longest matching prefix.
+
+    ``prompt_tokens`` is the length of one request's prompt, never a total over
+    several requests. Rates the user set apply to every length."""
     key = (model or "").strip().lower()
     if not key:
         return None
     # A rate the user set for a family also covers versions listed below it.
-    for models in (_env_models(), _file_models(), dict(DEFAULT_MODELS)):
+    builtin = dict(DEFAULT_MODELS)
+    for models in (_env_models(), _file_models(), builtin):
         matches = [name for name in models if name and (name in key or name in key.replace(".", "-"))]
         if matches:
-            return dict(models[max(matches, key=len)])
+            name = max(matches, key=len)
+            rates = dict(models[name])
+            if models is builtin and name in LONG_PROMPTS:
+                limit, factor = LONG_PROMPTS[name]
+                if prompt_tokens > limit:
+                    rates = {kind: rate * factor for kind, rate in rates.items()}
+            return rates
     return None
 
 
@@ -168,9 +183,12 @@ def usd(
     cache_hit_tokens: int,
     output_tokens: int,
     cache_write_tokens: int = 0,
+    prompt_tokens: int = 0,
 ) -> Dict[str, Any]:
-    """Cost for one usage bucket. ``priced`` is False when the model is unknown."""
-    price = price_for(model)
+    """Cost for one usage bucket. ``priced`` is False when the model is unknown.
+
+    ``prompt_tokens``: see price_for(); leave it out for a sum of requests."""
+    price = price_for(model, prompt_tokens)
     if not price:
         return {"usd": 0.0, "priced": False, "price_snapshot": snapshot()}
     cost = (

@@ -280,6 +280,19 @@ If an optimization stage fails, the request goes out without it. If the connecti
 breaks after the answer has started, the stream ends with an error event, so the
 client does not take half an answer for a whole one.
 
+## What the proxy writes to disk
+
+`~/.tokensafe/data/proxy_audit.jsonl` gets one line per request: time, session,
+model, sizes, what was changed, and hashes of the system prompt and the last user
+message. It does not contain their text.
+
+- `TOKENSAFE_PROXY_AUDIT=full` also keeps both texts with secrets masked, so that
+  `tokensafe injection-check` can search what was really sent;
+- `TOKENSAFE_PROXY_AUDIT=0` turns the log off.
+
+Versions up to 6.0.13 kept the texts by default. Delete `proxy_audit.jsonl*` to
+remove what they stored.
+
 ## Diagnosing "the proxy is up but nothing reaches it"
 
 `tokensafe proxy status` prints the age of the last proxied request. A live

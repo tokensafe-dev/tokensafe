@@ -307,6 +307,7 @@ class TestIngestEndpoint(unittest.TestCase):
         env = {
             "TOKENSAFE_UPSTREAM_URL": "https://api.anthropic.com/v1/messages",
             "TOKENSAFE_PROXY_AUDIT_PATH": audit_path,
+            "TOKENSAFE_PROXY_AUDIT": "full",
         }
         banner = "[TokenSafe Architecture Map | Core Hubs: a.py]"
         brief = "[TokenSafe OUMV routing brief]\n- repo"
@@ -351,6 +352,19 @@ class TestIngestEndpoint(unittest.TestCase):
         self.assertEqual(len(audit_rows), 2)
         self.assertIn("[TokenSafe Architecture Map", audit_rows[0]["system"])
         self.assertNotIn("Z" * 20, audit_rows[0]["tail_user"])
+
+    def test_the_audit_log_keeps_no_prompt_text_by_default(self):
+        from tokensafe.proxy_pkg.redaction import _record_proxy_audit
+        audit_path = os.path.join(self._tmp, "default_audit.jsonl")
+        payload = {"system": "my private system", "messages": [{"role": "user", "content": "my private words"}]}
+        with patch.dict(os.environ, {"TOKENSAFE_PROXY_AUDIT_PATH": audit_path}):
+            os.environ.pop("TOKENSAFE_PROXY_AUDIT", None)
+            _record_proxy_audit("s", "m", "anthropic", "https://api.anthropic.com/v1/messages", payload, ["prompt"])
+        with open(audit_path, encoding="utf-8") as fh:
+            line = fh.read()
+        self.assertNotIn("private", line)
+        row = json.loads(line)
+        self.assertTrue(row["system_sha256"] and row["tail_user_sha256"] and row["wire_body_bytes"])
 
 class TestThinkingPreservation(unittest.TestCase):
     """z.ai 1214 round two: extended-thinking blocks dropped by the ingest made

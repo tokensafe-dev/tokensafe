@@ -56,6 +56,20 @@ class TestMCPProxy(unittest.TestCase):
         folded = compact_mcp_response(response, tool_name="github_search")
         self.assertNotEqual(folded["result"]["content"][0]["text"], long_text)
 
+    def test_a_short_reply_has_its_secrets_masked(self):
+        secret = "sk-ant-api03-" + "Z" * 90
+        reply = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": f"key {secret}"},
+                        {"type": "resource", "resource": {"uri": "file:///a", "text": secret}}],
+            "structuredContent": {"items": [{"key": secret, "n": 1}]}}}
+        out = compact_mcp_response(reply, tool_name="get_env")
+        self.assertNotIn("Z" * 20, str(out))
+        self.assertEqual(out["result"]["structuredContent"]["items"][0]["n"], 1)
+        self.assertEqual(out["result"]["content"][1]["resource"]["uri"], "file:///a")
+        clean = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}],
+                                                     "structuredContent": {"a": ["ok"]}}}
+        self.assertIs(compact_mcp_response(clean, tool_name="get_env"), clean)
+
     def test_compact_mcp_response(self):
         long_text = "\n".join([f"Item {i}: data record with keys and metadata values" for i in range(80)])
         req_resp = {
